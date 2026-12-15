@@ -108,6 +108,7 @@ MPI_Interface::~MPI_Interface() {
 
 
 void MPI_Interface::barrier() const {
+  if (world_size_ == 1) return;
 #ifdef HAVE_MPI_H
   MPI_Barrier(mpi_comm_);
 #endif
@@ -115,8 +116,9 @@ void MPI_Interface::barrier() const {
 
 
 void MPI_Interface::allreduce(double* a, const size_t size) const {
-#ifdef HAVE_MPI_H
   assert(size != 0);
+  if (world_size_ == 1) return;
+#ifdef HAVE_MPI_H
   const int nbatch = (size-1)/bsize  + 1;
   for (int i = 0; i != nbatch; ++i)
     MPI_Allreduce(MPI_IN_PLACE, static_cast<void*>(a+i*bsize), (i+1 == nbatch ? size-i*bsize : bsize), MPI_DOUBLE, MPI_SUM, mpi_comm_);
@@ -125,8 +127,9 @@ void MPI_Interface::allreduce(double* a, const size_t size) const {
 
 
 void MPI_Interface::allreduce(int* a, const size_t size) const {
-#ifdef HAVE_MPI_H
   assert(size != 0);
+  if (world_size_ == 1) return;
+#ifdef HAVE_MPI_H
   const int nbatch = (size-1)/bsize  + 1;
   for (int i = 0; i != nbatch; ++i)
     MPI_Allreduce(MPI_IN_PLACE, static_cast<void*>(a+i*bsize), (i+1 == nbatch ? size-i*bsize : bsize), MPI_INT, MPI_SUM, mpi_comm_);
@@ -135,8 +138,9 @@ void MPI_Interface::allreduce(int* a, const size_t size) const {
 
 
 void MPI_Interface::allreduce(complex<double>* a, const size_t size) const {
-#ifdef HAVE_MPI_H
   assert(size != 0);
+  if (world_size_ == 1) return;
+#ifdef HAVE_MPI_H
   const int nbatch = (size-1)/bsize  + 1;
   for (int i = 0; i != nbatch; ++i)
     MPI_Allreduce(MPI_IN_PLACE, static_cast<void*>(a+i*bsize), (i+1 == nbatch ? size-i*bsize : bsize), MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, mpi_comm_);
@@ -145,9 +149,10 @@ void MPI_Interface::allreduce(complex<double>* a, const size_t size) const {
 
 
 void MPI_Interface::broadcast(size_t* a, const size_t size, const int root) const {
-#ifdef HAVE_MPI_H
   static_assert(sizeof(size_t) == sizeof(unsigned long long), "size_t is assumed to be the same size as unsigned long long");
   assert(size != 0);
+  if (world_size_ == 1) return;
+#ifdef HAVE_MPI_H
   const int nbatch = (size-1)/bsize  + 1;
   for (int i = 0; i != nbatch; ++i)
     MPI_Bcast(static_cast<void*>(a+i*bsize), (i+1 == nbatch ? size-i*bsize : bsize), MPI_UNSIGNED_LONG_LONG, root, mpi_comm_);
@@ -156,8 +161,9 @@ void MPI_Interface::broadcast(size_t* a, const size_t size, const int root) cons
 
 
 void MPI_Interface::broadcast(double* a, const size_t size, const int root) const {
-#ifdef HAVE_MPI_H
   assert(size != 0);
+  if (world_size_ == 1) return;
+#ifdef HAVE_MPI_H
   const int nbatch = (size-1)/bsize  + 1;
   for (int i = 0; i != nbatch; ++i)
     MPI_Bcast(static_cast<void*>(a+i*bsize), (i+1 == nbatch ? size-i*bsize : bsize), MPI_DOUBLE, root, mpi_comm_);
@@ -166,8 +172,9 @@ void MPI_Interface::broadcast(double* a, const size_t size, const int root) cons
 
 
 void MPI_Interface::broadcast(complex<double>* a, const size_t size, const int root) const {
-#ifdef HAVE_MPI_H
   assert(size != 0);
+  if (world_size_ == 1) return;
+#ifdef HAVE_MPI_H
   const int nbatch = (size-1)/bsize  + 1;
   for (int i = 0; i != nbatch; ++i)
     MPI_Bcast(static_cast<void*>(a+i*bsize), (i+1 == nbatch ? size-i*bsize : bsize), MPI_CXX_DOUBLE_COMPLEX, root, mpi_comm_);
@@ -176,6 +183,11 @@ void MPI_Interface::broadcast(complex<double>* a, const size_t size, const int r
 
 
 void MPI_Interface::allgather(const double* send, const size_t ssize, double* rec, const size_t rsize) const {
+  if (world_size_ == 1) {
+    assert(ssize == rsize);
+    copy_n(send, ssize, rec);
+    return;
+  }
 #ifdef HAVE_MPI_H
   // I hate const_cast. Blame the MPI C binding
   MPI_Allgather(const_cast<void*>(static_cast<const void*>(send)), ssize, MPI_DOUBLE, static_cast<void*>(rec), rsize, MPI_DOUBLE, mpi_comm_);
@@ -187,6 +199,11 @@ void MPI_Interface::allgather(const double* send, const size_t ssize, double* re
 
 
 void MPI_Interface::allgather(const complex<double>* send, const size_t ssize, complex<double>* rec, const size_t rsize) const {
+  if (world_size_ == 1) {
+    assert(ssize == rsize);
+    copy_n(send, ssize, rec);
+    return;
+  }
 #ifdef HAVE_MPI_H
   // I hate const_cast. Blame the MPI C binding
   MPI_Allgather(const_cast<void*>(static_cast<const void*>(send)), ssize, MPI_CXX_DOUBLE_COMPLEX, static_cast<void*>(rec), rsize, MPI_CXX_DOUBLE_COMPLEX, mpi_comm_);
@@ -198,6 +215,11 @@ void MPI_Interface::allgather(const complex<double>* send, const size_t ssize, c
 
 
 void MPI_Interface::allgather(const size_t* send, const size_t ssize, size_t* rec, const size_t rsize) const {
+  if (world_size_ == 1) {
+    assert(ssize == rsize);
+    copy_n(send, ssize, rec);
+    return;
+  }
 #ifdef HAVE_MPI_H
   static_assert(sizeof(size_t) == sizeof(unsigned long long), "size_t is assumed to be the same size as unsigned long long");
   // I hate const_cast. Blame the MPI C binding
@@ -210,6 +232,11 @@ void MPI_Interface::allgather(const size_t* send, const size_t ssize, size_t* re
 
 
 void MPI_Interface::allgather(const int* send, const size_t ssize, int* rec, const size_t rsize) const {
+  if (world_size_ == 1) {
+    assert(ssize == rsize);
+    copy_n(send, ssize, rec);
+    return;
+  }
 #ifdef HAVE_MPI_H
   // I hate const_cast. Blame the MPI C binding
   MPI_Allgather(const_cast<void*>(static_cast<const void*>(send)), ssize, MPI_INT, static_cast<void*>(rec), rsize, MPI_INT, mpi_comm_);
@@ -385,6 +412,7 @@ bool MPI_Interface::test(const int rq) {
 
 // MPI Communicators
 void MPI_Interface::split(const int n) {
+  if (world_size_ == 1) return;
 #ifdef HAVE_MPI_H
 #ifdef HAVE_SCALAPACK
   // make a map between MPI ranks and process numbers
@@ -418,6 +446,7 @@ void MPI_Interface::split(const int n) {
 
 
 void MPI_Interface::merge() {
+  if (world_size_ == 1) return;
 #ifdef HAVE_MPI_H
   MPI_Comm_free(&mpi_comm_);
 

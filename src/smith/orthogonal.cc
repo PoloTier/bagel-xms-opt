@@ -27,6 +27,7 @@
 
 #include <numeric>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <stdexcept>
 #ifdef _OPENMP
@@ -36,6 +37,7 @@
 #include "mkl_service.h"
 #endif
 #include <src/util/parallel/resources.h>
+#include <src/util/parallel/thread_budget.h>
 #include <src/smith/moint.h>
 #include <src/smith/orthogonal.h>
 #include <src/smith/smith_opt_config.h>
@@ -54,11 +56,10 @@ bool parallel_ortho_enabled() {
 bool ortho_fast_kernels_enabled() {
   const bool enabled = ::bagel::smith_opt::active_config().ortho_fast_kernels;
   if (enabled) {
-    static bool announced = false;
-    if (!announced) {
-      announced = true;
+    static std::once_flag announced;
+    std::call_once(announced, []() {
       std::cout << "ORTHO_FAST_KERNELS active (streaming_print_conv, zero_alloc_to_red_orth)" << std::endl;
-    }
+    });
   }
   return enabled;
 }
@@ -117,7 +118,7 @@ inline double apply_denom_update_panel(
     const MultiTensor_<double>& rmt,
     const MultiTensor_<double>* dmt,
     MultiTensor_<double>& amp) {
-  const int nth = static_cast<int>(resources__->max_num_threads());
+  const int nth = ::bagel::thread_budget::worker_threads();
   constexpr size_t panel = 4096;
   double sum2 = 0.0;
   if (overwrite) {
@@ -143,7 +144,7 @@ inline double apply_denom_update_panel(
             const size_t np = 1 + (n - 1) / panel;
             vector<double> partial(compute_norm ? np : 0, 0.0);
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static) num_threads(nth) if(np >= 2 && nth > 1 && !omp_in_parallel())
+            #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(np >= 2 && nth > 1)
 #endif
             for (size_t p = 0; p < np; ++p) {
               const size_t beg = p * panel;
@@ -212,13 +213,13 @@ inline double apply_denom_update_panel(
               if (is_imag) {
                 if (overwrite) {
 #ifdef _OPENMP
-                  #pragma omp parallel for schedule(static) num_threads(nth) if(n >= 16384 && nth > 1 && !omp_in_parallel())
+                  #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
 #endif
                   for (size_t j = 0; j < n; ++j)
                     op[j] = rp[j] * (-(1.0 / (dp[j] * dp[j] + shift2)));
                 } else {
 #ifdef _OPENMP
-                  #pragma omp parallel for schedule(static) num_threads(nth) if(n >= 16384 && nth > 1 && !omp_in_parallel())
+                  #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
 #endif
                   for (size_t j = 0; j < n; ++j)
                     op[j] += rp[j] * (-(1.0 / (dp[j] * dp[j] + shift2)));
@@ -226,13 +227,13 @@ inline double apply_denom_update_panel(
               } else {
                 if (overwrite) {
 #ifdef _OPENMP
-                  #pragma omp parallel for schedule(static) num_threads(nth) if(n >= 16384 && nth > 1 && !omp_in_parallel())
+                  #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
 #endif
                   for (size_t j = 0; j < n; ++j)
                     op[j] = rp[j] * (-(1.0 / (dp[j] + shift)));
                 } else {
 #ifdef _OPENMP
-                  #pragma omp parallel for schedule(static) num_threads(nth) if(n >= 16384 && nth > 1 && !omp_in_parallel())
+                  #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
 #endif
                   for (size_t j = 0; j < n; ++j)
                     op[j] += rp[j] * (-(1.0 / (dp[j] + shift)));
@@ -242,7 +243,7 @@ inline double apply_denom_update_panel(
               const size_t np = 1 + (n - 1) / panel;
               vector<double> partial(np, 0.0);
 #ifdef _OPENMP
-              #pragma omp parallel for schedule(static) num_threads(nth) if(np >= 2 && nth > 1 && !omp_in_parallel())
+              #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(np >= 2 && nth > 1)
 #endif
               for (size_t p = 0; p < np; ++p) {
                 const size_t beg = p * panel;
@@ -292,20 +293,15 @@ inline double apply_denom_update_panel(
 
 template<class Fn>
 void run_parallel_tiles(size_t count, Fn&& fn) {
-  const int nth = static_cast<int>(resources__->max_num_threads());
+  const int nth = ::bagel::thread_budget::worker_threads();
 #ifdef _OPENMP
-  if (nth > 1 && count >= 4 && !omp_in_parallel()) {
-    #pragma omp parallel num_threads(nth)
+  if (nth > 1 && count >= 4) {
+    #pragma omp parallel num_threads(nth) proc_bind(close)
     {
-#ifdef HAVE_MKL_H
-      const int old_mkl = mkl_set_num_threads_local(1);
-#endif
+      ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(1);
       #pragma omp for schedule(dynamic, 1)
       for (size_t idx = 0; idx < count; ++idx)
         fn(idx);
-#ifdef HAVE_MKL_H
-      mkl_set_num_threads_local(old_mkl);
-#endif
     }
     return;
   }
@@ -316,21 +312,16 @@ void run_parallel_tiles(size_t count, Fn&& fn) {
 
 template<class Fn>
 void run_parallel_tiles_ws(size_t count, Fn&& fn) {
-  const int nth = static_cast<int>(resources__->max_num_threads());
+  const int nth = ::bagel::thread_budget::worker_threads();
 #ifdef _OPENMP
-  if (nth > 1 && count >= 4 && !omp_in_parallel()) {
-    #pragma omp parallel num_threads(nth)
+  if (nth > 1 && count >= 4) {
+    #pragma omp parallel num_threads(nth) proc_bind(close)
     {
       OrthoWorkspace ws;
-#ifdef HAVE_MKL_H
-      const int old_mkl = mkl_set_num_threads_local(1);
-#endif
+      ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(1);
       #pragma omp for schedule(dynamic, 1)
       for (size_t idx = 0; idx < count; ++idx)
         fn(idx, ws);
-#ifdef HAVE_MKL_H
-      mkl_set_num_threads_local(old_mkl);
-#endif
     }
     return;
   }
@@ -691,7 +682,7 @@ shared_ptr<MultiTensor_<double>> Orthogonal_Basis::weight_by_denom(const int ist
       (auto_rt::pt2_denom_mode() >= 2) && sssr_ && imag_ && shift_ != 0.0 && mpi__->size() == 1;
   if (use_dview) {
     auto dview = denom_view();
-    const int nth = static_cast<int>(resources__->max_num_threads());
+    const int nth = ::bagel::thread_budget::worker_threads();
     constexpr size_t panel = 4096;
     auto mul_view = [&](const int iext, const shared_ptr<const Tensor_<double>>& t, shared_ptr<Tensor_<double>>& dst) {
       dst = t->clone();
@@ -703,7 +694,7 @@ shared_ptr<MultiTensor_<double>> Orthogonal_Basis::weight_by_denom(const int ist
             double* op = outp[0];
             const size_t np = 1 + (n - 1) / panel;
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static) num_threads(nth) if(np >= 2 && nth > 1 && !omp_in_parallel())
+            #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(np >= 2 && nth > 1)
 #endif
             for (size_t p = 0; p < np; ++p) {
               const size_t beg = p * panel;
@@ -729,7 +720,7 @@ shared_ptr<MultiTensor_<double>> Orthogonal_Basis::weight_by_denom(const int ist
     return out;
   }
   if (parallel_ortho_enabled() && mpi__->size() == 1) {
-    const int nth = static_cast<int>(resources__->max_num_threads());
+    const int nth = ::bagel::thread_budget::worker_threads();
     auto mul_tensor = [nth](const shared_ptr<const Tensor_<double>>& t,
                             const shared_ptr<const Tensor_<double>>& d,
                             shared_ptr<Tensor_<double>>& dst) {
@@ -1393,7 +1384,7 @@ void Orthogonal_Basis::transform_to_orthogonal(shared_ptr<const MultiTensor_<dou
   ensure_state_data(istate);
   // we put the transformed data in data_[istate].
   if (parallel_ortho_enabled() && mpi__->size() == 1) {
-    const int nth = static_cast<int>(resources__->max_num_threads());
+    const int nth = ::bagel::thread_budget::worker_threads();
     auto& mt = *data_[istate];
     for (size_t s = 0; s < mt.nref(); ++s) {
       mt.fac(s) = 0.0;
@@ -1403,7 +1394,7 @@ void Orthogonal_Basis::transform_to_orthogonal(shared_ptr<const MultiTensor_<dou
           [nth](size_t n, const vector<const double*>&, const vector<double*>& out) {
             double* p = out[0];
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static) num_threads(nth) if(n >= 16384 && nth > 1 && !omp_in_parallel())
+            #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
 #endif
             for (size_t j = 0; j < n; ++j)
               p[j] = 0.0;
@@ -1504,7 +1495,7 @@ void Orthogonal_Basis::transform_to_orthogonal_fused(
     const int istate,
     const double e0loc) {
   ensure_state_data(istate);
-  const int nth = static_cast<int>(resources__->max_num_threads());
+  const int nth = ::bagel::thread_budget::worker_threads();
   const double shift2 = shift_ * shift_;
   auto& mt = *data_[istate];
   for (size_t s = 0; s < mt.nref(); ++s) mt.fac(s) = 0.0;
@@ -1517,7 +1508,7 @@ void Orthogonal_Basis::transform_to_orthogonal_fused(
           const double* sp = in[0];
           double* dp = outp[0];
 #ifdef _OPENMP
-          #pragma omp parallel for schedule(static) num_threads(nth) if(n >= 16384 && nth > 1 && !omp_in_parallel())
+          #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
 #endif
           for (size_t j = 0; j < n; ++j)
             dp[j] = shift2 * sp[j];
@@ -2271,7 +2262,7 @@ shared_ptr<MultiTensor_<double>> Orthogonal_Basis::transform_to_redundant_impl(
   shared_ptr<const CASPT2::DenominatorView> dview = use_dview ? denom_view() : nullptr;
   const double* eig_ptr = eig_.data();
   const double e0_state = e0all_[istate];
-  const int nth = static_cast<int>(resources__->max_num_threads());
+  const int nth = ::bagel::thread_budget::worker_threads();
   for (int ist = 0; ist != nstates_; ++ist) {
     if (sssr_ && istate != ist) continue;
     if (can_reuse) {
@@ -2324,7 +2315,7 @@ shared_ptr<MultiTensor_<double>> Orthogonal_Basis::transform_to_redundant_impl(
             [nth](size_t n, const vector<const double*>&, const vector<double*>& outp) {
               double* p = outp[0];
 #ifdef _OPENMP
-              #pragma omp parallel for schedule(static) num_threads(nth) if(n >= 16384 && nth > 1 && !omp_in_parallel())
+              #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
 #endif
               for (size_t j = 0; j < n; ++j)
                 p[j] = 0.0;
@@ -3732,7 +3723,7 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
   if ((ortho_fast_kernels_enabled() || ((auto_rt::pt2_denom_mode() >= 2) && sssr_ && imag_ && shift_ != 0.0)) && mpi__->size() == 1) {
     double etot = 0.0;
     vector<double> esector(Excitations::total, 0.0);
-    const int nth = static_cast<int>(resources__->max_num_threads());
+    const int nth = ::bagel::thread_budget::worker_threads();
     const bool is_imag = imag_;
     const bool use_dview =
         (auto_rt::pt2_denom_mode() >= 2) && sssr_ && imag_ && shift_ != 0.0;
@@ -3757,7 +3748,7 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
               const size_t np = 1 + (n - 1) / panel;
               vector<double> partial(np, 0.0);
 #ifdef _OPENMP
-              #pragma omp parallel for schedule(static) num_threads(nth) if(np >= 2 && nth > 1 && !omp_in_parallel())
+              #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(np >= 2 && nth > 1)
 #endif
               for (size_t p = 0; p < np; ++p) {
                 const size_t beg = p * panel;
@@ -3788,7 +3779,7 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
             const size_t np = 1 + (n - 1) / panel;
             vector<double> partial(np, 0.0);
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static) num_threads(nth) if(np >= 8 && nth > 1 && !omp_in_parallel())
+            #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(np >= 8 && nth > 1)
 #endif
             for (size_t p = 0; p < np; ++p) {
               const size_t beg = p * panel;
@@ -3840,7 +3831,7 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
       const double* rb = rv.storage_window().local_data();
       vector<double> partial(tiles.size(), 0.0);
 #ifdef _OPENMP
-      #pragma omp parallel for schedule(dynamic, 1) num_threads(nth) if(tiles.size() >= 4 && nth > 1 && !omp_in_parallel())
+      #pragma omp parallel for schedule(dynamic, 1) num_threads(nth) proc_bind(close) if(tiles.size() >= 4 && nth > 1)
 #endif
       for (size_t idx = 0; idx < tiles.size(); ++idx) {
         const auto& ti = tiles[idx];
@@ -3982,7 +3973,7 @@ double Orthogonal_Basis::metric_dot(const Orthogonal_Basis& other, const int ist
     ensure_denom_materialized();
   const double* eig_ptr = eig_.data();
   const double e0_state = e0all_[istate];
-  const int nth = static_cast<int>(resources__->max_num_threads());
+  const int nth = ::bagel::thread_budget::worker_threads();
 
   auto diag_dot = [nth, dpow, istate, &dview](
                       const int iext,
@@ -4001,7 +3992,7 @@ double Orthogonal_Basis::metric_dot(const Orthogonal_Basis& other, const int ist
             const size_t np = 1 + (n - 1) / panel;
             vector<double> partial(np, 0.0);
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static) num_threads(nth) if(np >= 2 && nth > 1 && !omp_in_parallel())
+            #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(np >= 2 && nth > 1)
 #endif
             for (size_t p = 0; p < np; ++p) {
               const size_t beg = p * panel;
@@ -4042,7 +4033,7 @@ double Orthogonal_Basis::metric_dot(const Orthogonal_Basis& other, const int ist
           const size_t np = 1 + (n - 1) / panel;
           vector<double> partial(np, 0.0);
 #ifdef _OPENMP
-          #pragma omp parallel for schedule(static) num_threads(nth) if(np >= 8 && nth > 1 && !omp_in_parallel())
+          #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(np >= 8 && nth > 1)
 #endif
           for (size_t p = 0; p < np; ++p) {
             const size_t beg = p * panel;
@@ -4101,7 +4092,7 @@ double Orthogonal_Basis::metric_dot(const Orthogonal_Basis& other, const int ist
     const double* phi_p = (dpow > 0 && dview && iext != Excitations::aibj) ? dview->phi_ptr(istate, iext) : nullptr;
     vector<double> partial(tiles.size(), 0.0);
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic, 1) num_threads(nth) if(tiles.size() >= 4 && nth > 1 && !omp_in_parallel())
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(nth) proc_bind(close) if(tiles.size() >= 4 && nth > 1)
 #endif
     for (size_t idx = 0; idx < tiles.size(); ++idx) {
       const auto& ti = tiles[idx];

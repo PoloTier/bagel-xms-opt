@@ -33,6 +33,7 @@
 #include <omp.h>
 #endif
 #include <src/util/parallel/resources.h>
+#include <src/util/parallel/thread_budget.h>
 #include <src/smith/moint.h>
 #include <src/smith/smith_opt_config.h>
 #include <src/smith/orthogonal.h>
@@ -53,7 +54,7 @@ void Orthogonal_Basis::add_shift(shared_ptr<const Orthogonal_Basis> t, const int
 
   if (parallel_ortho_shift_enabled() && mpi__->size() == 1) {
     const double coeff = imag_ ? shift2 : shift_;
-    const int nth = static_cast<int>(resources__->max_num_threads());
+    const int nth = ::bagel::thread_budget::worker_threads();
     auto apply_tensor = [coeff, nth](const shared_ptr<const Tensor_<double>>& src,
                                      const shared_ptr<Tensor_<double>>& dst) {
       if (!src || !dst) return;

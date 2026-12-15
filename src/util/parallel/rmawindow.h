@@ -44,11 +44,14 @@ class RMATask {
     using MPI_Request = int; // just to compile
 #endif
   protected:
-    MPI_Request tag;
+    MPI_Request tag{};
     std::unique_ptr<DataType[]> buf;
+    bool completed_ = false;
   public:
-    RMATask(MPI_Request&& t) : tag(std::move(t)) { }
-    RMATask(MPI_Request&& t, std::unique_ptr<DataType[]>&& o) : tag(std::move(t)), buf(std::move(o)) { }
+    RMATask() : completed_(true) { }
+    explicit RMATask(std::unique_ptr<DataType[]>&& o) : buf(std::move(o)), completed_(true) { }
+    RMATask(MPI_Request&& t) : tag(std::move(t)), completed_(false) { }
+    RMATask(MPI_Request&& t, std::unique_ptr<DataType[]>&& o) : tag(std::move(t)), buf(std::move(o)), completed_(false) { }
     void wait();
     bool test();
 };
@@ -57,12 +60,16 @@ class RMATask {
 // window class
 template<typename DataType>
 class RMAWindow {
+  public:
+    enum class StorageKind { Uninitialized, MPIWindow, LocalHeap, LocalScratch };
+
   protected:
 #ifndef HAVE_MPI_H
     using MPI_Win = int; // just to compile
 #endif
-    MPI_Win win_;
-    DataType* win_base_;
+    MPI_Win win_{};
+    DataType* win_base_ = nullptr;
+    StorageKind storage_kind_ = StorageKind::Uninitialized;
 
     bool initialized_;
     void initialize(const bool zero_data);
@@ -75,6 +82,10 @@ class RMAWindow {
 
     void initialize();
     bool initialized() const { return initialized_; }
+    StorageKind storage_kind() const { return storage_kind_; }
+    bool is_local_storage() const {
+      return storage_kind_ == StorageKind::LocalHeap || storage_kind_ == StorageKind::LocalScratch;
+    }
     void zero();
     void scale(const DataType& a);
 

@@ -119,25 +119,23 @@ inline std::shared_ptr<const DiagFockCacheEntry> inspect_diag_fock(
   entry->tol = tol;
   entry->is_diagonal = all_finite && (max_offdiag <= tol);
   if (!entry->is_diagonal) {
-    static bool warned = false;
-    if (!warned) {
-      warned = true;
+    static std::once_flag warned;
+    std::call_once(warned, [&]() {
       std::cerr << "DIAG_FOCK fallback: closed/virt f1_ non-diagonal (finite=" << all_finite
                 << ", max_offdiag=" << max_offdiag
                 << " [closed=" << max_off_closed << ", virt=" << max_off_virt << "]"
                 << ", frob=" << entry->offdiag_frobenius
                 << ", max_diag=" << max_diag << ", tol=" << tol << ")\n";
-    }
+    });
   } else {
     if (smith_opt::active_config().diag_fock_debug) {
-      static bool logged = false;
-      if (!logged) {
-        logged = true;
+      static std::once_flag logged;
+      std::call_once(logged, [&]() {
         std::cerr << "DIAG_FOCK pass: max_offdiag=" << max_offdiag
                   << " [closed=" << max_off_closed << ", virt=" << max_off_virt << "]"
                   << ", frob=" << entry->offdiag_frobenius
                   << ", max_diag=" << max_diag << ", tol=" << tol << "\n";
-      }
+      });
     }
   }
   return entry;

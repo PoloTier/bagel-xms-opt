@@ -1584,8 +1584,8 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
       std::vector<double> c_all(M_int * total_ext);
 
 #ifdef _OPENMP
-      const int nth = std::min<int>(resources__->max_num_threads(), static_cast<int>(nb));
-      #pragma omp parallel num_threads(nth) if (nth > 1 && !omp_in_parallel())
+      const int nth = std::min<int>(::bagel::thread_budget::worker_threads(), static_cast<int>(nb));
+      #pragma omp parallel num_threads(nth) proc_bind(close) if (nth > 1)
 #endif
       {
         auto_rt::AutoWorkspace& ws = st.thread_ws();
@@ -1623,7 +1623,7 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
              M_int, N_tot, K_int, 1.0, cached_gamma6, ldA, b_all.data(), ldB, 0.0, c_all.data(), M_int);
 
 #ifdef _OPENMP
-      #pragma omp parallel num_threads(nth) if (nth > 1 && !omp_in_parallel())
+      #pragma omp parallel num_threads(nth) proc_bind(close) if (nth > 1)
 #endif
       {
         #pragma omp for schedule(static)
@@ -1665,7 +1665,11 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
     });
   } else if (!run_serial_small && k_tiles.size() >= 2
 #ifdef _OPENMP
+#ifndef SMITH_V2_MOCK_TENSOR
+             && ::bagel::thread_budget::worker_threads() > 1
+#else
              && !omp_in_parallel()
+#endif
 #endif
   ) {
     // Dual-level OpenMP fallback: out_tiles < 4 -> parallel reduction over k_tiles!
@@ -1682,7 +1686,7 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
 #ifdef _OPENMP
       const int nth = std::min<int>(
 #ifndef SMITH_V2_MOCK_TENSOR
-          static_cast<int>(resources__->max_num_threads()),
+          ::bagel::thread_budget::worker_threads(),
 #else
           omp_get_max_threads(),
 #endif
@@ -1690,7 +1694,7 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
       if (nth > 1) {
         double* accum_ptr = auto_rt::AutoWorkspace::ensure(st.k_red_accum, static_cast<size_t>(nth) * out_sz);
         std::fill_n(accum_ptr, static_cast<size_t>(nth) * out_sz, 0.0);
-        #pragma omp parallel num_threads(nth)
+        #pragma omp parallel num_threads(nth) proc_bind(close)
         {
 #ifdef HAVE_MKL_H
           const int prev_mkl = mkl_set_num_threads_local(1);
@@ -2097,12 +2101,12 @@ inline void run_ddot_step(ExecState& st, const DdotSpec& d) {
 #ifdef _OPENMP
   const int nth = std::min<int>(
 #ifndef SMITH_V2_MOCK_TENSOR
-      static_cast<int>(resources__->max_num_threads()),
+      ::bagel::thread_budget::worker_threads(),
 #else
-      omp_get_max_threads(),
+      (!omp_in_parallel() ? omp_get_max_threads() : 1),
 #endif
       static_cast<int>(k_tiles.size()));
-  #pragma omp parallel num_threads(nth) reduction(+:total) if (nth > 1 && k_tiles.size() > 1 && !omp_in_parallel())
+  #pragma omp parallel num_threads(nth) proc_bind(close) reduction(+:total) if (nth > 1 && k_tiles.size() > 1)
 #endif
   {
     auto_rt::AutoWorkspace& ws = st.thread_ws();
@@ -2491,11 +2495,12 @@ inline void run_streaming_chain_step(ExecState& st, const StreamChainSpec& sc, c
 
   int max_nth = 1;
 #ifdef _OPENMP
-  if (!omp_in_parallel() && jobs.size() > 1) {
+  if (jobs.size() > 1) {
 #ifndef SMITH_V2_MOCK_TENSOR
-    max_nth = std::min<int>(static_cast<int>(resources__->max_num_threads()), static_cast<int>(jobs.size()));
+    max_nth = std::min<int>(::bagel::thread_budget::worker_threads(), static_cast<int>(jobs.size()));
 #else
-    max_nth = std::min<int>(omp_get_max_threads(), static_cast<int>(jobs.size()));
+    if (!omp_in_parallel())
+      max_nth = std::min<int>(omp_get_max_threads(), static_cast<int>(jobs.size()));
 #endif
   }
 #endif
@@ -2685,14 +2690,14 @@ inline void run_streaming_chain_step(ExecState& st, const StreamChainSpec& sc, c
   };
 
 #ifdef _OPENMP
-  #pragma omp parallel num_threads(max_nth) if (max_nth > 1)
+  #pragma omp parallel num_threads(max_nth) proc_bind(close) if (max_nth > 1)
 #endif
   {
 #ifdef HAVE_MKL_H
     const int prev_mkl = mkl_set_num_threads_local(1);
 #endif
 #ifdef _OPENMP
-    const int tid = omp_get_thread_num();
+    const int tid = (max_nth > 1) ? omp_get_thread_num() : 0;
 #else
     const int tid = 0;
 #endif

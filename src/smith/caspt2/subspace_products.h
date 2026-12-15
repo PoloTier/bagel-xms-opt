@@ -8,12 +8,14 @@
 #include <src/smith/caspt2/denominator_view.h>
 #include <src/util/math/linearRM.h>
 #include <src/util/parallel/resources.h>
+#include <src/util/parallel/thread_budget.h>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #ifdef _OPENMP
@@ -27,17 +29,16 @@ namespace CASPT2 {
 inline bool fused_linear_rm_enabled() {
   const bool enabled = ::bagel::smith_opt::active_config().fused_linear_rm;
   if (enabled) {
-    static bool announced = false;
-    if (!announced) {
-      announced = true;
+    static std::once_flag announced;
+    std::call_once(announced, []() {
       std::cout << "FUSED_LINEAR_RM active (in_place_combine, fused_res_norm, recycled_buffers)" << std::endl;
-    }
+    });
   }
   return enabled;
 }
 
 inline void parallel_zero_multitensor(MultiTensor& mt) {
-  const int nth = static_cast<int>(resources__->max_num_threads());
+  const int nth = ::bagel::thread_budget::worker_threads();
   for (size_t s = 0; s < mt.nref(); ++s) {
     mt.fac(s) = 0.0;
     if (!mt.at(s)) continue;
@@ -46,7 +47,7 @@ inline void parallel_zero_multitensor(MultiTensor& mt) {
         [nth](size_t n, const std::vector<const double*>&, const std::vector<double*>& out) {
           double* p = out[0];
 #ifdef _OPENMP
-          #pragma omp parallel for schedule(static) num_threads(nth) if(n >= 16384 && nth > 1 && !omp_in_parallel())
+          #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
 #endif
           for (size_t j = 0; j < n; ++j)
             p[j] = 0.0;
@@ -55,7 +56,7 @@ inline void parallel_zero_multitensor(MultiTensor& mt) {
 }
 
 inline double parallel_norm_and_scale_multitensor(MultiTensor& mt) {
-  const int nth = static_cast<int>(resources__->max_num_threads());
+  const int nth = ::bagel::thread_budget::worker_threads();
   constexpr size_t panel_rows = 4096;
   double sum2 = 0.0;
   for (size_t s = 0; s < mt.nref(); ++s) {
@@ -69,7 +70,7 @@ inline double parallel_norm_and_scale_multitensor(MultiTensor& mt) {
           const size_t panels = 1 + (n - 1) / panel_rows;
           std::vector<double> partial(panels, 0.0);
 #ifdef _OPENMP
-          #pragma omp parallel for schedule(static) num_threads(nth) if(panels >= 8 && nth > 1 && !omp_in_parallel())
+          #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(panels >= 8 && nth > 1)
 #endif
           for (size_t k = 0; k < panels; ++k) {
             const size_t begin = k * panel_rows;
@@ -97,7 +98,7 @@ inline double parallel_norm_and_scale_multitensor(MultiTensor& mt) {
         [nth, inv](size_t n, const std::vector<const double*>&, const std::vector<double*>& out) {
           double* p = out[0];
 #ifdef _OPENMP
-          #pragma omp parallel for schedule(static) num_threads(nth) if(n >= 16384 && nth > 1 && !omp_in_parallel())
+          #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
 #endif
           for (size_t j = 0; j < n; ++j)
             p[j] *= inv;
@@ -107,7 +108,7 @@ inline double parallel_norm_and_scale_multitensor(MultiTensor& mt) {
 }
 
 inline double parallel_norm_multitensor(const MultiTensor& mt) {
-  const int nth = static_cast<int>(resources__->max_num_threads());
+  const int nth = ::bagel::thread_budget::worker_threads();
   constexpr size_t panel_rows = 4096;
   double sum2 = 0.0;
   for (size_t s = 0; s < mt.nref(); ++s) {
@@ -121,7 +122,7 @@ inline double parallel_norm_multitensor(const MultiTensor& mt) {
           const size_t panels = 1 + (n - 1) / panel_rows;
           std::vector<double> partial(panels, 0.0);
 #ifdef _OPENMP
-          #pragma omp parallel for schedule(static) num_threads(nth) if(panels >= 8 && nth > 1 && !omp_in_parallel())
+          #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(panels >= 8 && nth > 1)
 #endif
           for (size_t k = 0; k < panels; ++k) {
             const size_t begin = k * panel_rows;
@@ -164,7 +165,7 @@ class SolverWorkspace {
 
   std::shared_ptr<MultiTensor_<double>> acquire_matching(const MultiTensor_<double>& tmpl, bool zero_it) {
     auto out = std::make_shared<MultiTensor_<double>>(tmpl.nref());
-    const int nth = static_cast<int>(resources__->max_num_threads());
+    const int nth = ::bagel::thread_budget::worker_threads();
     for (size_t s = 0; s < tmpl.nref(); ++s) {
       const auto& ref = tmpl.at(s);
       if (!ref) continue;
@@ -188,7 +189,7 @@ class SolverWorkspace {
               [nth](size_t n, const std::vector<const double*>&, const std::vector<double*>& w) {
                 double* p = w[0];
 #ifdef _OPENMP
-                #pragma omp parallel for schedule(static) num_threads(nth) if(n >= 16384 && nth > 1 && !omp_in_parallel())
+                #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
 #endif
                 for (size_t j = 0; j < n; ++j)
                   p[j] = 0.0;
@@ -204,7 +205,7 @@ class SolverWorkspace {
 
   std::shared_ptr<MultiTensor_<double>> acquire_for_state(Orthogonal_Basis& ob, int istate, bool zero_it) {
     auto out = std::make_shared<MultiTensor_<double>>(Excitations::total);
-    const int nth = static_cast<int>(resources__->max_num_threads());
+    const int nth = ::bagel::thread_budget::worker_threads();
     for (int iext = 0; iext < static_cast<int>(Excitations::total); ++iext) {
       const std::vector<IndexRange> expected_ranges = ob.sector_ranges(iext, istate);
       size_t expected_size = 1;
@@ -230,7 +231,7 @@ class SolverWorkspace {
               [nth](size_t n, const std::vector<const double*>&, const std::vector<double*>& w) {
                 double* p = w[0];
 #ifdef _OPENMP
-                #pragma omp parallel for schedule(static) num_threads(nth) if(n >= 16384 && nth > 1 && !omp_in_parallel())
+                #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
 #endif
                 for (size_t j = 0; j < n; ++j)
                   p[j] = 0.0;
@@ -253,8 +254,9 @@ class BatchedSubspaceProducts {
 
   static int panel_threads(size_t panels) {
 #ifdef _OPENMP
-    if (!omp_in_parallel() && panels >= 8 && resources__)
-      return std::min<size_t>(panels, resources__->max_num_threads());
+    const int nth = ::bagel::thread_budget::worker_threads();
+    if (nth > 1 && panels >= 8)
+      return std::min<size_t>(panels, static_cast<size_t>(nth));
 #endif
     return 1;
   }

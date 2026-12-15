@@ -34,6 +34,7 @@
 #include <omp.h>
 #endif
 #include <src/util/parallel/resources.h>
+#include <src/util/parallel/thread_budget.h>
 #include <src/smith/mrci/MRCI.h>
 #include <src/smith/caspt2/CASPT2.h>
 #include <src/smith/relmrci/RelMRCI.h>
@@ -77,7 +78,7 @@ void CASPT2::CASPT2::diagonal(shared_ptr<Tensor> r, shared_ptr<const Tensor> t, 
             if (r->is_local(i0, i1, i2, i3) && r->get_size(i0, i1, i2, i3))
               tiles.push_back(Tile4{i0, i1, i2, i3});
 
-    const int nth = static_cast<int>(resources__->max_num_threads());
+    const int nth = ::bagel::thread_budget::worker_threads();
     const double* eig_ptr = eig_.data();
 #ifdef _OPENMP
     #pragma omp parallel num_threads(nth) if(tiles.size() >= 4 && nth > 1)

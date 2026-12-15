@@ -31,6 +31,7 @@
 #include <src/smith/tensor.h>
 #include <src/util/parallel/mpi_interface.h>
 #include <src/util/parallel/resources.h>
+#include <src/util/parallel/thread_budget.h>
 
 namespace bagel {
 namespace SMITH {
@@ -279,20 +280,15 @@ inline std::shared_ptr<Tensor> materialize_future(std::shared_ptr<Tensor> ft) {
 
 template <class Fn>
 inline void run_parallel_tiles(size_t count, Fn&& fn) {
-  const int nth = static_cast<int>(resources__->max_num_threads());
+  const int nth = ::bagel::thread_budget::worker_threads();
 #ifdef _OPENMP
-  if (nth > 1 && count >= 2 && !omp_in_parallel()) {
-    #pragma omp parallel num_threads(nth)
+  if (nth > 1 && count >= 2) {
+    #pragma omp parallel num_threads(nth) proc_bind(close)
     {
-#ifdef HAVE_MKL_H
-      const int old_mkl = mkl_set_num_threads_local(1);
-#endif
+      ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(1);
       #pragma omp for schedule(dynamic, 1)
       for (size_t idx = 0; idx < count; ++idx)
         fn(idx);
-#ifdef HAVE_MKL_H
-      mkl_set_num_threads_local(old_mkl);
-#endif
     }
     return;
   }

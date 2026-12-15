@@ -38,6 +38,7 @@
   #include "mkl_service.h"
 #endif
 #include <src/util/parallel/resources.h>
+#include <src/util/parallel/thread_budget.h>
 #include <src/smith/smith_opt_config.h>
 
 namespace bagel {
@@ -61,44 +62,41 @@ inline bool use_openmp_task_executor() {
 template<class T>
 void compute_subtasks(std::vector<std::shared_ptr<T>>& subtasks) {
   const size_t n = subtasks.size();
-  const int nth = static_cast<int>(resources__->max_num_threads());
+  const int nth = ::bagel::thread_budget::worker_threads();
   // not worth spawning threads for a single thread or a tiny task
   if (nth <= 1 || n < 16) {
     for (auto& i : subtasks)
       i->compute();
     return;
   }
-#ifdef HAVE_MKL_H
-  // avoid nested threading: BLAS stays single-threaded inside the parallel region
-  const int mkl_num = mkl_get_max_threads();
-  mkl_set_num_threads(1);
-#endif
 #ifdef _OPENMP
   if (use_openmp_task_executor()) {
     // The OpenMP runtime keeps its worker team alive across generated Tasks.
     // Dynamic scheduling is needed because tile contractions have very
     // different sizes even when they belong to the same generated Task.
-    #pragma omp parallel for schedule(dynamic, 1) num_threads(nth)
-    for (size_t i = 0; i < n; ++i)
-      subtasks[i]->compute();
+    #pragma omp parallel num_threads(nth) proc_bind(close)
+    {
+      ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(1);
+      #pragma omp for schedule(dynamic, 1)
+      for (size_t i = 0; i < n; ++i)
+        subtasks[i]->compute();
+    }
   } else
 #endif
   {
-  std::atomic<size_t> counter(0);
-  auto worker = [&counter, &subtasks, n]() {
-    for (size_t i = counter.fetch_add(1); i < n; i = counter.fetch_add(1))
-      subtasks[i]->compute();
-  };
-  std::vector<std::thread> threads;
-  threads.reserve(nth);
-  for (int t = 0; t != nth; ++t)
-    threads.emplace_back(worker);
-  for (auto& t : threads)
-    t.join();
+    std::atomic<size_t> counter(0);
+    auto worker = [&counter, &subtasks, n]() {
+      ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(1);
+      for (size_t i = counter.fetch_add(1); i < n; i = counter.fetch_add(1))
+        subtasks[i]->compute();
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(nth);
+    for (int t = 0; t != nth; ++t)
+      threads.emplace_back(worker);
+    for (auto& t : threads)
+      t.join();
   }
-#ifdef HAVE_MKL_H
-  mkl_set_num_threads(mkl_num);
-#endif
 }
 
 }

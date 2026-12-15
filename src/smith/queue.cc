@@ -32,6 +32,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
@@ -48,16 +49,16 @@ namespace {
 bool queue_liveness_enabled() {
   const bool enabled = ::bagel::smith_opt::active_config().queue_liveness;
   if (enabled) {
-    static bool announced = false;
-    if (!announced) {
-      announced = true;
+    static std::once_flag announced;
+    std::call_once(announced, []() {
       std::cout << "QUEUE_LIVENESS_OPT active (consumer-first DFS scheduling)" << std::endl;
-    }
+    });
   }
   return enabled;
 }
 
 struct QueueProfiler {
+  std::mutex mu;
   std::map<std::string, std::pair<size_t, double>> stats;
   bool enabled_now() const {
     return ::bagel::smith_opt::active_config().queue_profile;
@@ -124,6 +125,7 @@ shared_ptr<Task> Queue::next_compute() {
 
   if (prof_on) {
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::lock_guard<std::mutex> lock(prof.mu);
     auto& e = prof.stats[typeid(*out).name()];
     e.first += 1;
     e.second += dt;

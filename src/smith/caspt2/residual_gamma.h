@@ -212,10 +212,10 @@ inline void contract_residual_gamma(int k, int external, double coefficient, con
 #if defined(_OPENMP) && defined(HAVE_MKL_H)
   constexpr int panel = 64;
   const int panels = (k - 1) / panel + 1;
-  const int threads = std::min<int>(resources__->max_num_threads(), panels);
+  const int threads = std::min<int>(::bagel::thread_budget::worker_threads(), panels);
   if (threads > 1 && static_cast<size_t>(k) * k * external >= (1ul << 20) &&
-      use_openmp_task_executor() && !omp_in_parallel()) {
-    #pragma omp parallel num_threads(threads)
+      use_openmp_task_executor()) {
+    #pragma omp parallel num_threads(threads) proc_bind(close)
     {
       const int old = mkl_set_num_threads_local(1);
       #pragma omp for schedule(static)
@@ -274,8 +274,8 @@ class PackedResidualGammaTask : public Task {
       std::vector<double> rhs_all(static_cast<size_t>(k) * total_ext);
       std::vector<double> res_all(static_cast<size_t>(k) * total_ext);
 #ifdef _OPENMP
-      const int nth = std::min<int>(resources__->max_num_threads(), static_cast<int>(nb));
-      #pragma omp parallel for num_threads(nth) schedule(static) if(nth > 1 && !omp_in_parallel())
+      const int nth = std::min<int>(::bagel::thread_budget::worker_threads(), static_cast<int>(nb));
+      #pragma omp parallel for num_threads(nth) proc_bind(close) schedule(static) if(nth > 1)
 #endif
       for (size_t i = 0; i < nb; ++i) {
         auto packed = plan_.pack_rhs(*rhs_, active_, blocks[i]);
@@ -286,7 +286,7 @@ class PackedResidualGammaTask : public Task {
                               rhs_all.data(), gamma, res_all.data());
       double* out_base = const_cast<double*>(out_->storage_window().local_data());
 #ifdef _OPENMP
-      #pragma omp parallel for num_threads(nth) schedule(static) if(nth > 1 && !omp_in_parallel())
+      #pragma omp parallel for num_threads(nth) proc_bind(close) schedule(static) if(nth > 1)
 #endif
       for (size_t i = 0; i < nb; ++i) {
         const Index& e = blocks[i];
