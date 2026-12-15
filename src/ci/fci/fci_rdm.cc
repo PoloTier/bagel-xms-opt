@@ -32,6 +32,7 @@
 #include <omp.h>
 #endif
 #include <src/ci/fci/fci.h>
+#include <src/smith/smith_opt_config.h>
 #include <src/ci/fci/ci_deriv_pairs.h>
 #include <src/ci/fci/rdm4_vjp.h>
 #include <src/ci/fci/native_csf/native_context.h>
@@ -507,25 +508,13 @@ void normal_order_rdm34f(const RDM<2>& rdm2, const Matrix& fock, RDM<3>& rdm3, R
     }
 }
 
-int gram_panel_size(const char* name) {
-  const char* value = std::getenv(name);
-  if (!value) return 0;
-  char* end;
-  errno = 0;
-  const long width = std::strtol(value, &end, 10);
-  if (*value < '0' || *value > '9' || *end != '\0' || errno == ERANGE || width > numeric_limits<int>::max())
-    throw invalid_argument(string(name) + " must be 0 or a positive decimal integer within the BLAS integer range");
-  return static_cast<int>(width);
-}
-
 // Each determinant pass contributes E^T E to the same upper triangle. The default
 // is one DSYRK. In panel mode, GEMM handles the rectangles above each diagonal tile.
 void add_diagonal_gram(const Matrix& e, Matrix& gram, const double beta, const int panel, const int outer_panel) {
   const int h = gram.ndim(), k = e.ndim();
 #if defined(_OPENMP) && defined(HAVE_MKL_H)
   if (outer_panel > 0 && outer_panel < h && resources__->max_num_threads() > 1 && !omp_in_parallel()) {
-    const char* setting = std::getenv("BAGEL_RDM_GRAM_OUTER_TRACE");
-    const bool trace = setting && std::strcmp(setting, "1") == 0;
+    const bool trace = bagel::smith_opt::active_config().rdm_gram_outer_trace;
     std::chrono::steady_clock::time_point start;
     if (trace) start = std::chrono::steady_clock::now();
     int team = 0;
@@ -609,8 +598,9 @@ tuple<shared_ptr<RDM<3>>, shared_ptr<RDM<4>>> FCI::rdm34(const int ist, const in
     }
     if (diagonal) reduce_symmetric_gram(gram4);
   } else {
-  const int panel = gram_panel_size("BAGEL_RDM_GRAM_PANEL");
-  const int outer_panel = gram_panel_size("BAGEL_RDM_GRAM_OUTER_PANEL");
+  const auto& opt_cfg = bagel::smith_opt::active_config();
+  const int panel = opt_cfg.rdm_gram_panel;
+  const int outer_panel = opt_cfg.rdm_gram_outer_panel;
   auto detex = make_shared<Determinants>(norb_, nelea_, neleb_, false, /*mute=*/true);
   cc_->set_det(detex);
 

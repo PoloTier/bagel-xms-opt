@@ -2,7 +2,7 @@
 
 This repository contains a standalone, self-contained BAGEL 1.2.0 fork consolidating exact multi-reference XMS-CASPT2 energy, analytic nuclear gradient, and full nonadiabatic coupling matrix element (NACME) optimizations for multi-core CPU workstations and HPC nodes.
 
-All optimizations preserve the exact upstream SS-SR XMS-CASPT2 and SA-CASSCF equations without integral or amplitude truncations (`OPT_FIXED` baseline).
+All optimizations are **strictly controlled via JSON input (`"casscf_opt"` and `"smith_opt"`)** — zero non-OMP environment variables and zero `LD_PRELOAD` wrappers are required or used (`OMP_*` / `MKL_*` are only for standard OpenMP/MKL threading). All optimizations preserve the exact upstream SS-SR XMS-CASPT2 and SA-CASSCF equations without integral or amplitude truncations (`OPT_FIXED` baseline).
 
 ---
 
@@ -10,10 +10,10 @@ All optimizations preserve the exact upstream SS-SR XMS-CASPT2 and SA-CASSCF equ
 
 1. **SMITH3 / XMS-CASPT2 Solver & Kernel Acceleration (`src/smith/`)**
    - **Auto-generated V2 Fused Kernels (`generated_v2/`, `smith_v2_runtime.h`)**: Cost-model-guided DAG rewrites (diagonal Fock collapse, exact algebraic CSE, linear-combination view inlining, sector fusion, OpenMP inner/outer scheduling) for `CASPT2_residualq`, `MSCASPT2_densityq`, `MSCASPT2_deciq`, and `CASA_residualq`.
-   - **Lazy Orthogonal Denominator (`denominator_view.h`, `orthogonal.cc`)**: Avoids full materialized `denom` RMA window allocations (`BAGEL_PT2_PHASE2=1` / `BAGEL_PT2_DENOM=lazy`).
+   - **Lazy Orthogonal Denominator (`denominator_view.h`, `orthogonal.cc`)**: Avoids full materialized `denom` RMA window allocations (`pt2_denom: "lazy"`).
    - **Fused Linear-RM Davidson Updates (`CASPT2.cc`, `smith_opt_runtime.h`)**: Buffer reuse, fused norm/scale-to-redundant, fused residual-to-orthogonal (`B05`/`B06`/`B08`), projected residual reuse across lambda solves, and SS-SR mixed lambda source batching.
-   - **Direct 4-RDM & Imaginary Shift Gradient (`MSCASPT2_contract.cc`, `MSCASPT2_shift.cc`, `rdm4_vjp.inc`)**: Weighted 4-RDM contraction eliminating full `(8-index)` 4-RDM builds where possible, plus `fast_dshift` DGEMM contraction.
-   - **Single-Rank RMA Scratch Pool (`tools/rma_scratch_pool/`)**: `LD_PRELOAD` `PMPI` wrapper using private unlinked `O_TMPFILE` mappings with exact-size pooling (`BAGEL_RMA_SCRATCH_POOL=1`) to eliminate repeated `mmap`/`munmap`/page-fault overhead.
+   - **Direct 4-RDM & Imaginary Shift Gradient (`MSCASPT2_contract.cc`, `MSCASPT2_shift.cc`, `rdm4_vjp.inc`)**: Weighted 4-RDM contraction eliminating full (8-index) 4-RDM builds where possible, plus `dshift_fast` DGEMM contraction.
+   - **Built-in Single-Rank RMA Scratch Pool (`src/util/parallel/rma_scratch_pool.h`, `rmawindow.cc`)**: Native `MPI_Win_create` allocator inside `RMAWindow` using private unlinked `O_TMPFILE` mappings with exact-size pooling (`smith_opt.rma_scratch`) to eliminate repeated `mmap`/`munmap`/page-fault overhead.
 
 2. **DF-CASSCF & Z-CASSCF Optimization (`src/casopt/`, `src/multi/casscf/`, `src/grad/cpcasscf.cc`)**
    - **`packed_whitened` DF store** (`df_store.h`, `fock.cc`): Keeps packed whitened 3-index DF tensors resident for `O(N^2 N_aux)` projected exchange contractions.
@@ -33,25 +33,31 @@ All optimizations preserve the exact upstream SS-SR XMS-CASPT2 and SA-CASSCF equ
 Requires C++11/OpenMP MPI compiler, Boost (with `boost_mpi` & `boost_serialization`), and Intel MKL (or compatible BLAS/LAPACK):
 
 ```bash
-chmod +x scripts/build_local.sh scripts/bagel_xms_opt_env.sh
+chmod +x scripts/build_local.sh
 BOOST_DIR=/opt/boost_mpi MPI_IMPL=intel JOBS=4 ./scripts/build_local.sh
 ```
 
 Outputs are installed to `./install/`:
 - `./install/bin/BAGEL`
 - `./install/lib/libbagel.so.0`
-- `./install/lib/librma_scratch_pool.so`
 
 ---
 
-## Running Accelerated Calculations
+## Running Accelerated Calculations (Pure JSON, Zero Non-OMP Env Vars)
 
-Source the environment helper and run with `OMP_NUM_THREADS` / `MKL_NUM_THREADS` set to the physical core count (single-socket binding recommended up to socket core count):
+Set only standard OpenMP/MKL threading variables and run `BAGEL input.json`:
 
 ```bash
-source scripts/bagel_xms_opt_env.sh
+export PATH="$PWD/install/bin:$PATH"
+export LD_LIBRARY_PATH="$PWD/install/lib:${LD_LIBRARY_PATH:-}"
 export OMP_NUM_THREADS=16
 export MKL_NUM_THREADS=16
+export OMP_DYNAMIC=FALSE
+export MKL_DYNAMIC=FALSE
+export OMP_PROC_BIND=close
+export OMP_PLACES=cores
+export OMP_STACKSIZE=1G
+export OMP_MAX_ACTIVE_LEVELS=1
 BAGEL input.json
 ```
 
@@ -63,7 +69,7 @@ For singlet active spaces (`nspin = 0`):
 python3 tools/csf_table/generate_bgcsf.py --norb 10 --nelec 12 --out cas12-10.bgcsf
 ```
 
-Enable Native CSF in your `caspt2` method block alongside `casscf_opt`:
+Enable full Phase 2 XMS-CASPT2 / DF-CASSCF / RMA Scratch optimizations directly inside JSON (`"casscf_opt"` + `"smith_opt"`). When `"smith_opt": {"enabled": true}`, all Phase 1/2 SMITH3 optimizations and the built-in `/dev/shm` RMA scratch pool (`min_bytes = 8388608`, `pool = true`, `pool_max_mb = 2048`) default to ON and can be individually overridden:
 
 ```json
 {
@@ -80,6 +86,17 @@ Enable Native CSF in your `caspt2` method block alongside `casscf_opt`:
     "df_store": "packed_whitened",
     "denominator": "exact_batched",
     "optimizer_model": "so_sci_lbfgs"
+  },
+  "smith_opt": {
+    "enabled": true,
+    "profile": false,
+    "rma_scratch": {
+      "enabled": true,
+      "dir": "/dev/shm",
+      "min_bytes": 8388608,
+      "pool": true,
+      "pool_max_mb": 2048
+    }
   },
   "smith": {
     "method": "caspt2",

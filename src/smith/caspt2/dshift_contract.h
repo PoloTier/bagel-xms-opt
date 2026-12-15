@@ -25,6 +25,9 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#ifndef DSHIFT_CONTRACT_STANDALONE
+#include <src/smith/smith_opt_config.h>
+#endif
 
 #ifdef DSHIFT_CONTRACT_STANDALONE
 extern "C" void dgemm_(const char* transa, const char* transb, const int* m, const int* n, const int* k,
@@ -392,8 +395,11 @@ void amplitude_pair_terms(const TensorT& t, const TensorT& l, const TensorT& d, 
 // (bra, ket) pair alive for the whole call.  Allowed while that fits the budget
 // BAGEL_DSHIFT_RDM_CACHE_MB (default 1024 MB); above it every call rebuilds them (legacy behaviour).
 inline bool feed_rdm_cache_fits(const size_t nact, const int nstates, const bool sssr) {
-  const char* env = std::getenv("BAGEL_DSHIFT_RDM_CACHE_MB");
-  const double budget = (env ? std::atof(env) : 1024.0) * 1024.0 * 1024.0;
+#ifdef DSHIFT_CONTRACT_STANDALONE
+  const double budget = 1024.0 * 1024.0 * 1024.0;
+#else
+  const double budget = ::bagel::smith_opt::active_config().dshift_rdm_cache_mb * 1024.0 * 1024.0;
+#endif
   const double n2 = static_cast<double>(nact) * nact;
   const double per_pair = 8.0 * (n2 + n2 * n2 + n2 * n2 * n2 + n2 * n2 * n2 * n2);
   const double npairs = sssr ? nstates : static_cast<double>(nstates) * nstates;

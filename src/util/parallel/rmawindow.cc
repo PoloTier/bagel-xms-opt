@@ -30,6 +30,7 @@
 #include <vector>
 #include <src/util/math/algo.h>
 #include <src/util/parallel/rmawindow.h>
+#include <src/util/parallel/rma_scratch_pool.h>
 #include <src/util/parallel/mpi_interface.h>
 #include <src/util/parallel/resources.h>
 
@@ -112,8 +113,14 @@ template<typename DataType>
 void RMAWindow<DataType>::initialize(const bool zero_data) {
 #ifdef HAVE_MPI_H
   assert(!initialized_);
-  // allocate a window
-  MPI_Win_allocate(localsize()*sizeof(DataType), sizeof(DataType), MPI_INFO_NULL, mpi__->mpi_comm(), &win_base_, &win_);
+  // allocate a window (using native JSON-configured RMA scratch pool when eligible on rank=1)
+  void* scratch_base = nullptr;
+  if (mpi__->size() == 1 && rma_scratch::try_allocate(localsize() * sizeof(DataType), scratch_base)) {
+    win_base_ = static_cast<DataType*>(scratch_base);
+    MPI_Win_create(win_base_, localsize() * sizeof(DataType), sizeof(DataType), MPI_INFO_NULL, mpi__->mpi_comm(), &win_);
+  } else {
+    MPI_Win_allocate(localsize()*sizeof(DataType), sizeof(DataType), MPI_INFO_NULL, mpi__->mpi_comm(), &win_base_, &win_);
+  }
   MPI_Win_lock_all(MPI_MODE_NOCHECK, win_);
 
   initialized_ = true;
@@ -129,6 +136,7 @@ RMAWindow<DataType>::~RMAWindow() {
   assert(initialized_);
   MPI_Win_unlock_all(win_);
   MPI_Win_free(&win_);
+  rma_scratch::release(win_base_);
 #endif
 }
 

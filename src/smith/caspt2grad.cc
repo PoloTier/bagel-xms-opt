@@ -44,9 +44,10 @@ using namespace std;
 using namespace bagel;
 
 CASPT2Grad::CASPT2Grad(shared_ptr<const PTree> inp, shared_ptr<const Geometry> geom, shared_ptr<const Reference> ref)
-  : Method(inp, geom, ref) {
+  : Method(inp, geom, ref), opt_cfg_(smith_opt::parse_config(inp)) {
 #ifdef COMPILE_SMITH
   Timer timer;
+  smith_opt::ScopedSmithOptGuard opt_guard(opt_cfg_);
 
   native_csf::Context reference_context;
   const bool use_csf=native_csf::requested(inp);
@@ -95,9 +96,14 @@ CASPT2Grad::CASPT2Grad(shared_ptr<const PTree> inp, shared_ptr<const Geometry> g
 // compute smith and set rdms and ci deriv to a member
 void CASPT2Grad::compute() {
 #ifdef COMPILE_SMITH
+  smith_opt::ScopedSmithOptGuard opt_guard(opt_cfg_);
 
   // construct SMITH here
   shared_ptr<PTree> smithinput = idata_->get_child("smith");
+  if (!smithinput->get_child_optional("smith_opt")) {
+    if (auto opt_node = idata_->get_child_optional("smith_opt"))
+      smithinput->add_child("smith_opt", opt_node);
+  }
 
   if (native_csf::requested(idata_)) {
     smithinput->put("ci_basis","csf");
@@ -191,6 +197,7 @@ void GradEval<CASPT2Grad>::compute_dipole() const {
 
 void CASPT2Grad::compute_gradient(const int istate, const int jstate, shared_ptr<const NacmType> nacmtype, const bool nocider) {
 #ifdef COMPILE_SMITH
+  smith_opt::ScopedSmithOptGuard opt_guard(opt_cfg_);
   const int nclosed = ref_->nclosed();
   const int nact = ref_->nact();
   const int nocc = ref_->nocc();
@@ -321,6 +328,7 @@ tuple<shared_ptr<const DFHalfDist>, shared_ptr<const DFHalfDist>, shared_ptr<con
 template<>
 shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared_ptr<const GradInfo> gradinfo) {
 #ifdef COMPILE_SMITH
+  smith_opt::ScopedSmithOptGuard opt_guard(task_->opt_config());
   const int istate = gradinfo->target_state();
   const int jstate = (jobtitle == "nacme") ? gradinfo->target_state2() : istate;
 

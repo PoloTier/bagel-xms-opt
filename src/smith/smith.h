@@ -36,6 +36,7 @@
 #include <src/wfn/method.h>
 #include <src/wfn/reference.h>
 #include <src/smith/tensor.h>
+#include <src/smith/smith_opt_config.h>
 #include <src/grad/nacmtype.h>
 
 namespace bagel {
@@ -70,9 +71,11 @@ class Smith : public Method {
     std::shared_ptr<const Matrix> vd1_;
 
     std::shared_ptr<const Matrix> coeff_;
+    smith_opt::SmithOptConfig opt_cfg_;
 
   public:
     Smith(std::shared_ptr<const PTree>, std::shared_ptr<const Geometry>, std::shared_ptr<const Reference>);
+    const smith_opt::SmithOptConfig& opt_config() const { return opt_cfg_; }
 
     void compute() override;
     // Gradient module to be separated

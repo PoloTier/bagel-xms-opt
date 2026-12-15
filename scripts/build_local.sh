@@ -16,18 +16,12 @@ if [[ -f "$ONEAPI_SETVARS" ]]; then
   set -u
 fi
 
-MPICC_BIN="${MPICC:-}"
-if [[ -z "$MPICC_BIN" ]]; then
-  MPICC_BIN="$(command -v mpicc || command -v mpiicx)"
-fi
-
-echo "=== Building BAGEL XMS-CASPT2 / DF-CASSCF / Native CSF ==="
+echo "=== Building BAGEL XMS-CASPT2 / DF-CASSCF / Native CSF (Pure JSON Config) ==="
 echo "  REPO_ROOT : $REPO_ROOT"
 echo "  BUILD_DIR : $BUILD_DIR"
 echo "  PREFIX    : $PREFIX"
 echo "  BOOST_DIR : $BOOST_DIR"
 echo "  MPI_IMPL  : $MPI_IMPL"
-echo "  MPICC     : $MPICC_BIN"
 echo "  JOBS      : $JOBS"
 
 # Prevent autotools from attempting regeneration on fresh git checkouts.
@@ -53,12 +47,6 @@ CONFIGURE_ARGS=(
 make -j"$JOBS"
 make install
 
-echo "=== Building RMA scratch pool (librma_scratch_pool.so) ==="
-make -C "$REPO_ROOT/tools/rma_scratch_pool" MPICC="$MPICC_BIN" clean all
-mkdir -p "$PREFIX/lib"
-cp -f "$REPO_ROOT/tools/rma_scratch_pool/librma_scratch_pool.so" "$PREFIX/lib/librma_scratch_pool.so"
-
 echo "=== Build complete ==="
-echo "  BAGEL     : $PREFIX/bin/BAGEL"
-echo "  libbagel  : $PREFIX/lib/libbagel.so.0"
-echo "  RMA pool  : $PREFIX/lib/librma_scratch_pool.so"
+echo "  BAGEL    : $PREFIX/bin/BAGEL"
+echo "  libbagel : $PREFIX/lib/libbagel.so.0"

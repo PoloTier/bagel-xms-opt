@@ -1,6 +1,8 @@
 // Store the CI part of the Z Krylov vectors in one fixed singlet basis.
 #pragma once
 #include <src/ci/fci/csf_rdm4.h>
+#include <src/ci/fci/native_csf/native_context.h>
+#include <src/casopt/context.h>
 #include <src/ci/fci/dvec.h>
 #include <src/util/math/linearRM.h>
 #include <src/util/math/pairfile.h>
@@ -47,9 +49,11 @@ public:
       original_.reset(new LinearRM<Original>(max,rhs));
       return;
     }
-    const char* path = std::getenv("BAGEL_Z_CSF_TABLE");
+    const std::string& cfg_path = casopt::active_config().z_csf_table;
+    const char* path = !cfg_path.empty() ? cfg_path.c_str()
+        : (native_csf::current() ? native_csf::current()->table_path.c_str() : nullptr);
     if (!path || !*path || mpi__->size() != 1)
-      throw std::invalid_argument("Z CSF Krylov requires BAGEL_Z_CSF_TABLE and one MPI rank");
+      throw std::invalid_argument("Z CSF Krylov requires casscf_opt.z_csf_table (or ci_basis=csf) and one MPI rank");
     table_ = csf_rdm4::load(path,det_->norb(),det_->nelea(),det_->neleb(),det_->size());
     compact_.reset(new LinearRM<Compact>(max,pack(rhs)));
   }

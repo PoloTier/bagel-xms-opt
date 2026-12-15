@@ -239,56 +239,12 @@ struct AutoWorkspace {
 inline bool v2_profile_enabled() { return false; }
 inline void record_v2_profile(const char*, const char*, double, double) {}
 
-inline bool mock_bool_env_or(const char* name, bool fallback) {
-  const char* env = std::getenv(name);
-  if (!env) return fallback;
-  const std::string val(env);
-  if (val == "0") return false;
-  if (val == "1") return true;
-  throw std::invalid_argument(std::string(name) + " must be 0 or 1");
-}
-
-inline bool v2_phase2_enabled() {
-  return mock_bool_env_or("BAGEL_V2_PHASE2", false);
-}
-
-inline bool v2_single_zero_enabled() {
-  return mock_bool_env_or("BAGEL_V2_SINGLE_ZERO", v2_phase2_enabled());
-}
-
-inline bool v2_pair_direct_enabled() {
-  return mock_bool_env_or("BAGEL_V2_PAIR_DIRECT", v2_phase2_enabled());
-}
-
-inline int v2_stream_mode() {
-  const char* env = std::getenv("BAGEL_V2_STREAM");
-  const std::string val = env ? env : (v2_phase2_enabled() ? "all" : "off");
-  if (val == "off" || val == "0") return 0;
-  if (val == "ordered" || val == "1") return 1;
-  if (val == "paired" || val == "2") return 2;
-  if (val == "all" || val == "3") return 3;
-  throw std::invalid_argument("BAGEL_V2_STREAM must be off|ordered|paired|all");
-}
-
-inline bool v2_stream_label_allowed(const char* label) {
-  const char* env = std::getenv("BAGEL_V2_STREAM_ALLOW");
-  if (!env || !*env) return true;
-  if (!label) return false;
-  std::string s(env);
-  size_t pos = 0;
-  while (pos < s.size()) {
-    size_t comma = s.find(',', pos);
-    std::string tok = (comma == std::string::npos) ? s.substr(pos) : s.substr(pos, comma - pos);
-    if (!tok.empty() && tok == label) return true;
-    if (comma == std::string::npos) break;
-    pos = comma + 1;
-  }
-  return false;
-}
-
-inline bool v2_small_work_enabled() {
-  return mock_bool_env_or("BAGEL_V2_SMALL_WORK", v2_phase2_enabled());
-}
+inline bool v2_phase2_enabled() { return false; }
+inline bool v2_single_zero_enabled() { return false; }
+inline bool v2_pair_direct_enabled() { return false; }
+inline int v2_stream_mode() { return 0; }
+inline bool v2_stream_label_allowed(const char*) { return true; }
+inline bool v2_small_work_enabled() { return false; }
 
 template <typename Fn>
 inline void run_parallel_tiles(size_t ntiles, Fn&& fn) {
@@ -2961,10 +2917,11 @@ class V2QueueTask final : public Task {
     }
 
     const bool do_prof = auto_rt::v2_profile_enabled();
-    static const bool do_trace = [] {
-      const char* e = std::getenv("BAGEL_V2_TRACE");
-      return e && std::string(e) == "1";
-    }();
+#ifdef SMITH_V2_MOCK_TENSOR
+    const bool do_trace = false;
+#else
+    const bool do_trace = ::bagel::smith_opt::active_config().v2_trace;
+#endif
     if (do_trace) {
       std::cerr << "[V2_TRACE] enter " << table_.queue_name
                 << " steps=" << table_.num_steps

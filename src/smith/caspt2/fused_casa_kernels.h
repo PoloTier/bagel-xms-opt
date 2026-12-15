@@ -15,42 +15,22 @@
 #include <vector>
 #include <omp.h>
 #include <src/smith/caspt2/fused_residual_kernels.h>
+#include <src/smith/smith_opt_config.h>
 
 namespace bagel {
 namespace SMITH {
 namespace dagopt {
 
 inline bool casa_fused_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_CASA_FUSED");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1")
-      throw std::invalid_argument("BAGEL_CASA_FUSED must be 0 or 1");
-    return mode == "1";
-  }();
-  return enabled;
+  return ::bagel::smith_opt::active_config().casa_fused;
 }
 
 inline bool casa_linear_rm_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_CASA_LINEAR_RM");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1")
-      throw std::invalid_argument("BAGEL_CASA_LINEAR_RM must be 0 or 1");
-    return mode == "1";
-  }();
-  return enabled;
+  return ::bagel::smith_opt::active_config().casa_linear_rm;
 }
 
 inline bool casa_gamma_cache_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_CASA_GAMMA_CACHE");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1")
-      throw std::invalid_argument("BAGEL_CASA_GAMMA_CACHE must be 0 or 1");
-    return mode == "1";
-  }();
-  return enabled;
+  return ::bagel::smith_opt::active_config().casa_gamma_cache;
 }
 
 // Loop-invariant cache for MS-CAS/A Dyall-Hamiltonian Gamma FutureTensors

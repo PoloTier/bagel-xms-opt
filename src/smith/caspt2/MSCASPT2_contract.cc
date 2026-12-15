@@ -26,6 +26,7 @@
 #ifdef COMPILE_SMITH
 
 #include <src/smith/caspt2/MSCASPT2.h>
+#include <src/smith/smith_opt_config.h>
 #include <src/ci/fci/ci_deriv_pairs.h>
 #include <src/ci/fci/csf_rdm4.h>
 #include <src/ci/fci/native_csf/native_context.h>
@@ -163,15 +164,9 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
   const size_t npass = std::max(requested_passes, (ndet-1)/max_blas_rows+1);
   const size_t nsize = (ndet - 1) / npass + 1;
 
-  const char* requested = std::getenv("BAGEL_CI_DERIVATIVE");
-  const std::string mode = requested ? requested : "packed";
-  if (mode != "packed" && mode != "legacy")
-    throw std::invalid_argument("BAGEL_CI_DERIVATIVE must be packed or legacy");
-  const char* setting = std::getenv("BAGEL_CI_FOCK_FOLD");
-  const std::string fold_setting = setting ? setting : "0";
-  if (fold_setting != "0" && fold_setting != "1")
-    throw std::invalid_argument("BAGEL_CI_FOCK_FOLD must be 0 or 1");
-  const bool fold_fock = fold_setting == "1" && mode == "packed";
+  const auto& opt_cfg = ::bagel::smith_opt::active_config();
+  const std::string& mode = opt_cfg.ci_derivative;
+  const bool fold_fock = opt_cfg.ci_fock_fold && mode == "packed";
   // The same packed densities serve both backends and all row slabs of a bra.
   auto make_weights = [&](int nst, bool fold) {
     std::unique_ptr<PackedCIDensities> weights(new PackedCIDensities(norb2,nstates));
@@ -182,13 +177,10 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
     return weights;
   };
   std::shared_ptr<Dvec> csf_check;
-  const char* backend=std::getenv("BAGEL_CI_CSF");
-  const std::string csf_mode=native ? "1" : (backend ? backend : "0");
-  if (csf_mode!="0" && csf_mode!="1" && csf_mode!="check")
-    throw std::invalid_argument("BAGEL_CI_CSF must be 0, 1 or check");
+  const std::string csf_mode = native ? "1" : opt_cfg.ci_csf;
   if (csf_mode!="0") {
-    const char* path=std::getenv("BAGEL_CI_CSF_TABLE");
-    if (!path || !*path) path=std::getenv("BAGEL_RDM4_CSF_TABLE");
+    const char* path = !opt_cfg.ci_csf_table.empty() ? opt_cfg.ci_csf_table.c_str()
+        : (!opt_cfg.rdm4_csf_table.empty() ? opt_cfg.rdm4_csf_table.c_str() : nullptr);
     if (native) path=native->table_path.c_str();
     const auto det=info_->ref()->ciwfn()->det();
     const auto ci=info_->ref()->civectors();

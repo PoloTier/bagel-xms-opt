@@ -34,6 +34,7 @@
 #include <src/smith/extrap.h>
 #include <src/smith/moint.h>
 #include <src/smith/spinfreebase.h>
+#include <src/smith/smith_opt_config.h>
 #include <src/smith/caspt2/direct_rdm4.h>
 #include <src/smith/rdm_bra_plan.h>
 #include <src/smith/smith_util.h>
@@ -288,13 +289,8 @@ int rdm_bra_width(int nstates, size_t ndet, int nact) {
   const double per_ket = sizeof(double) * (ndet + 2*q*p + 2*p*p*p + p + p*p);
   const double blas_width = numeric_limits<int>::max() / (2 * p);
   int width = static_cast<int>(max(1.0, min<double>(nstates, min(blas_width, available / per_ket))));
-  if (const char* env = getenv("BAGEL_RDM_BRA_MAX_KETS")) {
-    const string value(env);
-    if (value.empty() || value.find_first_not_of("0123456789") != string::npos)
-      throw runtime_error("BAGEL_RDM_BRA_MAX_KETS must be a positive integer");
-    const int limit = stoi(value);
-    if (limit < 1)
-      throw runtime_error("BAGEL_RDM_BRA_MAX_KETS must be a positive integer");
+  const int limit = smith_opt::active_config().rdm_bra_max_kets;
+  if (limit > 0) {
     width = min(width, limit);
   }
   return width;
@@ -381,10 +377,7 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
   // density1q/density2q).  rdm34f() provides those without forming rdm4 -- the CASPT2 energy path.
   // BAGEL_SSSR_OFFDIAG_RDM4 = f (default) | full (legacy: rdm4 for every pair) | check (both; compare
   // rdm3/rdm4f of the two routes and keep the legacy values).
-  const char* offdiag_env = getenv("BAGEL_SSSR_OFFDIAG_RDM4");
-  const string offdiag_mode = offdiag_env ? offdiag_env : "f";
-  if (offdiag_mode != "f" && offdiag_mode != "full" && offdiag_mode != "check")
-    throw runtime_error("BAGEL_SSSR_OFFDIAG_RDM4 must be f, full or check");
+  const string& offdiag_mode = smith_opt::active_config().sssr_offdiag_rdm4;
   const bool skip_offdiag_rdm4 = build_full_diagonal && info_->sssr() && offdiag_mode != "full";
   if (skip_offdiag_rdm4)
     cout << "    * SS-SR: full rdm4 only for diagonal state pairs (off-diagonal pairs via rdm34f"
@@ -429,15 +422,12 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
     store_pair(bra, ket, rdm);
   };
 
-  const char* batch_env = getenv("BAGEL_RDM_BRA_BATCH");
-  const string batch_mode = batch_env ? batch_env : "0";
-  if (batch_mode != "0" && batch_mode != "1")
-    throw runtime_error("BAGEL_RDM_BRA_BATCH must be 0 or 1");
+  const bool batch_enabled = smith_opt::active_config().rdm_bra_batch;
   const double orbital_pairs = static_cast<double>(nact) * nact;
   const bool panel_fits_blas = nact > 0 && orbital_pairs * (orbital_pairs + 1) / 2 <= numeric_limits<int>::max();
   const bool eligible = nstates > 1 && panel_fits_blas && info_->sssr() && info_->do_ms() && info_->method() == "caspt2"
                      && info_->external_rdm().empty() && offdiag_mode == "f";
-  const bool batch = batch_mode == "1" && eligible;
+  const bool batch = batch_enabled && eligible;
   size_t bra_groups = 0, batches = 0, local_slabs = 0, global_slabs = 0;
   int width = 0;
   if (batch) {

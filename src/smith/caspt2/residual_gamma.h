@@ -69,22 +69,7 @@ class ResidualGammaCache {
   size_t small_builds_ = 0, small_hits_ = 0;
 
   static size_t limit() {
-    static const size_t bytes = []() -> size_t {
-      const char* env = std::getenv("BAGEL_RESIDUAL_GAMMA_MB");
-      size_t mib = 128;
-      if (env) {
-        const std::string s(env);
-        size_t end = 0;
-        if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos)
-          throw std::invalid_argument("BAGEL_RESIDUAL_GAMMA_MB requires a nonnegative integer");
-        const auto value = std::stoull(s, &end);
-        if (end != s.size() || value > std::numeric_limits<size_t>::max() / (1024 * 1024))
-          throw std::invalid_argument("BAGEL_RESIDUAL_GAMMA_MB is too large");
-        mib = value;
-      }
-      return mib * 1024 * 1024;
-    }();
-    return bytes;
+    return ::bagel::smith_opt::active_config().residual_gamma_mb * 1024 * 1024;
   }
 
 public:
@@ -98,7 +83,7 @@ public:
   }
 
   ~ResidualGammaCache() {
-    if ((used_ || small_builds_) && std::getenv("BAGEL_RESIDUAL_GAMMA_REPORT"))
+    if ((used_ || small_builds_) && ::bagel::smith_opt::active_config().residual_gamma_report)
       std::clog << "    * residual Gamma cache: " << builds_ << " builds, " << hits_
                 << " hits, " << used_ << " packed bytes; small_gammas: "
                 << small_builds_ << " builds, " << small_hits_ << " hits" << std::endl;
@@ -249,8 +234,9 @@ inline void contract_residual_gamma(int k, int external, double coefficient, con
 }
 
 inline bool residual_gamma_coalesce_enabled(size_t gamma_bytes) {
-  if (const char* env = std::getenv("BAGEL_RESIDUAL_GAMMA_COALESCE")) {
-    return std::string(env) == "1";
+  const int override_flag = ::bagel::smith_opt::active_config().residual_gamma_coalesce;
+  if (override_flag >= 0) {
+    return override_flag == 1;
   }
   // L3-aware Roofline gate: only coalesce free-index tiles when the contracted 6-index Gamma
   // exceeds L3 cache (16 MiB, e.g. nact >= 12 where 12^6 * 8 = 23.9 MB > L3).

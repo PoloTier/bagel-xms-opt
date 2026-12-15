@@ -25,6 +25,7 @@
 #include "mkl_service.h"
 #endif
 #include <src/smith/indexrange.h>
+#include <src/smith/smith_opt_config.h>
 #include <src/smith/storage.h>
 #include <src/smith/task.h>
 #include <src/smith/tensor.h>
@@ -38,15 +39,7 @@ namespace auto_rt {
 using Tensor = Tensor_<double>;
 
 inline int auto_codegen_mode() {
-  static const int mode = [] {
-    const char* env = std::getenv("BAGEL_AUTO_CODEGEN");
-    const std::string val = env ? env : "0";
-    if (val == "0") return 0;
-    if (val == "1") return 1;
-    if (val == "2") return 2;
-    throw std::invalid_argument("BAGEL_AUTO_CODEGEN must be 0, 1, or 2");
-  }();
-  return mode;
+  return ::bagel::smith_opt::active_config().auto_codegen;
 }
 
 inline bool auto_codegen_enabled() {
@@ -58,87 +51,36 @@ inline bool auto_codegen_v2_enabled() {
 }
 
 inline bool v2_pair_k40_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_V2_PAIR_K40");
-    const std::string val = env ? env : "0";
-    if (val == "0") return false;
-    if (val == "1") return true;
-    throw std::invalid_argument("BAGEL_V2_PAIR_K40 must be 0 or 1");
-  }();
-  return enabled;
+  return ::bagel::smith_opt::active_config().v2_pair_k40;
 }
 
 inline bool v2_profile_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_V2_PROFILE");
-    const std::string val = env ? env : "0";
-    if (val == "0") return false;
-    if (val == "1") return true;
-    throw std::invalid_argument("BAGEL_V2_PROFILE must be 0 or 1");
-  }();
-  return enabled;
-}
-
-// Phase 2 master toggles (default 0) and fine-grained feature overrides.
-inline bool bool_env_or(const char* name, bool fallback) {
-  const char* env = std::getenv(name);
-  if (!env) return fallback;
-  const std::string val(env);
-  if (val == "0") return false;
-  if (val == "1") return true;
-  throw std::invalid_argument(std::string(name) + " must be 0 or 1");
+  return ::bagel::smith_opt::active_config().v2_profile;
 }
 
 inline bool v2_phase2_enabled() {
-  static const bool enabled = bool_env_or("BAGEL_V2_PHASE2", false);
-  return enabled;
+  return ::bagel::smith_opt::active_config().v2_phase2;
 }
 
 inline bool pt2_phase2_enabled() {
-  static const bool enabled = bool_env_or("BAGEL_PT2_PHASE2", false);
-  return enabled;
+  return ::bagel::smith_opt::active_config().pt2_phase2;
 }
 
 inline bool v2_single_zero_enabled() {
-  static const bool enabled = bool_env_or("BAGEL_V2_SINGLE_ZERO", v2_phase2_enabled());
-  return enabled;
+  return ::bagel::smith_opt::active_config().v2_single_zero;
 }
 
 inline bool v2_pair_direct_enabled() {
-  static const bool enabled = bool_env_or("BAGEL_V2_PAIR_DIRECT", v2_phase2_enabled());
-  return enabled;
+  return ::bagel::smith_opt::active_config().v2_pair_direct;
 }
 
 inline int v2_stream_mode() {
   // 0 = off, 1 = ordered, 2 = paired (ordered + swap_orbit), 3 = all (+ private_reduction + row_owner)
-  static const int mode = [] {
-    const char* env = std::getenv("BAGEL_V2_STREAM");
-    const std::string val = env ? env : (v2_phase2_enabled() ? "all" : "off");
-    if (val == "off" || val == "0") return 0;
-    if (val == "ordered" || val == "1") return 1;
-    if (val == "paired" || val == "2") return 2;
-    if (val == "all" || val == "3") return 3;
-    throw std::invalid_argument("BAGEL_V2_STREAM must be off|ordered|paired|all");
-  }();
-  return mode;
+  return ::bagel::smith_opt::active_config().v2_stream;
 }
 
 inline bool v2_stream_label_allowed(const char* label) {
-  static const std::vector<std::string> allow = [] {
-    std::vector<std::string> out;
-    const char* env = std::getenv("BAGEL_V2_STREAM_ALLOW");
-    if (!env || !*env) return out;
-    std::string s(env);
-    size_t pos = 0;
-    while (pos < s.size()) {
-      size_t comma = s.find(',', pos);
-      std::string tok = (comma == std::string::npos) ? s.substr(pos) : s.substr(pos, comma - pos);
-      if (!tok.empty()) out.push_back(tok);
-      if (comma == std::string::npos) break;
-      pos = comma + 1;
-    }
-    return out;
-  }();
+  const auto& allow = ::bagel::smith_opt::active_config().v2_stream_allow;
   if (allow.empty()) return true;
   if (!label) return false;
   for (const auto& a : allow) {
@@ -148,57 +90,40 @@ inline bool v2_stream_label_allowed(const char* label) {
 }
 
 inline bool v2_temp_overwrite_enabled() {
-  static const bool enabled = bool_env_or("BAGEL_V2_TEMP_OVERWRITE", v2_phase2_enabled());
-  return enabled;
+  return ::bagel::smith_opt::active_config().v2_temp_overwrite;
 }
 
 inline bool v2_small_work_enabled() {
-  static const bool enabled = bool_env_or("BAGEL_V2_SMALL_WORK", v2_phase2_enabled());
-  return enabled;
+  return ::bagel::smith_opt::active_config().v2_small_work;
 }
 
 inline bool ortho_alloc_v2_enabled() {
-  static const bool enabled = bool_env_or("BAGEL_ORTHO_ALLOC_V2", pt2_phase2_enabled());
-  return enabled;
+  return ::bagel::smith_opt::active_config().ortho_alloc_v2;
 }
 
 inline bool pt2_buffer_reuse_enabled() {
-  static const bool enabled = bool_env_or("BAGEL_PT2_BUFFER_REUSE", pt2_phase2_enabled());
-  return enabled;
+  return ::bagel::smith_opt::active_config().pt2_buffer_reuse;
 }
 
 inline int pt2_denom_mode() {
   // 0 = off, 1 = check (shadow verify), 2 = view (on-the-fly compute), 3 = lazy (view + deferred denom alloc)
-  static const int mode = [] {
-    const char* env = std::getenv("BAGEL_PT2_DENOM");
-    const std::string val = env ? env : (pt2_phase2_enabled() ? "lazy" : "off");
-    if (val == "off" || val == "0") return 0;
-    if (val == "check" || val == "1") return 1;
-    if (val == "view" || val == "2") return 2;
-    if (val == "lazy" || val == "3") return 3;
-    throw std::invalid_argument("BAGEL_PT2_DENOM must be off|check|view|lazy");
-  }();
-  return mode;
+  return ::bagel::smith_opt::active_config().pt2_denom;
 }
 
 inline bool pt2_fuse_red_enabled() {
-  static const bool enabled = bool_env_or("BAGEL_PT2_FUSE_RED", pt2_phase2_enabled());
-  return enabled;
+  return ::bagel::smith_opt::active_config().pt2_fuse_red;
 }
 
 inline bool pt2_fuse_orth_enabled() {
-  static const bool enabled = bool_env_or("BAGEL_PT2_FUSE_ORTH", pt2_phase2_enabled());
-  return enabled;
+  return ::bagel::smith_opt::active_config().pt2_fuse_orth;
 }
 
 inline bool pt2_fuse_other_enabled() {
-  static const bool enabled = bool_env_or("BAGEL_PT2_FUSE_OTHER", pt2_phase2_enabled());
-  return enabled;
+  return ::bagel::smith_opt::active_config().pt2_fuse_other;
 }
 
 inline bool pt2_fuse_update_enabled() {
-  static const bool enabled = bool_env_or("BAGEL_PT2_FUSE_UPDATE", pt2_phase2_enabled());
-  return enabled;
+  return ::bagel::smith_opt::active_config().pt2_fuse_update;
 }
 
 class V2ProfileRegistry {

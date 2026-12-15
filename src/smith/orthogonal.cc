@@ -38,6 +38,7 @@
 #include <src/util/parallel/resources.h>
 #include <src/smith/moint.h>
 #include <src/smith/orthogonal.h>
+#include <src/smith/smith_opt_config.h>
 #include <src/smith/caspt2/smith_opt_runtime.h>
 #include <src/smith/caspt2/denominator_view.h>
 
@@ -47,38 +48,23 @@ using namespace bagel::SMITH;
 
 namespace {
 bool parallel_ortho_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_PARALLEL_ORTHO_DIAG");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1")
-      throw std::invalid_argument("BAGEL_PARALLEL_ORTHO_DIAG must be 0 or 1");
-    return mode == "1";
-  }();
-  return enabled;
+  return ::bagel::smith_opt::active_config().parallel_ortho_diag;
 }
 
 bool ortho_fast_kernels_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_ORTHO_FAST_KERNELS");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1")
-      throw std::invalid_argument("BAGEL_ORTHO_FAST_KERNELS must be 0 or 1");
-    if (mode == "1")
+  const bool enabled = ::bagel::smith_opt::active_config().ortho_fast_kernels;
+  if (enabled) {
+    static bool announced = false;
+    if (!announced) {
+      announced = true;
       std::cout << "ORTHO_FAST_KERNELS active (streaming_print_conv, zero_alloc_to_red_orth)" << std::endl;
-    return mode == "1";
-  }();
+    }
+  }
   return enabled;
 }
 
 bool ortho_solver_mem_opt_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_SOLVER_MEM_OPT");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1")
-      throw std::invalid_argument("BAGEL_SOLVER_MEM_OPT must be 0 or 1");
-    return mode == "1";
-  }();
-  return enabled;
+  return ::bagel::smith_opt::active_config().solver_mem_opt;
 }
 
 struct OrthoWorkspace {

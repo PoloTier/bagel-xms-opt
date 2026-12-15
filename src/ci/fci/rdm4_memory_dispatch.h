@@ -1,6 +1,7 @@
 // Runtime application of the SMITH-generated table to the direct fourth-density action.
 #pragma once
 #include <src/ci/fci/rdm4_memory_plan.h>
+#include <src/smith/smith_opt_config.h>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -59,23 +60,25 @@ bool rdm4_physical_team(size_t threads) {
 const bagel::rdm4_schedule::Plan& choose_rdm4_memory(size_t ndet, size_t h, size_t p, size_t rows,
                                                      size_t ranks, size_t rank, int state) {
   using namespace bagel::rdm4_schedule;
-  const char* old = std::getenv("BAGEL_RDM4_REUSE_SLAB");
-  const char* requested = std::getenv("BAGEL_RDM4_MEMORY_POLICY");
-  const char* log = std::getenv("BAGEL_RDM4_DISPATCH_LOG");
+  const auto& cfg = bagel::smith_opt::active_config();
+  const int reuse_slab = cfg.rdm4_reuse_slab;
+  const std::string& requested_str = cfg.rdm4_memory_policy;
+  const std::string& log_str = cfg.rdm4_dispatch_log;
+  const char* requested = requested_str.empty() ? nullptr : requested_str.c_str();
+  const char* log = log_str.empty() ? nullptr : log_str.c_str();
   const Plan* selected = &plans[0];
   const char* source = "default";
   size_t threads=1, blas=0;
-  if (!old && !requested && !log) return *selected;
+  if (reuse_slab < 0 && !requested && !log) return *selected;
 #ifdef _OPENMP
   threads = omp_get_max_threads();
 #endif
 #ifdef HAVE_MKL_H
   blas = mkl_domain_get_max_threads(MKL_DOMAIN_BLAS);
 #endif
-  if (old) {
-    const int reuse = gram_panel_size("BAGEL_RDM4_REUSE_SLAB");
-    if (reuse > 1) throw std::invalid_argument("BAGEL_RDM4_REUSE_SLAB must be 0 or 1");
-    selected = &plans[reuse];
+  if (reuse_slab >= 0) {
+    if (reuse_slab > 1) throw std::invalid_argument("smith_opt.rdm4_reuse_slab must be 0 or 1");
+    selected = &plans[reuse_slab];
     source = "legacy";
   } else if (requested && !std::strcmp(requested,"auto")) {
     source = "fallback";
@@ -94,7 +97,7 @@ const bagel::rdm4_schedule::Plan& choose_rdm4_memory(size_t ndet, size_t h, size
     const Plan* first = plans;
     const Plan* end = first + sizeof(plans)/sizeof(*plans);
     selected = std::find_if(first,end,[&](const Plan& plan) { return !std::strcmp(requested,plan.name); });
-    if (selected==end) throw std::invalid_argument("unknown BAGEL_RDM4_MEMORY_POLICY");
+    if (selected==end) throw std::invalid_argument("unknown smith_opt.rdm4_memory_policy");
     source = "manual";
   }
   if (log && rank==0) {

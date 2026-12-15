@@ -27,6 +27,7 @@
 
 
 #include <src/smith/caspt2/MSCASPT2.h>
+#include <src/smith/smith_opt_config.h>
 #include <src/smith/caspt2/direct_rdm4.h>
 #include <src/ci/fci/rdm4_vjp.h>
 #include <src/smith/caspt2/dshift_contract.h>
@@ -40,14 +41,7 @@ using namespace bagel::SMITH;
 
 namespace {
 bool mscaspt2_batch_queues_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_MSCASPT2_BATCH_QUEUES");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1")
-      throw std::invalid_argument("BAGEL_MSCASPT2_BATCH_QUEUES must be 0 or 1");
-    return mode == "1";
-  }();
-  return enabled;
+  return ::bagel::smith_opt::active_config().batch_queues;
 }
 }
 
@@ -612,11 +606,8 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
   // If we have imaginary shift, construct additional density due to the shift
   if (info_->shift_imag() && info_->shift() != 0.0) {
     shared_ptr<Matrix> dshift;
-    // smith_accel: BAGEL_DSHIFT_MODE = gen (default) | legacy | check
-    const char* dshift_mode_env = std::getenv("BAGEL_DSHIFT_MODE");
-    const std::string dshift_mode = dshift_mode_env ? dshift_mode_env : "gen";
-    if (dshift_mode != "gen" && dshift_mode != "legacy" && dshift_mode != "check")
-      throw std::runtime_error("BAGEL_DSHIFT_MODE must be gen, legacy or check");
+    // smith_accel: smith_opt.dshift_mode = gen (default) | legacy | check
+    const std::string& dshift_mode = ::bagel::smith_opt::active_config().dshift_mode;
     struct ScopedLegacyReset {
       bool prev;
       explicit ScopedLegacyReset(bool p) : prev(p) {}

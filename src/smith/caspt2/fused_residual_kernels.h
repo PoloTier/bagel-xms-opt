@@ -28,8 +28,7 @@ namespace SMITH {
 namespace dagopt {
 
 inline bool residual_fused_kernels_enabled() {
-  static const bool enabled = env_flag("BAGEL_RESIDUAL_FUSED_KERNELS");
-  return enabled;
+  return ::bagel::smith_opt::active_config().residual_fused_kernels;
 }
 
 // Reusable per-thread scratch workspace: zero new[]/delete[] inside tile loops!

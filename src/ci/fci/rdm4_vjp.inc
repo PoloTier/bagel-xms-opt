@@ -151,7 +151,7 @@ shared_ptr<RDM<1>> bagel::rdm4_vjp(const shared_ptr<const Dvec>& ci, int state,
   if (p > blas_limit || p*(p+1)/2 > blas_limit)
     throw length_error("rdm4_vjp orbital pair dimension exceeds LP64 BLAS");
   const size_t h = p*(p+1)/2, ndet = det->size();
-  const int requested_rows = gram_panel_size("BAGEL_RDM4_SLAB_ROWS");
+  const int requested_rows = bagel::smith_opt::active_config().rdm4_slab_rows;
   auto out = make_shared<RDM<1>>(n);
   const char* selected_name;
   size_t selected_rows;
@@ -159,7 +159,9 @@ shared_ptr<RDM<1>> bagel::rdm4_vjp(const shared_ptr<const Dvec>& ci, int state,
     const size_t ranks = mpi__->size(), rank = mpi__->rank();
     const double* state_ci = ci->data(state)->data();
     const auto* native=native_csf::current();
-    const char* path=native ? native->table_path.c_str() : std::getenv("BAGEL_RDM4_CSF_TABLE");
+    const std::string& cfg_path = bagel::smith_opt::active_config().rdm4_csf_table;
+    const char* path = native ? native->table_path.c_str()
+        : (cfg_path.empty() ? nullptr : cfg_path.c_str());
     int selected = path && *path ? 1 : 0;
     if (ranks>1) mpi__->allreduce(&selected,1);
     if (selected && size_t(selected)!=ranks)

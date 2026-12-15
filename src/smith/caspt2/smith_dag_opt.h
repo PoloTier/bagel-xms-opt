@@ -23,6 +23,7 @@
 #include <src/smith/task.h>
 #include <src/smith/tensor.h>
 #include <src/util/parallel/resources.h>
+#include <src/smith/smith_opt_config.h>
 
 namespace bagel {
 namespace SMITH {
@@ -30,27 +31,16 @@ namespace dagopt {
 
 using Tensor = Tensor_<double>;
 
-inline bool env_flag(const char* name) {
-  const char* env = std::getenv(name);
-  const std::string mode = env ? env : "0";
-  if (mode != "0" && mode != "1")
-    throw std::invalid_argument(std::string(name) + " must be 0 or 1");
-  return mode == "1";
-}
-
 inline bool residual_dag_opt_enabled() {
-  static const bool enabled = env_flag("BAGEL_RESIDUAL_DAG_OPT");
-  return enabled;
+  return smith_opt::active_config().residual_dag_opt;
 }
 
 inline bool deciq_dag_opt_enabled() {
-  static const bool enabled = env_flag("BAGEL_DECIQ_DAG_OPT");
-  return enabled;
+  return smith_opt::active_config().deciq_dag_opt;
 }
 
 inline bool densityq_dag_opt_enabled() {
-  static const bool enabled = env_flag("BAGEL_DENSITYQ_DAG_OPT");
-  return enabled;
+  return smith_opt::active_config().densityq_dag_opt;
 }
 
 // Cached verification that f1_ is strictly diagonal in closed-closed and virt-virt.
@@ -118,11 +108,8 @@ inline std::shared_ptr<const DiagFockCacheEntry> inspect_diag_fock(
   check_space(virt, max_off_virt);
   const double max_offdiag = std::max(max_off_closed, max_off_virt);
   double tol = std::max(1.0e-11, 1.0e-12 * max_diag);
-  if (const char* env_tol = std::getenv("BAGEL_DIAG_FOCK_TOL")) {
-    tol = std::stod(env_tol);
-    if (!std::isfinite(tol) || tol <= 0.0) {
-      throw std::invalid_argument("BAGEL_DIAG_FOCK_TOL must be finite and > 0");
-    }
+  if (smith_opt::active_config().diag_fock_tol > 0.0) {
+    tol = smith_opt::active_config().diag_fock_tol;
   }
   entry->max_offdiag_closed = max_off_closed;
   entry->max_offdiag_virt = max_off_virt;
@@ -142,8 +129,7 @@ inline std::shared_ptr<const DiagFockCacheEntry> inspect_diag_fock(
                 << ", max_diag=" << max_diag << ", tol=" << tol << ")\n";
     }
   } else {
-    const char* dbg = std::getenv("BAGEL_DIAG_FOCK_DEBUG");
-    if (dbg && std::string(dbg) == "1") {
+    if (smith_opt::active_config().diag_fock_debug) {
       static bool logged = false;
       if (!logged) {
         logged = true;

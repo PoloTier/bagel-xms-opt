@@ -38,6 +38,7 @@
 #include <vector>
 #include <src/smith/queue.h>
 #include <src/util/parallel/mpi_interface.h>
+#include <src/smith/smith_opt_config.h>
 
 using namespace std;
 using namespace bagel;
@@ -45,27 +46,25 @@ using namespace bagel::SMITH;
 
 namespace {
 bool queue_liveness_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_QUEUE_LIVENESS");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1")
-      throw std::invalid_argument("BAGEL_QUEUE_LIVENESS must be 0 or 1");
-    if (mode == "1")
+  const bool enabled = ::bagel::smith_opt::active_config().queue_liveness;
+  if (enabled) {
+    static bool announced = false;
+    if (!announced) {
+      announced = true;
       std::cout << "QUEUE_LIVENESS_OPT active (consumer-first DFS scheduling)" << std::endl;
-    return mode == "1";
-  }();
+    }
+  }
   return enabled;
 }
 
 struct QueueProfiler {
-  bool enabled = false;
   std::map<std::string, std::pair<size_t, double>> stats;
-  QueueProfiler() {
-    const char* env = std::getenv("BAGEL_QUEUE_PROFILE");
-    enabled = (env && std::string(env) == "1");
+  bool enabled_now() const {
+    return ::bagel::smith_opt::active_config().queue_profile;
   }
+  QueueProfiler() = default;
   ~QueueProfiler() {
-    if (!enabled || stats.empty()) return;
+    if (!enabled_now() || stats.empty()) return;
     using Row = std::pair<double, std::pair<size_t, std::string>>;
     std::vector<Row> rows;
     double total = 0.0;
@@ -114,7 +113,8 @@ shared_ptr<Task> Queue::next_compute() {
   }
 
   auto& prof = queue_profiler();
-  const auto t0 = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  const bool prof_on = prof.enabled_now();
+  const auto t0 = prof_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
   // execute
   out->compute();
@@ -122,7 +122,7 @@ shared_ptr<Task> Queue::next_compute() {
   // synchronize. This only works because add_block is local...
   mpi__->barrier();
 
-  if (prof.enabled) {
+  if (prof_on) {
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     auto& e = prof.stats[typeid(*out).name()];
     e.first += 1;

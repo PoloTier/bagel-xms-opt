@@ -25,9 +25,11 @@ std::shared_ptr<PairFile<Matrix,Dvec>> refine_z(
   };
   std::shared_ptr<const csf_rdm4::Table> table;
   if (want_compact) {
-    const char* path=std::getenv("BAGEL_Z_CSF_TABLE");
+    const std::string& cfg_path = casopt::active_config().z_csf_table;
+    const char* path = !cfg_path.empty() ? cfg_path.c_str()
+        : (native_csf::current() ? native_csf::current()->table_path.c_str() : nullptr);
     if (!path || !*path || mpi__->size()!=1)
-      throw std::invalid_argument("compact refinement requires BAGEL_Z_CSF_TABLE and a single MPI rank");
+      throw std::invalid_argument("compact refinement requires casscf_opt.z_csf_table (or ci_basis=csf) and a single MPI rank");
     const auto d=source->second()->det();
     table=csf_rdm4::load(path,d->norb(),d->nelea(),d->neleb(),d->size());
   }

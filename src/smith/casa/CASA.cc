@@ -29,6 +29,7 @@
 #include <iostream>
 #include <iomanip>
 #include <src/smith/casa/CASA.h>
+#include <src/smith/smith_opt_config.h>
 #include <chrono>
 #include <cstdlib>
 #include <src/util/math/linearRM.h>
@@ -187,7 +188,7 @@ vector<shared_ptr<MultiTensor_<double>>> CASA::CASA::solve_linear(vector<shared_
     }
 
     const bool use_fused_rm = dagopt::casa_linear_rm_enabled() && mpi__->size() == 1;
-    const bool iter_prof = [] { const char* e = std::getenv("BAGEL_CASA_ITER_PROFILE"); return e && std::string(e) == "1"; }();
+    const bool iter_prof = ::bagel::smith_opt::active_config().casa_iter_profile;
     auto now_s = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     if (use_fused_rm) {
       static const bool ann = [] { std::cout << "CASA_LINEAR_RM active (in-place CASPT2LinearRM + omp zero/norm)" << std::endl; return true; }();

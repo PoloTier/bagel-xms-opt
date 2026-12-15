@@ -40,7 +40,9 @@ using namespace bagel::SMITH;
 using namespace std;
 using namespace bagel;
 
-Smith::Smith(const shared_ptr<const PTree> idata, shared_ptr<const Geometry> g, shared_ptr<const Reference> r) : Method(idata, g, r) {
+Smith::Smith(const shared_ptr<const PTree> idata, shared_ptr<const Geometry> g, shared_ptr<const Reference> r)
+  : Method(idata, g, r), opt_cfg_(smith_opt::parse_config(idata)) {
+  smith_opt::ScopedSmithOptGuard opt_guard(opt_cfg_);
   const string method = to_lower(idata_->get<string>("method", "caspt2"));
 
 #ifdef COMPILE_SMITH
@@ -119,6 +121,7 @@ Smith::Smith(const shared_ptr<const PTree> idata, shared_ptr<const Geometry> g, 
 
 void Smith::compute() {
 #ifdef COMPILE_SMITH
+  smith_opt::ScopedSmithOptGuard opt_guard(opt_cfg_);
   native_csf::Context context;
   const bool native=native_csf::requested(idata_);
   if (native) {
@@ -137,6 +140,7 @@ void Smith::compute() {
 
 void Smith::compute_gradient(const int istate, const int jstate, shared_ptr<const NacmType> nacmtype, const bool nocider) {
 #ifdef COMPILE_SMITH
+  smith_opt::ScopedSmithOptGuard opt_guard(opt_cfg_);
   if (!(algo_->info()->grad())) {
     auto algop = dynamic_pointer_cast<CASPT2::CASPT2>(algo_);
     algop->solve_dm(istate, jstate);

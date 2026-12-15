@@ -72,6 +72,7 @@ struct CasOptConfig {
   bool z_csf_krylov = false;
   bool z_response_cache = false;
   bool z_kh_cache = false;
+  bool z_allow_unconverged = false;
 };
 
 inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idata) {
@@ -136,6 +137,7 @@ inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idat
   cfg.z_csf_krylov = sub->get<bool>("z_csf_krylov", false);
   cfg.z_response_cache = sub->get<bool>("z_response_cache", false);
   cfg.z_kh_cache = sub->get<bool>("z_kh_cache", false);
+  cfg.z_allow_unconverged = sub->get<bool>("z_allow_unconverged", false);
 
   // Strict enum validation
   if (cfg.df_store != "native" && cfg.df_store != "packed_whitened")

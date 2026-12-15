@@ -1,11 +1,10 @@
-// Real CASPT2 residual-minimization vector operations.
-// Extended with BAGEL_FUSED_LINEAR_RM=1: in-place C_opt/S_opt combine,
-// fused residual+norm panel pass, and recycled buffer reuse for dropped subspace slots.
+// Real CASPT2 residual-minimization vector operations (JSON-configured).
 #ifndef BAGEL_SMITH_CASPT2_SUBSPACE_PRODUCTS_H
 #define BAGEL_SMITH_CASPT2_SUBSPACE_PRODUCTS_H
 
 #include <src/smith/multitensor.h>
 #include <src/smith/orthogonal.h>
+#include <src/smith/smith_opt_config.h>
 #include <src/smith/caspt2/denominator_view.h>
 #include <src/util/math/linearRM.h>
 #include <src/util/parallel/resources.h>
@@ -26,15 +25,14 @@ namespace SMITH {
 namespace CASPT2 {
 
 inline bool fused_linear_rm_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_FUSED_LINEAR_RM");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1")
-      throw std::invalid_argument("BAGEL_FUSED_LINEAR_RM must be 0 or 1");
-    if (mode == "1")
+  const bool enabled = ::bagel::smith_opt::active_config().fused_linear_rm;
+  if (enabled) {
+    static bool announced = false;
+    if (!announced) {
+      announced = true;
       std::cout << "FUSED_LINEAR_RM active (in_place_combine, fused_res_norm, recycled_buffers)" << std::endl;
-    return mode == "1";
-  }();
+    }
+  }
   return enabled;
 }
 
@@ -709,10 +707,7 @@ public:
 
   CASPT2LinearRM(int max, std::shared_ptr<const MultiTensor> grad)
     : LinearRM<MultiTensor>(max, grad), fused_(fused_linear_rm_enabled() && mpi__->size() == 1) {
-    const char* env = std::getenv("BAGEL_CASPT2_SUBSPACE_BATCH");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1") throw std::runtime_error("BAGEL_CASPT2_SUBSPACE_BATCH must be 0 or 1");
-    batch_ = mode == "1";
+    batch_ = ::bagel::smith_opt::active_config().subspace_batch;
   }
 
   bool is_fused_batch() const { return batch_ && fused_; }

@@ -1305,8 +1305,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
                   "iteration_sum=%.16e seconds=%.6f\n", zthresh,orb,ci,orbital_rms+ci_rms,
                   chrono::duration<double>(chrono::steady_clock::now()-t0).count());
     const double verify_tol = std::max(100.0 * zthresh, 1.0e-7);
-    const char* allow_unconv = std::getenv("BAGEL_Z_ALLOW_UNCONVERGED");
-    const bool allow_unconv_flag = (allow_unconv && std::string(allow_unconv) == "1");
+    const bool allow_unconv_flag = casopt::active_config().z_allow_unconverged;
     if (!allow_unconv_flag &&
         (!std::isfinite(orb) || !std::isfinite(ci) || (orb + ci) > verify_tol)) {
       throw std::runtime_error("Z-CASSCF true residual verification failed: orb+ci exceeds tolerance");

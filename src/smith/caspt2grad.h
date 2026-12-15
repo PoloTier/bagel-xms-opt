@@ -30,6 +30,7 @@
 #include <src/ci/fci/distfci.h>
 #include <src/smith/tensor.h>
 #include <src/smith/smith.h>
+#include <src/smith/smith_opt_config.h>
 #include <src/grad/nacmtype.h>
 
 namespace bagel {
@@ -86,10 +87,12 @@ class CASPT2Grad : public Method {
 
     // properties
     bool do_hyperfine_;
+    smith_opt::SmithOptConfig opt_cfg_;
     std::shared_ptr<DFFullDist> contract_D1(std::shared_ptr<const DFFullDist> full) const;
 
   public:
     CASPT2Grad(std::shared_ptr<const PTree>, std::shared_ptr<const Geometry>, std::shared_ptr<const Reference>);
+    const smith_opt::SmithOptConfig& opt_config() const { return opt_cfg_; }
 
     const double& msrot(int i, int j) const { return msrot_->element(i, j); }
     std::shared_ptr<const Matrix> coeff() const { return coeff_; }

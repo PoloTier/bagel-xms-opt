@@ -38,19 +38,14 @@
   #include "mkl_service.h"
 #endif
 #include <src/util/parallel/resources.h>
+#include <src/smith/smith_opt_config.h>
 
 namespace bagel {
 namespace SMITH {
 
 inline bool use_openmp_task_executor() {
 #ifdef _OPENMP
-  // Keep the old executor available for controlled A/B profiling.  OpenMP is
-  // the default whenever the project was configured with --enable-openmp.
-  static const bool enabled = []() {
-    const char* executor = std::getenv("BAGEL_SMITH_EXECUTOR");
-    return !executor || std::string(executor) != "std";
-  }();
-  return enabled;
+  return ::bagel::smith_opt::active_config().smith_executor != "std";
 #else
   return false;
 #endif

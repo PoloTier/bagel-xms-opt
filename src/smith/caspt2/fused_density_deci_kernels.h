@@ -10,12 +10,8 @@ namespace SMITH {
 namespace dagopt {
 
 inline bool density_deci_fused_enabled() {
-  static const bool enabled = []() {
-    if (const char* env = std::getenv("BAGEL_DENSITY_DECI_FUSED"))
-      return std::string(env) == "1";
-    return residual_fused_kernels_enabled();
-  }();
-  return enabled;
+  const auto& cfg = ::bagel::smith_opt::active_config();
+  return cfg.density_deci_fused_set ? cfg.density_deci_fused : residual_fused_kernels_enabled();
 }
 
 // ============================================================================

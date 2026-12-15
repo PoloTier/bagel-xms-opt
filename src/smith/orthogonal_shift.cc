@@ -34,6 +34,7 @@
 #endif
 #include <src/util/parallel/resources.h>
 #include <src/smith/moint.h>
+#include <src/smith/smith_opt_config.h>
 #include <src/smith/orthogonal.h>
 
 using namespace std;
@@ -42,14 +43,7 @@ using namespace bagel::SMITH;
 
 namespace {
 bool parallel_ortho_shift_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_PARALLEL_ORTHO_DIAG");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1")
-      throw std::invalid_argument("BAGEL_PARALLEL_ORTHO_DIAG must be 0 or 1");
-    return mode == "1";
-  }();
-  return enabled;
+  return ::bagel::smith_opt::active_config().parallel_ortho_diag;
 }
 }
 

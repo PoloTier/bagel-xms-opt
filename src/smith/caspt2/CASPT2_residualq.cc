@@ -63,13 +63,7 @@ class ShiftedResidualGamma final : public bagel::SMITH::CASPT2::Tensor {
 };
 
 bool factor_residual_gamma() {
-  static const bool enabled = [] {
-    const char* value = std::getenv("BAGEL_CASPT2_FACTOR_RESIDUAL");
-    if (!value || std::string(value) == "0") return false;
-    if (std::string(value) == "1") return true;
-    throw std::invalid_argument("BAGEL_CASPT2_FACTOR_RESIDUAL must be 0 or 1");
-  }();
-  return enabled;
+  return ::bagel::smith_opt::active_config().factor_residual;
 }
 
 }  // namespace
@@ -145,21 +139,13 @@ shared_ptr<Queue> CASPT2::CASPT2::make_residualq(const bool reset, const bool di
       return auto_q;
     }
   }
-  static const bool enable_product_cse = [] {
-    const char* value = std::getenv("BAGEL_CASPT2_RESIDUAL_CSE");
-    if (!value || std::string(value) == "0") return false;
-    if (std::string(value) == "1") return true;
-    throw std::invalid_argument("BAGEL_CASPT2_RESIDUAL_CSE must be 0 or 1");
-  }();
+  const auto& opt_cfg = ::bagel::smith_opt::active_config();
+  const bool enable_product_cse = opt_cfg.residual_cse;
   const bool share_residual_products = enable_product_cse && diagonal && info_->sssr() && mpi__->size() == 1;
   const bool dag_opt_flag = dagopt::residual_dag_opt_enabled() && diagonal && info_->sssr() && mpi__->size() == 1;
-  auto sub_flag = [](const char* name) {
-    const char* v = std::getenv(name);
-    return !v || std::string(v) != "0";
-  };
   auto diag_fock = dag_opt_flag ? dagopt::inspect_diag_fock(f1_, closed_, virt_) : nullptr;
-  const bool use_dag_fock = dag_opt_flag && diag_fock && diag_fock->is_diagonal && sub_flag("BAGEL_RDAG_FOCK");
-  const bool use_dag_cse = dag_opt_flag && diag_fock && diag_fock->is_diagonal && sub_flag("BAGEL_RDAG_CSE");
+  const bool use_dag_fock = dag_opt_flag && diag_fock && diag_fock->is_diagonal && opt_cfg.rdag_fock;
+  const bool use_dag_cse = dag_opt_flag && diag_fock && diag_fock->is_diagonal && opt_cfg.rdag_cse;
   const bool use_dag_opt = use_dag_fock && use_dag_cse;
   const bool use_fused_kernels = use_dag_opt && dagopt::residual_fused_kernels_enabled();
   if (use_fused_kernels) {
@@ -169,7 +155,7 @@ shared_ptr<Queue> CASPT2::CASPT2::make_residualq(const bool reset, const bool di
     }();
     (void)announced_fused;
   }
-  const bool cache_small_gamma = dag_opt_flag && (cache != nullptr) && sub_flag("BAGEL_RDAG_GAMMA");
+  const bool cache_small_gamma = dag_opt_flag && (cache != nullptr) && opt_cfg.rdag_gamma;
   if (dag_opt_flag) {
     static const bool announced_dag = [&] {
       std::cout << "RESIDUAL_DAG_OPT active (fock=" << use_dag_fock << ", cse=" << use_dag_cse

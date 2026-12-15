@@ -38,6 +38,7 @@
 #include <src/smith/caspt2/residual_gamma.h>
 #include <src/util/archive.h>
 #include <src/smith/caspt2/smith_opt_runtime.h>
+#include <src/smith/smith_opt_config.h>
 #include <src/smith/caspt2/denominator_view.h>
 #include <src/smith/caspt2/subspace_products.h>
 #include <src/smith/caspt2/MSCASPT2.h>
@@ -48,34 +49,17 @@ using namespace bagel::SMITH;
 
 namespace {
 bool mixed_lambda_source(const SMITH_Info<double>& info, const int nstates) {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_CASPT2_LAMBDA_SOURCE");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1")
-      throw std::invalid_argument("BAGEL_CASPT2_LAMBDA_SOURCE must be 0 or 1");
-    return mode == "1";
-  }();
-  return enabled && nstates > 1 && info.do_ms() && info.sssr() && info.orthogonal_basis() &&
+  return ::bagel::smith_opt::active_config().lambda_source &&
+         nstates > 1 && info.do_ms() && info.sssr() && info.orthogonal_basis() &&
          info.shift_imag() && info.shift() != 0.0 && info.external_rdm().empty();
 }
 
 bool solver_mem_opt_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_SOLVER_MEM_OPT");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1")
-      throw std::invalid_argument("BAGEL_SOLVER_MEM_OPT must be 0 or 1");
-    return mode == "1";
-  }();
-  return enabled;
+  return ::bagel::smith_opt::active_config().solver_mem_opt;
 }
 
 bool caspt2_iter_profile_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_CASPT2_ITER_PROFILE");
-    return env && std::string(env) == "1";
-  }();
-  return enabled;
+  return ::bagel::smith_opt::active_config().caspt2_iter_profile;
 }
 
 double steady_now_sec() {
@@ -83,14 +67,8 @@ double steady_now_sec() {
 }
 
 bool projected_residual_enabled(const SMITH_Info<double>& info) {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_CASPT2_PROJECTED_RESIDUAL");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1")
-      throw std::invalid_argument("BAGEL_CASPT2_PROJECTED_RESIDUAL must be 0 or 1");
-    return mode == "1";
-  }();
-  return enabled && info.sssr() && info.orthogonal_basis() &&
+  return ::bagel::smith_opt::active_config().projected_residual &&
+         info.sssr() && info.orthogonal_basis() &&
          info.shift_imag() && info.shift() != 0.0 && info.external_rdm().empty();
 }
 
@@ -530,10 +508,7 @@ vector<shared_ptr<MultiTensor_<double>>> CASPT2::CASPT2::solve_linear(vector<sha
   // ms-caspt2: R_K = <proj_jst| H0 - E0_K |1_ist> + <proj_jst| H |0_K> is set to rall
   // loop over state of interest
   bool converged = true;
-  const bool iter_profile = [] {
-    const char* env = getenv("BAGEL_CASPT2_ITER_PROFILE");
-    return env && string(env) == "1";
-  }();
+  const bool iter_profile = caspt2_iter_profile_enabled();
   double pt_zero_norm = 0, pt_to_red = 0, pt_make_q = 0, pt_exec_q = 0, pt_diag = 0,
          pt_to_orth = 0, pt_shift = 0, pt_solver = 0, pt_update = 0;
   size_t pt_iters = 0;
@@ -628,11 +603,8 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
   const bool mem_opt = solver_mem_opt_enabled() && info_->sssr() && mpi__->size() == 1;
   const double to0 = iprof ? steady_now_sec() : 0.0;
   using Denominators = Orthogonal_Basis::SolverDenominators;
-  const char* denom_env = std::getenv("BAGEL_SHARE_SOLVER_DENOM");
-  const std::string denom_mode = denom_env ? denom_env : (mem_opt ? "1" : "0");
-  if (denom_mode != "0" && denom_mode != "1")
-    throw std::invalid_argument("BAGEL_SHARE_SOLVER_DENOM must be 0 or 1");
-  const bool share_denom = denom_mode == "1" && info_->sssr() && mpi__->size() == 1;
+  const bool share_denom = ::bagel::smith_opt::active_config().share_solver_denom &&
+                           info_->sssr() && mpi__->size() == 1;
   const auto denominators = (mem_opt && share_denom) ? Denominators::share_read_only_deferred
                           : (share_denom ? Denominators::share_read_only : Denominators::deep_copy);
   shared_ptr<Orthogonal_Basis> source;
@@ -887,13 +859,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
       if (info_->shift() != 0.0 && !fuse_orth_b06)
         residual->add_shift(amplitude, i);
       const double t5 = iter_profile ? now_sec() : 0.0;
-      static const bool every_iter_energy = [] {
-        const char* env = getenv("BAGEL_SMITH_ITER_ENERGY");
-        const string mode = env ? env : "last";
-        if (mode != "last" && mode != "every")
-          throw runtime_error("BAGEL_SMITH_ITER_ENERGY must be last or every");
-        return mode == "every";
-      }();
+      const bool every_iter_energy = ::bagel::smith_opt::active_config().smith_iter_energy;
       double t6 = t5, t6_pc = t5, t6_upd = t5;
       if (fuse_upd_b08) {
         auto c_in = std::move(amplitude->data(i));

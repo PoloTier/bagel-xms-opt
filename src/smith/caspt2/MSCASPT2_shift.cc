@@ -26,6 +26,7 @@
 #ifdef COMPILE_SMITH
 
 #include <src/smith/caspt2/MSCASPT2.h>
+#include <src/smith/smith_opt_config.h>
 #include <src/smith/caspt2/dshift_contract.h>
 #include <src/smith/caspt2/smith_opt_runtime.h>
 #include <src/smith/caspt2/denominator_view.h>
@@ -43,15 +44,14 @@ using namespace bagel::SMITH;
 
 namespace {
 bool dshift_fast_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("BAGEL_DSHIFT_FAST");
-    const std::string mode = env ? env : "0";
-    if (mode != "0" && mode != "1")
-      throw std::invalid_argument("BAGEL_DSHIFT_FAST must be 0 or 1");
-    if (mode == "1")
+  const bool enabled = ::bagel::smith_opt::active_config().dshift_fast;
+  if (enabled) {
+    static bool announced = false;
+    if (!announced) {
+      announced = true;
       std::cout << "DSHIFT_FAST active (omp_fused_arbs_arbi_airj_aibj)" << std::endl;
-    return mode == "1";
-  }();
+    }
+  }
   return enabled;
 }
 
@@ -707,8 +707,8 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
   // rank-four consumer adds just that tensor to a previously populated entry.
   map<pair<int,int>, FedRdms> feed_rdm_cache;
   const bool cache_feed_rdm = !legacy && dshift_contract::feed_rdm_cache_fits(nact, nstates, info_->sssr());
-  const char* full_feed = std::getenv("BAGEL_DSHIFT_FULL_FEED");
-  const bool all_ranks = !direct4_weights && (legacy || (full_feed && std::string(full_feed) == "1"));
+  const bool full_feed = ::bagel::smith_opt::active_config().dshift_full_feed;
+  const bool all_ranks = !direct4_weights && (legacy || full_feed);
   auto feed_rdm_cached = [&](const int bra, const int ket, const bool needs_four) -> FedRdms {
     if (direct4_weights && needs_four)
       throw std::logic_error("explicit fourth-RDM shift consumer has no direct projection");
@@ -1733,7 +1733,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
             {
               auto RmatA = make_shared<RDM<2>>(nact);
               auto RmatC = make_shared<RDM<2>>(nact);
-              if (legacy || std::getenv("BAGEL_DSHIFT_DISABLE_AIRS_PROJECTION") != nullptr) {
+              if (legacy || ::bagel::smith_opt::active_config().dshift_disable_airs_projection) {
                 shared_ptr<Matrix> VmatAI, VmatBI;
                 shared_ptr<Matrix> VmatAJ, VmatBJ;
                 {
@@ -2063,7 +2063,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                   }
                 }
               }
-              } else if (std::getenv("BAGEL_DSHIFT_DISABLE_TRACE") == nullptr) {
+              } else if (!::bagel::smith_opt::active_config().dshift_disable_trace) {
                 // Reuse each (h,abc)^T (h,def) panel for every matching density and partial trace.
                 // Each MPI rank contributes distinct column panels to the existing output allreduces.
                 if (nact && interm_size && static_cast<size_t>(mpi__->rank()) < nact) {
@@ -2309,7 +2309,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                   }
                 }
               }
-              } else if (std::getenv("BAGEL_DSHIFT_DISABLE_TRACE") == nullptr) {
+              } else if (!::bagel::smith_opt::active_config().dshift_disable_trace) {
                 // Reuse each (h,abc)^T (h,def) panel for every matching density and partial trace.
                 // Each MPI rank contributes distinct column panels to the existing output allreduces.
                 if (nact && interm_size && static_cast<size_t>(mpi__->rank()) < nact) {
