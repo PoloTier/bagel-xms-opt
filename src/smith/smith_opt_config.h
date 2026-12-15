@@ -122,7 +122,7 @@ struct SmithOptConfig {
   std::string state_parallel = "off";   // "off" | "check" | "auto"
   int state_teams = 0;                  // 0 = auto
   int state_inner_threads = 0;          // 0 = auto
-  size_t state_memory_mb = 4096;        // extra worker scratch budget (MiB)
+  size_t state_memory_mb = 8192;        // extra worker scratch budget (MiB)
   bool state_check = false;
 };
 
@@ -360,7 +360,7 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
   cfg.state_inner_threads = sub->get<int>("state_inner_threads", 0);
   if (cfg.state_inner_threads < 0)
     throw std::invalid_argument("smith_opt.state_inner_threads must be >= 0");
-  const long long st_mb = sub->get<long long>("state_memory_mb", 4096LL);
+  const long long st_mb = sub->get<long long>("state_memory_mb", 8192LL);
   if (st_mb < 0)
     throw std::invalid_argument("smith_opt.state_memory_mb must be >= 0");
   cfg.state_memory_mb = static_cast<size_t>(st_mb);

@@ -3719,7 +3719,8 @@ void Orthogonal_Basis::update(shared_ptr<const Orthogonal_Basis> r, const int is
 }
 
 
-double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s, shared_ptr<const Orthogonal_Basis> r, const int istate, const int iter, const double error, const double timing) const {
+double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s, shared_ptr<const Orthogonal_Basis> r, const int istate, const int iter, const double error, const double timing, std::ostream* os) const {
+  std::ostream& out = os ? *os : std::cout;
   if ((ortho_fast_kernels_enabled() || ((auto_rt::pt2_denom_mode() >= 2) && sssr_ && imag_ && shift_ != 0.0)) && mpi__->size() == 1) {
     double etot = 0.0;
     vector<double> esector(Excitations::total, 0.0);
@@ -3894,7 +3895,7 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
       return acc;
     };
 
-    cout << setw(8) << iter;
+    out << setw(8) << iter;
     for (int ist = 0; ist != nstates_; ++ist) {
       if (!sssr_ || istate == ist) {
         const int pos = Excitations::aibj + (sssr_ ? 0 : ist);
@@ -3907,7 +3908,7 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
       }
     }
     etot += esector[Excitations::aibj];
-    cout << setprecision(5) << setw(10) << esector[Excitations::aibj];
+    out << setprecision(5) << setw(10) << esector[Excitations::aibj];
 
     for (int iext = Excitations::arbs; iext != Excitations::aibj; ++iext) {
       const int dataindex = sssr_ ? iext + istate * Excitations::total : iext;
@@ -3927,11 +3928,11 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
             iext, *data_[istate]->at(iext), dt,
             *s->data(istate)->at(iext), *r->data(istate)->at(iext));
       }
-      cout << setprecision(5) << setw(10) << esector[iext];
+      out << setprecision(5) << setw(10) << esector[iext];
       etot += esector[iext];
     }
 
-    cout << setw(13) << setprecision(7) << etot << setw(11) << error << setw(7) << setprecision(2) << timing << endl;
+    out << setw(13) << setprecision(7) << etot << setw(11) << error << setw(7) << setprecision(2) << timing << endl;
     return etot;
   }
 
@@ -3939,7 +3940,7 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
   double etot = 0.0;
   vector<double> esector(Excitations::total);
 
-  cout << setw(8) << iter;
+  out << setw(8) << iter;
   for (int ist = 0; ist != nstates_; ++ist) {
     if (!sssr_ || istate == ist) {
       const int pos = Excitations::aibj + (sssr_ ? 0 : ist);
@@ -3947,14 +3948,14 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
     }
   }
   etot += esector[Excitations::aibj];
-  cout << setprecision(5) << setw(10) << esector[Excitations::aibj];
+  out << setprecision(5) << setw(10) << esector[Excitations::aibj];
   for (int iext = Excitations::arbs; iext != Excitations::aibj; ++iext) {
     esector[iext] = tcovar->at(iext)->dot_product(s->data(istate)->at(iext)) + tcovar->at(iext)->dot_product(r->data(istate)->at(iext));
-    cout << setprecision(5) << setw(10) << esector[iext];
+    out << setprecision(5) << setw(10) << esector[iext];
     etot += esector[iext];
   }
 
-  cout << setw(13) << setprecision(7) << etot << setw(11) << error << setw(7) << setprecision(2) << timing << endl;
+  out << setw(13) << setprecision(7) << etot << setw(11) << error << setw(7) << setprecision(2) << timing << endl;
 
   return etot;
 }

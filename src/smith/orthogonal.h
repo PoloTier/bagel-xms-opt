@@ -141,7 +141,8 @@ class Orthogonal_Basis {
     std::shared_ptr<const CASPT2::DenominatorView> denom_view() const;
     // print convergence using source and residual
     double print_convergence(std::shared_ptr<const Orthogonal_Basis> source, std::shared_ptr<const Orthogonal_Basis> residual,
-        const int istate, const int iter, const double error, const double timing) const;
+        const int istate, const int iter, const double error, const double timing,
+        std::ostream* os = nullptr) const;
     // add shift to residual using amplitude
     void add_shift(std::shared_ptr<const Orthogonal_Basis> amplitude, const int istate);
 

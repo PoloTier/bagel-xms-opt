@@ -31,7 +31,10 @@
 #include <src/ci/fci/csf_rdm4.h>
 #include <src/ci/fci/native_csf/native_context.h>
 #include <src/ci/fci/native_csf/csf_ci_kernel.h>
+#include <src/util/parallel/thread_budget.h>
+#include <exception>
 #include <limits>
+#include <mutex>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -260,11 +263,58 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
       auto gemm=[](int m,int n,int k,const double* a,const double* b,double beta,double* c,int ldc) {
         dgemm_("N","N",m,n,k,1.0,a,m,b,k,beta,c,ldc);
       };
-      for (int s=0; s<nstates; ++s) {
-        auto weights=make_weights(s,true);
-        const int diag_state = (opt_cfg.ci_three_diagonal && info_->sssr()
-                                && weights_three_is_diagonal_only(*weights, s, norb2)) ? s : -1;
-        csf_ci::contract(*table,projected[s],*fockact_,*weights,slab,factor,sum.data(),gemm,diag_state);
+      const bool can_csf_par = (opt_cfg.state_parallel != "off") && mpi__
+                               && mpi__->world_size() == 1 && nstates > 1;
+      const size_t pairs = norb2 * (norb2 + 1) / 2;
+      const size_t rhs = static_cast<size_t>(nstates) * (norb2 + 1);
+      const size_t slab_par = std::min<size_t>(slab, 4096);
+      const size_t csf_wbytes = (rows * (rhs + 2 * norb2 + static_cast<size_t>(nstates))
+                                 + slab_par * pairs + 2 * pairs * rhs) * sizeof(double);
+      const size_t state_budget_bytes = opt_cfg.state_memory_mb * 1024ull * 1024ull;
+      const auto csf_sched = can_csf_par
+          ? ::bagel::thread_budget::choose_state_schedule(
+                nstates, ::bagel::thread_budget::total_threads(),
+                csf_wbytes, state_budget_bytes,
+                opt_cfg.state_teams, opt_cfg.state_inner_threads)
+          : ::bagel::thread_budget::StateSchedule{1, ::bagel::thread_budget::total_threads()};
+      if (csf_sched.outer_teams > 1) {
+        std::vector<std::vector<double>> loc_sums(nstates);
+        std::exception_ptr first_exc;
+        std::mutex exc_mu;
+        ::bagel::thread_budget::ScopedNestedBudget nested(csf_sched.outer_teams, csf_sched.inner_threads);
+#ifdef _OPENMP
+        #pragma omp parallel num_threads(csf_sched.outer_teams) proc_bind(spread)
+#endif
+        {
+          ::bagel::thread_budget::ScopedWorkerBudget wb(csf_sched.inner_threads);
+#ifdef _OPENMP
+          #pragma omp for schedule(dynamic, 1)
+#endif
+          for (int s = 0; s < nstates; ++s) {
+            try {
+              auto weights = make_weights(s, true);
+              const int diag_state = (opt_cfg.ci_three_diagonal && info_->sssr()
+                                      && weights_three_is_diagonal_only(*weights, s, norb2)) ? s : -1;
+              loc_sums[s].assign(rows * nstates, 0.0);
+              csf_ci::contract(*table, projected[s], *fockact_, *weights, slab_par, factor, loc_sums[s].data(), gemm, diag_state);
+            } catch (...) {
+              std::lock_guard<std::mutex> lock(exc_mu);
+              if (!first_exc) first_exc = std::current_exception();
+            }
+          }
+        }
+        if (first_exc) std::rethrow_exception(first_exc);
+        for (int s = 0; s < nstates; ++s) {
+          const double* src = loc_sums[s].data();
+          for (size_t idx = 0; idx < rows * nstates; ++idx) sum[idx] += src[idx];
+        }
+      } else {
+        for (int s=0; s<nstates; ++s) {
+          auto weights=make_weights(s,true);
+          const int diag_state = (opt_cfg.ci_three_diagonal && info_->sssr()
+                                  && weights_three_is_diagonal_only(*weights, s, norb2)) ? s : -1;
+          csf_ci::contract(*table,projected[s],*fockact_,*weights,slab,factor,sum.data(),gemm,diag_state);
+        }
       }
       if (native) {
         native->source=make_shared<Matrix>(rows,nstates,true);

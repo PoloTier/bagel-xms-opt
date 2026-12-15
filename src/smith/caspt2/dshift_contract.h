@@ -27,6 +27,7 @@
 #include <vector>
 #ifndef DSHIFT_CONTRACT_STANDALONE
 #include <src/smith/smith_opt_config.h>
+#include <src/util/parallel/thread_budget.h>
 #endif
 
 #ifdef DSHIFT_CONTRACT_STANDALONE
@@ -157,7 +158,12 @@ inline std::vector<int> sorted_by_stride(std::vector<int> labs, const std::vecto
 inline void gather(const double* src, const std::vector<long>& roff, const std::vector<long>& coff,
                    const std::vector<long>& soff, double* dst) {
   const long nr = roff.size(), nc = coff.size(), ns = soff.size();
+#ifndef DSHIFT_CONTRACT_STANDALONE
+  const int nth = ::bagel::thread_budget::worker_threads();
+#pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && nr * nc * ns > ParallelThreshold)
+#else
 #pragma omp parallel for schedule(static) if (nr * nc * ns > ParallelThreshold)
+#endif
   for (long j = 0; j < nc; ++j) {
     double* d = dst + j * nr;
     const double* sj = src + coff[j];
@@ -177,7 +183,12 @@ inline void gather(const double* src, const std::vector<long>& roff, const std::
 // dst[roff[i] + coff[j]] += alpha * src(i + rows*j)
 inline void scatter_add(const double alpha, const double* src, const std::vector<long>& roff, const std::vector<long>& coff, double* dst) {
   const long nr = roff.size(), nc = coff.size();
+#ifndef DSHIFT_CONTRACT_STANDALONE
+  const int nth = ::bagel::thread_budget::worker_threads();
+#pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && nr * nc > ParallelThreshold)
+#else
 #pragma omp parallel for schedule(static) if (nr * nc > ParallelThreshold)
+#endif
   for (long j = 0; j < nc; ++j) {
     double* dj = dst + coff[j];
     const double* s = src + j * nr;
@@ -201,7 +212,12 @@ inline void contract1(const double alpha, const TView& A, const TView& C) {
   const long n = fa.size(), ns = sa.size();
   const double* ap = A.ptr;
   double* cp = C.ptr;
+#ifndef DSHIFT_CONTRACT_STANDALONE
+  const int nth = ::bagel::thread_budget::worker_threads();
+#pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && n * ns > ParallelThreshold)
+#else
 #pragma omp parallel for schedule(static) if (n * ns > ParallelThreshold)
+#endif
   for (long i = 0; i < n; ++i) {
     double acc = 0.0;
     for (long s = 0; s < ns; ++s) acc += ap[fa[i] + sa[s]];

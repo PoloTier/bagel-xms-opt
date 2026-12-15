@@ -163,6 +163,9 @@ class CASPT2 : public SpinFreeMethod<double> {
     std::shared_ptr<VectorB> contract_rdm_deriv(std::shared_ptr<const CIWfn> ciwfn, int offset, int size, std::shared_ptr<const Matrix> fock);
     void do_rdm_deriv(double factor);
 
+    struct StateWorkerTag {};
+    CASPT2(const CASPT2& parent, StateWorkerTag);
+
   public:
     CASPT2(std::shared_ptr<const SMITH_Info<double>> ref);
     CASPT2(const CASPT2& cas);

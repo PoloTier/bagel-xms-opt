@@ -184,6 +184,9 @@ class MSCASPT2 {
       mpi__->barrier();
     }
 
+    struct StateWorkerTag {};
+    MSCASPT2(const MSCASPT2& parent, StateWorkerTag);
+
   public:
     MSCASPT2(const CASPT2::CASPT2& cas, const bool alloc_den2 = true);
     ~MSCASPT2() {}

@@ -30,10 +30,17 @@
 #include <src/smith/smith_opt_config.h>
 #include <src/smith/caspt2/direct_rdm4.h>
 #include <src/ci/fci/rdm4_vjp.h>
+#include <src/ci/fci/native_csf/native_context.h>
 #include <src/smith/caspt2/dshift_contract.h>
+#include <src/util/parallel/thread_budget.h>
 #include <cmath>
 #include <cstdlib>
+#include <exception>
 #include <iomanip>
+#include <mutex>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 using namespace std;
 using namespace bagel;
@@ -103,6 +110,51 @@ MSCASPT2::MSCASPT2::MSCASPT2(const CASPT2::CASPT2& cas, const bool alloc_den2) {
   den2ciall = make_shared<Vec<Tensor>>();
   den3ciall = make_shared<Vec<Tensor>>();
   den4ciall = make_shared<Vec<Tensor>>();
+}
+
+
+MSCASPT2::MSCASPT2::MSCASPT2(const MSCASPT2& parent, StateWorkerTag) {
+  info_    = parent.info_;
+  virt_    = parent.virt_;
+  active_  = parent.active_;
+  closed_  = parent.closed_;
+  rvirt_   = parent.rvirt_;
+  ractive_ = parent.ractive_;
+  rclosed_ = parent.rclosed_;
+  heff_    = parent.heff_;
+  fockact_ = parent.fockact_;
+  e0all_   = parent.e0all_;
+  xmsmat_  = parent.xmsmat_;
+  e0_      = 0.0;
+
+  t2all_ = parent.t2all_;
+  lall_  = parent.lall_;
+  rall_  = parent.rall_;
+  t_orthogonal_ = parent.t_orthogonal_;
+  l_orthogonal_ = parent.l_orthogonal_;
+  h1_ = parent.h1_;
+  f1_ = parent.f1_;
+  v2_ = parent.v2_;
+
+  rdm0all_  = parent.rdm0all_;
+  rdm1all_  = parent.rdm1all_;
+  rdm2all_  = parent.rdm2all_;
+  rdm3all_  = parent.rdm3all_;
+  rdm4fall_ = parent.rdm4fall_;
+  rdm4all_  = parent.rdm4all_;
+
+  if (info_->nact() && parent.den0ci) {
+    den0ci  = parent.den0ci->clone();
+    den1ci  = parent.den1ci->clone();
+    den2ci  = parent.den2ci->clone();
+    den3ci  = parent.den3ci->clone();
+    den4ci  = parent.den4ci->clone();
+    den0cit = parent.den0cit->clone();
+    den1cit = parent.den1cit->clone();
+    den2cit = parent.den2cit->clone();
+    den3cit = parent.den3cit->clone();
+    den4cit = parent.den4cit->clone();
+  }
 }
 
 
@@ -430,194 +482,291 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
     struct CachedDeci {
       shared_ptr<Tensor> d0, d1, d2, d3, d4;
     };
-    auto capture_deci = [&]() -> CachedDeci {
-      return CachedDeci{den0ci->copy(), den1ci->copy(), den2ci->copy(), den3ci->copy(), den4ci->copy()};
+    auto capture_deci_of = [](MSCASPT2& obj) -> CachedDeci {
+      return CachedDeci{obj.den0ci->copy(), obj.den1ci->copy(), obj.den2ci->copy(), obj.den3ci->copy(), obj.den4ci->copy()};
     };
-    auto add_cached_deci = [&](const CachedDeci& c, double factor) {
+    auto add_cached_deci_to = [](MSCASPT2& obj, const CachedDeci& c, double factor) {
       if (factor == 0.0) return;
-      den0cit->ax_plus_y(factor, c.d0);
-      den1cit->ax_plus_y(factor, c.d1);
-      den2cit->ax_plus_y(factor, c.d2);
-      den3cit->ax_plus_y(factor, c.d3);
-      den4cit->ax_plus_y(factor, c.d4);
+      obj.den0cit->ax_plus_y(factor, c.d0);
+      obj.den1cit->ax_plus_y(factor, c.d1);
+      obj.den2cit->ax_plus_y(factor, c.d2);
+      obj.den3cit->ax_plus_y(factor, c.d3);
+      obj.den4cit->ax_plus_y(factor, c.d4);
     };
+
+    const auto& opt_cfg = ::bagel::smith_opt::active_config();
+    const bool can_deci_par = (opt_cfg.state_parallel != "off") && info_->sssr()
+                              && mpi__ && mpi__->world_size() == 1 && nstates > 1;
+    const size_t t2_bytes = (t2all_.empty() || !t2all_[0]->at(0)) ? 0 : t2all_[0]->at(0)->size_alloc() * sizeof(double);
+    const size_t den4_bytes = den4ci ? den4ci->size_alloc() * sizeof(double) : 0;
+    const size_t deci_worker_bytes = std::max<size_t>(64ull * 1024 * 1024, 4 * t2_bytes + 12 * den4_bytes);
+    const size_t state_budget_bytes = opt_cfg.state_memory_mb * 1024ull * 1024ull;
+    const auto deci_sched = can_deci_par
+        ? ::bagel::thread_budget::choose_state_schedule(
+              nstates, ::bagel::thread_budget::total_threads(),
+              deci_worker_bytes, state_budget_bytes,
+              opt_cfg.state_teams, opt_cfg.state_inner_threads)
+        : ::bagel::thread_budget::StateSchedule{1, ::bagel::thread_budget::total_threads()};
+    if (deci_sched.outer_teams > 1 && opt_cfg.state_check) {
+      if ((f1_ && !f1_->storage_window().is_local_storage()) ||
+          (v2_ && !v2_->storage_window().is_local_storage()))
+        throw std::runtime_error("state_check failed: f1_/v2_ not local_rma before deci state-parallel");
+    }
 
     vector<CachedDeci> deci3_cache;
     if (batch_queues) {
-      deci3_cache.reserve(nstates);
-      for (int k = 0; k != nstates; ++k) {
-        l2 = t2all_[k]->at(k);
-        auto dec3 = make_deci3q(/*zero=*/true);
-        while (!dec3->done())
-          dec3->next_compute();
-        deci3_cache.push_back(capture_deci());
+      deci3_cache.resize(nstates);
+      if (deci_sched.outer_teams > 1) {
+        std::exception_ptr first_exc;
+        std::mutex exc_mu;
+        ::bagel::thread_budget::ScopedNestedBudget nested(deci_sched.outer_teams, deci_sched.inner_threads);
+#ifdef _OPENMP
+        #pragma omp parallel num_threads(deci_sched.outer_teams) proc_bind(spread)
+#endif
+        {
+          ::bagel::thread_budget::ScopedWorkerBudget wb(deci_sched.inner_threads);
+          MSCASPT2 worker(*this, StateWorkerTag{});
+#ifdef _OPENMP
+          #pragma omp for schedule(dynamic, 1)
+#endif
+          for (int k = 0; k < nstates; ++k) {
+            try {
+              worker.l2 = worker.t2all_[k]->at(k);
+              auto dec3 = worker.make_deci3q(/*zero=*/true);
+              while (!dec3->done())
+                dec3->next_compute();
+              deci3_cache[k] = capture_deci_of(worker);
+            } catch (...) {
+              std::lock_guard<std::mutex> lock(exc_mu);
+              if (!first_exc) first_exc = std::current_exception();
+            }
+          }
+        }
+        if (first_exc) std::rethrow_exception(first_exc);
+      } else {
+        for (int k = 0; k != nstates; ++k) {
+          l2 = t2all_[k]->at(k);
+          auto dec3 = make_deci3q(/*zero=*/true);
+          while (!dec3->done())
+            dec3->next_compute();
+          deci3_cache[k] = capture_deci_of(*this);
+        }
       }
       cout << "MSCASPT2_BATCH_DECI34 states=" << nstates << endl;
     }
 
-    for (int mst = 0; mst != nstates; ++mst) {
-      const double mheffJ = (*heff_)(mst, targetJ);
-      const double mheffI = (*heff_)(mst, targetI);
+    auto eval_mst = [&](MSCASPT2& obj, const int mst, vector<CachedDeci>& row_out) {
+      const double mheffJ = (*obj.heff_)(mst, targetJ);
+      const double mheffI = (*obj.heff_)(mst, targetI);
       shared_ptr<Queue> dec;
       CachedDeci deci4_mst;
       if (batch_queues) {
-        l2 = t2all_[mst]->at(mst);
-        auto dec4 = make_deci4q(/*zero=*/true);
+        obj.l2 = obj.t2all_[mst]->at(mst);
+        auto dec4 = obj.make_deci4q(/*zero=*/true);
         while (!dec4->done())
           dec4->next_compute();
-        deci4_mst = capture_deci();
+        deci4_mst = capture_deci_of(obj);
       }
 
+      row_out.resize(nstates);
       for (int nst = 0; nst != nstates; ++nst) {
-        const double nheffJ = (*heff_)(nst, targetJ);
-        const double nheffI = (*heff_)(nst, targetI);
-        zero_total();
+        const double nheffJ = (*obj.heff_)(nst, targetJ);
+        const double nheffI = (*obj.heff_)(nst, targetI);
+        obj.zero_total();
 
         for (int lst = 0; lst != nstates; ++lst) {
-          const double lheffJ = (*heff_)(lst, targetJ);
-          const double lheffI = (*heff_)(lst, targetI);
+          const double lheffJ = (*obj.heff_)(lst, targetJ);
+          const double lheffI = (*obj.heff_)(lst, targetI);
           const double lnhJI  = (lheffJ * nheffI + lheffI * nheffJ) * 0.5;
           const double llhJI  = (lheffJ * lheffI + lheffI * lheffJ) * 0.5;
           const double lmhJI  = (lheffJ * mheffI + lheffI * mheffJ) * 0.5;
 
-          if (!info_->sssr() || nst == lst) {
+          if (!obj.info_->sssr() || nst == lst) {
             if (batch_queues) {
-              add_cached_deci(deci3_cache[nst], lmhJI);
+              add_cached_deci_to(obj, deci3_cache[nst], lmhJI);
             } else {
-              l2 = t2all_[lst]->at(nst);
-              dec = make_deci3q(/*zero=*/true);
+              obj.l2 = obj.t2all_[lst]->at(nst);
+              dec = obj.make_deci3q(/*zero=*/true);
               while (!dec->done())
                 dec->next_compute();
-              add_total(lmhJI);
+              obj.add_total(lmhJI);
             }
           }
 
-          if (!info_->sssr() || mst == lst) {
+          if (!obj.info_->sssr() || mst == lst) {
             if (batch_queues) {
-              add_cached_deci(deci4_mst, lnhJI);
+              add_cached_deci_to(obj, deci4_mst, lnhJI);
             } else {
-              l2 = t2all_[lst]->at(mst);
-              dec = make_deci4q(/*zero=*/true);
+              obj.l2 = obj.t2all_[lst]->at(mst);
+              dec = obj.make_deci4q(/*zero=*/true);
               while (!dec->done())
                 dec->next_compute();
-              add_total(lnhJI);
+              obj.add_total(lnhJI);
             }
           }
 
-          if ((!info_->sssr() || (mst == lst && nst == lst)) && !info_->shift_imag()) {
-            e0_ = 2.0*info_->shift();
-            l2 = t2all_[lst]->at(nst);
-            t2 = t2all_[lst]->at(mst);
-            dec = make_deci2q(/*zero=*/true);
+          if ((!obj.info_->sssr() || (mst == lst && nst == lst)) && !obj.info_->shift_imag()) {
+            obj.e0_ = 2.0 * obj.info_->shift();
+            obj.l2 = obj.t2all_[lst]->at(nst);
+            obj.t2 = obj.t2all_[lst]->at(mst);
+            dec = obj.make_deci2q(/*zero=*/true);
             while (!dec->done())
               dec->next_compute();
-            add_total(llhJI);
+            obj.add_total(llhJI);
           }
         }
 
-        if (!info_->sssr() || nst == mst) {
-          const bool l_is_zero = batch_queues && (lall_[mst]->at(nst)->norm() == 0.0);
+        if (!obj.info_->sssr() || nst == mst) {
+          const bool l_is_zero = batch_queues && (obj.lall_[mst]->at(nst)->norm() == 0.0);
           if (batch_queues) {
             const double mmhJI = (mheffJ * mheffI + mheffI * mheffJ) * 0.5;
-            if (info_->orthogonal_basis()) {
-              add_cached_deci(deci3_cache[mst], mmhJI);
-              add_cached_deci(deci4_mst, mmhJI);
+            if (obj.info_->orthogonal_basis()) {
+              add_cached_deci_to(obj, deci3_cache[mst], mmhJI);
+              add_cached_deci_to(obj, deci4_mst, mmhJI);
             }
             if (l_is_zero) {
-              den0ci->zero(); den1ci->zero(); den2ci->zero(); den3ci->zero(); den4ci->zero();
+              obj.den0ci->zero(); obj.den1ci->zero(); obj.den2ci->zero(); obj.den3ci->zero(); obj.den4ci->zero();
             } else {
-              l2 = lall_[mst]->at(nst);
-              dec = make_deci3q(/*zero*/true);
+              obj.l2 = obj.lall_[mst]->at(nst);
+              dec = obj.make_deci3q(/*zero*/true);
               while (!dec->done())
                 dec->next_compute();
-              dec = make_deci4q(false);
+              dec = obj.make_deci4q(false);
               while (!dec->done())
                 dec->next_compute();
             }
           } else {
-            if (info_->orthogonal_basis()) {
-              l2 = lall_[mst]->at(nst)->copy();
+            if (obj.info_->orthogonal_basis()) {
+              obj.l2 = obj.lall_[mst]->at(nst)->copy();
               const double mmhJI  = (mheffJ * mheffI + mheffI * mheffJ) * 0.5;
-              l2->ax_plus_y(mmhJI, t2all_[mst]->at(nst));
+              obj.l2->ax_plus_y(mmhJI, obj.t2all_[mst]->at(nst));
             } else {
-              l2 = lall_[mst]->at(nst);
+              obj.l2 = obj.lall_[mst]->at(nst);
             }
-            dec = make_deci3q(/*zero*/true);
+            dec = obj.make_deci3q(/*zero*/true);
             while (!dec->done())
               dec->next_compute();
 
-            if (info_->orthogonal_basis()) {
-              l2 = lall_[nst]->at(mst)->copy();
+            if (obj.info_->orthogonal_basis()) {
+              obj.l2 = obj.lall_[nst]->at(mst)->copy();
               const double nnhJI  = (nheffJ * nheffI + nheffI * nheffJ) * 0.5;
-              l2->ax_plus_y(nnhJI, t2all_[nst]->at(mst));
+              obj.l2->ax_plus_y(nnhJI, obj.t2all_[nst]->at(mst));
             } else {
-              l2 = lall_[nst]->at(mst);
+              obj.l2 = obj.lall_[nst]->at(mst);
             }
-            dec = make_deci4q(false);
+            dec = obj.make_deci4q(false);
             while (!dec->done())
               dec->next_compute();
           }
 
           for (int lst = 0; lst != nstates; ++lst) {
-            if (info_->sssr() && (nst != lst || mst != lst))
+            if (obj.info_->sssr() && (nst != lst || mst != lst))
               continue;
 
-            e0_ = info_->shift_imag() ? e0all_[lst] : e0all_[lst] - info_->shift();
-            if (info_->orthogonal_basis()) {
-              const double lheffJ = (*heff_)(lst, targetJ);
-              const double lheffI = (*heff_)(lst, targetI);
+            obj.e0_ = obj.info_->shift_imag() ? obj.e0all_[lst] : obj.e0all_[lst] - obj.info_->shift();
+            if (obj.info_->orthogonal_basis()) {
+              const double lheffJ = (*obj.heff_)(lst, targetJ);
+              const double lheffI = (*obj.heff_)(lst, targetI);
               const double llhJI  = (lheffJ * lheffI + lheffI * lheffJ) * 0.5;
               if (l_is_zero) {
                 if (llhJI != 0.0) {
-                  l2 = t2all_[lst]->at(nst)->copy();
-                  l2->scale(llhJI * 2.0);
+                  obj.l2 = obj.t2all_[lst]->at(nst)->copy();
+                  obj.l2->scale(llhJI * 2.0);
                 } else {
-                  l2 = nullptr;
+                  obj.l2 = nullptr;
                 }
               } else {
-                l2 = lall_[lst]->at(nst)->copy();
-                l2->ax_plus_y(llhJI * 2.0, t2all_[lst]->at(nst));
+                obj.l2 = obj.lall_[lst]->at(nst)->copy();
+                obj.l2->ax_plus_y(llhJI * 2.0, obj.t2all_[lst]->at(nst));
               }
             } else {
-              l2 = lall_[lst]->at(nst);
+              obj.l2 = obj.lall_[lst]->at(nst);
             }
-            if (l2) {
-              t2 = t2all_[lst]->at(mst);
-              dec = make_deciq(false);
+            if (obj.l2) {
+              obj.t2 = obj.t2all_[lst]->at(mst);
+              dec = obj.make_deciq(false);
               while (!dec->done())
                 dec->next_compute();
-              dec = make_deci2q(false);
+              dec = obj.make_deci2q(false);
               while (!dec->done())
                 dec->next_compute();
             }
 
             if (!l_is_zero) {
-              l2 = t2all_[lst]->at(nst);
-              t2 = lall_[lst]->at(mst);
-              dec = make_deciq(false);
+              obj.l2 = obj.t2all_[lst]->at(nst);
+              obj.t2 = obj.lall_[lst]->at(mst);
+              dec = obj.make_deciq(false);
               while (!dec->done())
                 dec->next_compute();
-              dec = make_deci2q(false);
+              dec = obj.make_deci2q(false);
               while (!dec->done())
                 dec->next_compute();
             }
           }
-          add_total(1.0);
+          obj.add_total(1.0);
         }
 
         // when active is divided into the blocks, den4cit is evaluated (activeblock)**2 times
-        double den4factor = 1.0 / static_cast<double>(active_.nblock() * active_.nblock());
-        den4cit->scale(den4factor);
+        double den4factor = 1.0 / static_cast<double>(obj.active_.nblock() * obj.active_.nblock());
+        obj.den4cit->scale(den4factor);
 
-        den0ciall->emplace(nst, mst, den0cit->copy());
-        den1ciall->emplace(nst, mst, den1cit->copy());
-        den2ciall->emplace(nst, mst, den2cit->copy());
-        den3ciall->emplace(nst, mst, den3cit->copy());
-        den4ciall->emplace(nst, mst, den4cit->copy());
+        row_out[nst] = CachedDeci{
+            obj.den0cit->copy(), obj.den1cit->copy(), obj.den2cit->copy(),
+            obj.den3cit->copy(), obj.den4cit->copy()};
       }
+    };
 
-      stringstream ss; ss << "CI derivative evaluation   (" << setw(2) << mst+1 << " /" << setw(2) << nstates << ")";
+    if (deci_sched.outer_teams > 1) {
+      vector<vector<CachedDeci>> all_rows(nstates);
+      std::exception_ptr first_exc;
+      std::mutex exc_mu;
+      ::bagel::thread_budget::ScopedNestedBudget nested(deci_sched.outer_teams, deci_sched.inner_threads);
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(deci_sched.outer_teams) proc_bind(spread)
+#endif
+      {
+        ::bagel::thread_budget::ScopedWorkerBudget wb(deci_sched.inner_threads);
+        MSCASPT2 worker(*this, StateWorkerTag{});
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 1)
+#endif
+        for (int mst = 0; mst < nstates; ++mst) {
+          try {
+            eval_mst(worker, mst, all_rows[mst]);
+          } catch (...) {
+            std::lock_guard<std::mutex> lock(exc_mu);
+            if (!first_exc) first_exc = std::current_exception();
+          }
+        }
+      }
+      if (first_exc) std::rethrow_exception(first_exc);
+      for (int mst = 0; mst != nstates; ++mst) {
+        for (int nst = 0; nst != nstates; ++nst) {
+          den0ciall->emplace(nst, mst, std::move(all_rows[mst][nst].d0));
+          den1ciall->emplace(nst, mst, std::move(all_rows[mst][nst].d1));
+          den2ciall->emplace(nst, mst, std::move(all_rows[mst][nst].d2));
+          den3ciall->emplace(nst, mst, std::move(all_rows[mst][nst].d3));
+          den4ciall->emplace(nst, mst, std::move(all_rows[mst][nst].d4));
+        }
+      }
+      stringstream ss;
+      ss << "CI derivative evaluation   (state-parallel " << deci_sched.outer_teams
+         << "x" << deci_sched.inner_threads << ", " << nstates << " states)";
       timer.tick_print(ss.str());
+    } else {
+      for (int mst = 0; mst != nstates; ++mst) {
+        vector<CachedDeci> row;
+        eval_mst(*this, mst, row);
+        for (int nst = 0; nst != nstates; ++nst) {
+          den0ciall->emplace(nst, mst, std::move(row[nst].d0));
+          den1ciall->emplace(nst, mst, std::move(row[nst].d1));
+          den2ciall->emplace(nst, mst, std::move(row[nst].d2));
+          den3ciall->emplace(nst, mst, std::move(row[nst].d3));
+          den4ciall->emplace(nst, mst, std::move(row[nst].d4));
+        }
+        stringstream ss; ss << "CI derivative evaluation   (" << setw(2) << mst+1 << " /" << setw(2) << nstates << ")";
+        timer.tick_print(ss.str());
+      }
     }
   }
 
@@ -662,14 +811,70 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
     const int active_begin = info_->nclosed() - info_->ncore();
     const int nact = info_->nact();
     const auto ci = info_->ciwfn()->civectors();
-    for (int state = 0; state != nstates; ++state) {
-      // The earlier denominator already consumed the weighted four-RDM. The
-      // complete signed orbital-pair derivative is required only at this point.
-      auto lower = feed_rdm(state, state, false);
-      auto action = rdm4_vjp(ci, state, *four_weights[state], *get<1>(lower), *get<2>(lower));
-      for (int col = 0; col != nact; ++col)
-        for (int row = 0; row != nact; ++row)
-          den2_->element(active_begin + row, active_begin + col) += action->element(row, col);
+    const auto& opt_cfg = ::bagel::smith_opt::active_config();
+    const bool can_d4_par = (opt_cfg.state_parallel != "off") && mpi__
+                            && mpi__->world_size() == 1 && nstates > 1;
+    auto* parent_native_ctx = native_csf::current();
+    const size_t p = static_cast<size_t>(nact) * static_cast<size_t>(nact);
+    const size_t h = p * (p + 1) / 2;
+    const size_t ndet = ci->det()->size();
+    const bool has_csf_hint = (parent_native_ctx != nullptr) || !opt_cfg.rdm4_csf_table.empty();
+    const size_t slab_bytes = std::min<size_t>(
+        192ull * 1024 * 1024,
+        (has_csf_hint ? std::min<size_t>(ndet, 65536) : ndet) * (h + p) * sizeof(double));
+    const size_t first_bytes = has_csf_hint ? 0 : (ndet * p * sizeof(double));
+    const size_t d4_worker_bytes = slab_bytes + first_bytes + 64ull * 1024 * 1024;
+    const size_t state_budget_bytes = opt_cfg.state_memory_mb * 1024ull * 1024ull;
+    const auto d4_sched = can_d4_par
+        ? ::bagel::thread_budget::choose_state_schedule(
+              nstates, ::bagel::thread_budget::total_threads(),
+              d4_worker_bytes, state_budget_bytes,
+              opt_cfg.state_teams, opt_cfg.state_inner_threads)
+        : ::bagel::thread_budget::StateSchedule{1, ::bagel::thread_budget::total_threads()};
+
+    if (d4_sched.outer_teams > 1) {
+      using LowerTuple = std::tuple<shared_ptr<RDM<1>>, shared_ptr<RDM<2>>, shared_ptr<RDM<3>>, shared_ptr<RDM<4>>>;
+      vector<LowerTuple> lowers(nstates);
+      for (int state = 0; state != nstates; ++state)
+        lowers[state] = feed_rdm(state, state, false);
+      vector<shared_ptr<RDM<1>>> actions(nstates);
+      std::exception_ptr first_exc;
+      std::mutex exc_mu;
+      ::bagel::thread_budget::ScopedNestedBudget nested(d4_sched.outer_teams, d4_sched.inner_threads);
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(d4_sched.outer_teams) proc_bind(spread)
+#endif
+      {
+        ::bagel::thread_budget::ScopedWorkerBudget wb(d4_sched.inner_threads);
+        native_csf::TargetScope native_guard(parent_native_ctx);
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 1)
+#endif
+        for (int state = 0; state < nstates; ++state) {
+          try {
+            actions[state] = rdm4_vjp(ci, state, *four_weights[state],
+                                      *get<1>(lowers[state]), *get<2>(lowers[state]));
+          } catch (...) {
+            std::lock_guard<std::mutex> lock(exc_mu);
+            if (!first_exc) first_exc = std::current_exception();
+          }
+        }
+      }
+      if (first_exc) std::rethrow_exception(first_exc);
+      for (int state = 0; state != nstates; ++state)
+        for (int col = 0; col != nact; ++col)
+          for (int row = 0; row != nact; ++row)
+            den2_->element(active_begin + row, active_begin + col) += actions[state]->element(row, col);
+    } else {
+      for (int state = 0; state != nstates; ++state) {
+        // The earlier denominator already consumed the weighted four-RDM. The
+        // complete signed orbital-pair derivative is required only at this point.
+        auto lower = feed_rdm(state, state, false);
+        auto action = rdm4_vjp(ci, state, *four_weights[state], *get<1>(lower), *get<2>(lower));
+        for (int col = 0; col != nact; ++col)
+          for (int row = 0; row != nact; ++row)
+            den2_->element(active_begin + row, active_begin + col) += action->element(row, col);
+      }
     }
     timer.tick_print("Direct four-RDM contraction");
   }

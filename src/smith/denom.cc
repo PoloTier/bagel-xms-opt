@@ -26,6 +26,9 @@
 #ifdef COMPILE_SMITH
 
 #include <src/smith/denom.h>
+#include <src/smith/smith_opt_config.h>
+#include <src/util/parallel/mpi_interface.h>
+#include <src/util/parallel/thread_budget.h>
 #include <src/util/prim_op.h>
 
 using namespace std;
@@ -560,6 +563,61 @@ void Denom_MSMR<DataType>::compute() {
 
 template<typename DataType>
 void Denom_SSSR<DataType>::compute() {
+  const auto& opt_cfg = ::bagel::smith_opt::active_config();
+  const bool use_par = (opt_cfg.state_parallel != "off") && mpi__ && mpi__->world_size() == 1 && nstates_ >= 1;
+  if (use_par) {
+    struct DenomJob {
+      shared_ptr<MatType>* shalf;
+      shared_ptr<MatType>* work;
+      VectorB* denom;
+      size_t dim;
+    };
+    const char* keys[7] = {"xxh", "xhh", "xh", "xx", "hh", "x", "h"};
+    vector<DenomJob> jobs;
+    jobs.reserve(static_cast<size_t>(nstates_) * 7);
+    size_t max_dim = 0;
+    for (int k = 0; k != 7; ++k) {
+      auto& sv = shalf_.at(keys[k]);
+      auto& wv = work_.at(keys[k]);
+      auto& dv = denom_.at(keys[k]);
+      const size_t dim = dim_.at(keys[k]);
+      if (dim > max_dim) max_dim = dim;
+      for (int ist = 0; ist != nstates_; ++ist)
+        jobs.push_back(DenomJob{&sv[ist], &wv[ist], &dv[ist], dim});
+    }
+    const int total_p = ::bagel::thread_budget::total_threads();
+    const size_t worker_bytes = 3ull * max_dim * max_dim * sizeof(DataType) + 4ull * 1024ull * 1024ull;
+    const auto sched = ::bagel::thread_budget::choose_state_schedule(
+        static_cast<int>(jobs.size()), total_p, worker_bytes,
+        opt_cfg.state_memory_mb * 1024ull * 1024ull,
+        opt_cfg.state_teams, opt_cfg.state_inner_threads);
+    if (sched.outer_teams > 1) {
+      ::bagel::thread_budget::ScopedNestedBudget nested(sched.outer_teams, sched.inner_threads);
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(sched.outer_teams) proc_bind(spread)
+#endif
+      {
+        ::bagel::thread_budget::ScopedWorkerBudget wb(sched.inner_threads);
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 1)
+#endif
+        for (int idx = 0; idx < static_cast<int>(jobs.size()); ++idx) {
+          auto& job = jobs[idx];
+          const size_t n = job.dim;
+          MatType s(n, n, true);
+          MatType w(n, n, true);
+          std::copy_n((*job.shalf)->data(), n * n, s.data());
+          std::copy_n((*job.work)->data(), n * n, w.data());
+          s.inverse_half(thresh_);
+          MatType tmp(s % w * s);
+          tmp.diagonalize(*job.denom);
+          *job.shalf = make_shared<MatType>(tmp % s);
+        }
+      }
+      work_ = decltype(work_)();
+      return;
+    }
+  }
   for (int ist = 0; ist != nstates_; ++ist) {
     shalf_["x"][ist]->inverse_half(thresh_);
     MatType tmp(*shalf_["x"][ist] % *work_["x"][ist] * *shalf_["x"][ist]);
