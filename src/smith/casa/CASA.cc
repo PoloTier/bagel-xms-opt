@@ -29,7 +29,11 @@
 #include <iostream>
 #include <iomanip>
 #include <src/smith/casa/CASA.h>
+#include <chrono>
+#include <cstdlib>
 #include <src/util/math/linearRM.h>
+#include <src/smith/caspt2/subspace_products.h>
+#include <src/smith/caspt2/fused_casa_kernels.h>
 
 using namespace std;
 using namespace bagel;
@@ -182,13 +186,33 @@ vector<shared_ptr<MultiTensor_<double>>> CASA::CASA::solve_linear(vector<shared_
       update_amplitude_casa(t[i], s[i], i);
     }
 
-    auto solver = make_shared<LinearRM<MultiTensor>>(info_->davidson_subspace(), s[i]);
+    const bool use_fused_rm = dagopt::casa_linear_rm_enabled() && mpi__->size() == 1;
+    const bool iter_prof = [] { const char* e = std::getenv("BAGEL_CASA_ITER_PROFILE"); return e && std::string(e) == "1"; }();
+    auto now_s = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    if (use_fused_rm) {
+      static const bool ann = [] { std::cout << "CASA_LINEAR_RM active (in-place CASPT2LinearRM + omp zero/norm)" << std::endl; return true; }();
+      (void)ann;
+    }
+    auto solver = make_shared<CASPT2::CASPT2LinearRM>(info_->davidson_subspace(), s[i]);
+    dagopt::active_casa_gamma_cache().clear();
+    struct CasaCacheGuard {
+      ~CasaCacheGuard() { dagopt::active_casa_gamma_cache().clear(); }
+    } casa_cache_guard;
+    double pt_zero = 0, pt_exec = 0, pt_diag = 0, pt_sol = 0, pt_upd = 0;
     int iter = 0;
+    int iters_done = 0;
     for ( ; iter != info_->maxiter(); ++iter) {
-      rall_[i]->zero();
-
-      const double norm = t[i]->norm();
-      t[i]->scale(1.0/norm);
+      ++iters_done;
+      const double t0 = iter_prof ? now_s() : 0.0;
+      if (use_fused_rm) {
+        CASPT2::parallel_zero_multitensor(*rall_[i]);
+        CASPT2::parallel_norm_and_scale_multitensor(*t[i]);
+      } else {
+        rall_[i]->zero();
+        const double norm = t[i]->norm();
+        t[i]->scale(1.0/norm);
+      }
+      const double t1 = iter_prof ? now_s() : 0.0;
 
       // compute residuals named r for each K
       for (int jst = 0; jst != nstates_; ++jst) { // jst bra vector
@@ -197,39 +221,79 @@ vector<shared_ptr<MultiTensor_<double>>> CASA::CASA::solve_linear(vector<shared_
             continue;
           // first term <proj_jst| H0 - E0_K |1_ist>
           set_rdm(jst, ist);
+          dagopt::active_casa_gamma_cache().set_state_pair(jst, ist);
           t2 = t[i]->at(ist);
           r = rall_[i]->at(jst);
 
           // compute residuals named r for each K
           const double e0save = e0_;
           e0_ = e0all_[i] - e0all_[ist];
+          const double tq0 = iter_prof ? now_s() : 0.0;
           shared_ptr<Queue> queue = make_residualq(false, jst == ist);
           while (!queue->done())
             queue->next_compute();
+          const double tq1 = iter_prof ? now_s() : 0.0;
           diagonal(r, t2, jst == ist);
+          if (iter_prof) {
+            const double tq2 = now_s();
+            pt_exec += tq1 - tq0;
+            pt_diag += tq2 - tq1;
+          }
           e0_ = e0save;
         }
       }
+      if (use_fused_rm) { t2.reset(); r.reset(); }
+      const double t2s = iter_prof ? now_s() : 0.0;
+
       // solve using subspace updates
-      rall_[i] = solver->compute_residual(t[i], rall_[i]);
-      t[i] = solver->civec();
-
-      // energy is now the Hylleraas energy
-      energy_[i] = detail::real(dot_product_transpose(s[i], t[i]));
-      energy_[i] += detail::real(dot_product_transpose(rall_[i], t[i]));
-
-      // compute rms for state i
-      error = rall_[i]->norm() / pow(rall_[i]->size(), 0.25);
-      print_iteration(iter, energy_[i], error, mtimer.tick());
+      if (use_fused_rm) {
+        auto c_in = std::move(t[i]);
+        auto s_in = std::move(rall_[i]);
+        rall_[i] = solver->compute_residual(std::move(c_in), std::move(s_in));
+      } else {
+        rall_[i] = solver->compute_residual(t[i], rall_[i]);
+      }
+      const double res_norm = solver->has_last_residual_norm() ? solver->last_residual_norm() : rall_[i]->norm();
+      error = res_norm / pow(rall_[i]->size(), 0.25);
       conv = error < info_->thresh();
+
+      const bool need_e = (!use_fused_rm) || conv || (iter + 1 == info_->maxiter());
+      if (need_e) {
+        t[i] = use_fused_rm ? solver->take_civec() : solver->civec();
+        energy_[i] = detail::real(dot_product_transpose(s[i], t[i]));
+        energy_[i] += detail::real(dot_product_transpose(rall_[i], t[i]));
+      }
+      const double t3s = iter_prof ? now_s() : 0.0;
+      print_iteration(iter, energy_[i], error, mtimer.tick());
 
       // compute delta t2 and update amplitude
       if (!conv) {
-        t[i]->zero();
+        if (use_fused_rm) {
+          if (!t[i]) t[i] = solver->take_recycled_or_clone_c(/*zero_it=*/true);
+          else CASPT2::parallel_zero_multitensor(*t[i]);
+        } else {
+          t[i]->zero();
+        }
         update_amplitude_casa(t[i], rall_[i], i);
+      }
+      if (iter_prof) {
+        const double t4s = now_s();
+        pt_zero += t1 - t0;
+        pt_sol += t3s - t2s;
+        pt_upd += t4s - t3s;
       }
       if (conv) break;
     }
+    if (iter_prof) {
+      auto& gc = dagopt::active_casa_gamma_cache();
+      std::clog << std::fixed << std::setprecision(3)
+                << "CASA_ITER_PROFILE state=" << i << " iters=" << iters_done
+                << " zero_norm=" << pt_zero << " exec_q=" << pt_exec
+                << " gamma_build=" << gc.build_s()
+                << " gamma_builds=" << gc.builds() << " gamma_hits=" << gc.hits()
+                << " diag=" << pt_diag << " solver=" << pt_sol << " update=" << pt_upd << std::endl;
+    }
+    dagopt::active_casa_gamma_cache().clear();
     if (i+1 != nstates_) cout << endl;
     converged &= conv;
   }

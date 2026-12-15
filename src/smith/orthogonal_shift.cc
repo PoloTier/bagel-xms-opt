@@ -26,6 +26,13 @@
 #ifdef COMPILE_SMITH
 
 #include <numeric>
+#include <cstdlib>
+#include <string>
+#include <stdexcept>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#include <src/util/parallel/resources.h>
 #include <src/smith/moint.h>
 #include <src/smith/orthogonal.h>
 
@@ -33,9 +40,51 @@ using namespace std;
 using namespace bagel;
 using namespace bagel::SMITH;
 
+namespace {
+bool parallel_ortho_shift_enabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("BAGEL_PARALLEL_ORTHO_DIAG");
+    const std::string mode = env ? env : "0";
+    if (mode != "0" && mode != "1")
+      throw std::invalid_argument("BAGEL_PARALLEL_ORTHO_DIAG must be 0 or 1");
+    return mode == "1";
+  }();
+  return enabled;
+}
+}
+
 
 void Orthogonal_Basis::add_shift(shared_ptr<const Orthogonal_Basis> t, const int istate) {
   const double shift2 = shift_ * shift_;
+
+  if (parallel_ortho_shift_enabled() && mpi__->size() == 1) {
+    const double coeff = imag_ ? shift2 : shift_;
+    const int nth = static_cast<int>(resources__->max_num_threads());
+    auto apply_tensor = [coeff, nth](const shared_ptr<const Tensor_<double>>& src,
+                                     const shared_ptr<Tensor_<double>>& dst) {
+      if (!src || !dst) return;
+      RMAWindow<double>::visit_local(
+          {&src->storage_window()}, {&dst->storage_window()},
+          [coeff, nth](size_t n, const vector<const double*>& in, const vector<double*>& out) {
+            const double* s = in[0];
+            double* d = out[0];
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) num_threads(nth) if(n >= 16384 && nth > 1)
+#endif
+            for (size_t j = 0; j < n; ++j)
+              d[j] += coeff * s[j];
+          });
+    };
+    for (int iext = Excitations::arbs; iext != Excitations::aibj; ++iext)
+      apply_tensor(t->data(istate)->at(iext), data_[istate]->at(iext));
+    for (int ist = 0; ist != nstates_; ++ist) {
+      if (!sssr_ || ist == istate) {
+        const int pos = Excitations::aibj + (sssr_ ? 0 : ist);
+        apply_tensor(t->data(istate)->at(pos), data_[istate]->at(pos));
+      }
+    }
+    return;
+  }
 
   for (int iext = Excitations::arbs; iext != Excitations::total; ++iext) {
     const shared_ptr<Tensor_<double>> ttensor = t->data(istate)->at(iext);

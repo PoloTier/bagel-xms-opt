@@ -25,6 +25,15 @@
 #include <bagel_config.h>
 #ifdef COMPILE_SMITH
 
+#include <cstdlib>
+#include <string>
+#include <stdexcept>
+#include <vector>
+#include <array>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#include <src/util/parallel/resources.h>
 #include <src/smith/mrci/MRCI.h>
 #include <src/smith/caspt2/CASPT2.h>
 #include <src/smith/relmrci/RelMRCI.h>
@@ -35,6 +44,19 @@
 using namespace std;
 using namespace bagel;
 using namespace bagel::SMITH;
+
+namespace {
+bool parallel_diagonal_enabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("BAGEL_PARALLEL_ORTHO_DIAG");
+    const std::string mode = env ? env : "0";
+    if (mode != "0" && mode != "1")
+      throw std::invalid_argument("BAGEL_PARALLEL_ORTHO_DIAG must be 0 or 1");
+    return mode == "1";
+  }();
+  return enabled;
+}
+}
 
 void CASPT2::CASPT2::diagonal(shared_ptr<Tensor> r, shared_ptr<const Tensor> t, const bool diag) const {
   double sum = 0.0;
@@ -50,6 +72,66 @@ void CASPT2::CASPT2::diagonal(shared_ptr<Tensor> r, shared_ptr<const Tensor> t, 
   mpi__->allreduce(&sum, 1);
 
   const double e0loc = sum - (diag ? e0_ : 0.0);
+  if (parallel_diagonal_enabled() && mpi__->size() == 1) {
+    struct Tile4 { Index i0, i1, i2, i3; };
+    vector<Tile4> tiles;
+    tiles.reserve(virt_.nblock() * closed_.nblock() * virt_.nblock() * closed_.nblock());
+    for (auto& i3 : virt_)
+      for (auto& i2 : closed_)
+        for (auto& i1 : virt_)
+          for (auto& i0 : closed_)
+            if (r->is_local(i0, i1, i2, i3) && r->get_size(i0, i1, i2, i3))
+              tiles.push_back(Tile4{i0, i1, i2, i3});
+
+    const int nth = static_cast<int>(resources__->max_num_threads());
+    const double* eig_ptr = eig_.data();
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nth) if(tiles.size() >= 4 && nth > 1)
+#endif
+    {
+      vector<double> buf0, buf1;
+#ifdef _OPENMP
+      #pragma omp for schedule(dynamic, 1)
+#endif
+      for (size_t idx = 0; idx < tiles.size(); ++idx) {
+        const Index& i0 = tiles[idx].i0;
+        const Index& i1 = tiles[idx].i1;
+        const Index& i2 = tiles[idx].i2;
+        const Index& i3 = tiles[idx].i3;
+        const size_t n0 = i0.size(), n1 = i1.size(), n2 = i2.size(), n3 = i3.size();
+        const size_t sz = n0 * n1 * n2 * n3;
+        if (buf0.size() < sz) { buf0.resize(sz); buf1.resize(sz); }
+        const size_t key0 = generate_hash_key(i0, i1, i2, i3);
+        const size_t key1 = generate_hash_key(i0, i3, i2, i1);
+        t->storage_window().rma_get(buf0.data(), key0);
+        t->storage_window().rma_get(buf1.data(), key1);
+        sort_indices<0,3,2,1,8,1,-4,1>(buf1.data(), buf0.data(), n0, n3, n2, n1);
+        if (diag) {
+          size_t iall = 0;
+          const int o0 = i0.offset(), o1 = i1.offset(), o2 = i2.offset(), o3 = i3.offset();
+          for (size_t k3 = 0; k3 != n3; ++k3) {
+            const double e3 = eig_ptr[o3 + k3];
+            for (size_t k2 = 0; k2 != n2; ++k2) {
+              const double e32 = e0loc - eig_ptr[o2 + k2] + e3;
+              for (size_t k1 = 0; k1 != n1; ++k1) {
+                const double e321 = e32 + eig_ptr[o1 + k1];
+                for (size_t k0 = 0; k0 != n0; ++k0, ++iall)
+                  buf0[iall] *= e321 - eig_ptr[o0 + k0];
+              }
+            }
+          }
+        } else {
+          for (size_t j = 0; j != sz; ++j)
+            buf0[j] *= e0loc;
+        }
+        size_t rank, off, bsz;
+        tie(rank, off, bsz) = r->storage_window().locate(key0);
+        r->storage_window().rma_add(buf0.data(), rank, off, bsz);
+      }
+    }
+    mpi__->barrier();
+    return;
+  }
   for (auto& i3 : virt_) {
     for (auto& i2 : closed_) {
       for (auto& i1 : virt_) {

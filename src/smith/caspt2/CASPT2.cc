@@ -23,24 +23,165 @@
 //
 
 #include <bagel_config.h>
+#include <src/ci/fci/native_csf/native_context.h>
+
 #ifdef COMPILE_SMITH
 
 
+#include <chrono>
 #include <iostream>
 #include <iomanip>
+#include <cstdlib>
+#include <map>
+#include <mutex>
 #include <src/smith/caspt2/CASPT2.h>
+#include <src/smith/caspt2/residual_gamma.h>
 #include <src/util/archive.h>
-#include <src/util/math/linearRM.h>
+#include <src/smith/caspt2/smith_opt_runtime.h>
+#include <src/smith/caspt2/denominator_view.h>
+#include <src/smith/caspt2/subspace_products.h>
 #include <src/smith/caspt2/MSCASPT2.h>
 
 using namespace std;
 using namespace bagel;
 using namespace bagel::SMITH;
 
+namespace {
+bool mixed_lambda_source(const SMITH_Info<double>& info, const int nstates) {
+  static const bool enabled = [] {
+    const char* env = std::getenv("BAGEL_CASPT2_LAMBDA_SOURCE");
+    const std::string mode = env ? env : "0";
+    if (mode != "0" && mode != "1")
+      throw std::invalid_argument("BAGEL_CASPT2_LAMBDA_SOURCE must be 0 or 1");
+    return mode == "1";
+  }();
+  return enabled && nstates > 1 && info.do_ms() && info.sssr() && info.orthogonal_basis() &&
+         info.shift_imag() && info.shift() != 0.0 && info.external_rdm().empty();
+}
+
+bool solver_mem_opt_enabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("BAGEL_SOLVER_MEM_OPT");
+    const std::string mode = env ? env : "0";
+    if (mode != "0" && mode != "1")
+      throw std::invalid_argument("BAGEL_SOLVER_MEM_OPT must be 0 or 1");
+    return mode == "1";
+  }();
+  return enabled;
+}
+
+bool caspt2_iter_profile_enabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("BAGEL_CASPT2_ITER_PROFILE");
+    return env && std::string(env) == "1";
+  }();
+  return enabled;
+}
+
+double steady_now_sec() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool projected_residual_enabled(const SMITH_Info<double>& info) {
+  static const bool enabled = [] {
+    const char* env = std::getenv("BAGEL_CASPT2_PROJECTED_RESIDUAL");
+    const std::string mode = env ? env : "0";
+    if (mode != "0" && mode != "1")
+      throw std::invalid_argument("BAGEL_CASPT2_PROJECTED_RESIDUAL must be 0 or 1");
+    return mode == "1";
+  }();
+  return enabled && info.sssr() && info.orthogonal_basis() &&
+         info.shift_imag() && info.shift() != 0.0 && info.external_rdm().empty();
+}
+
+struct ProjectedDiagEntry {
+  std::weak_ptr<Orthogonal_Basis> owner;
+  std::vector<std::shared_ptr<MultiTensor_<double>>> diag_projected;
+  std::vector<bool> state_conv;
+};
+
+std::mutex& projected_diag_mutex() {
+  static std::mutex m;
+  return m;
+}
+
+std::map<const Orthogonal_Basis*, ProjectedDiagEntry>& projected_diag_store() {
+  static std::map<const Orthogonal_Basis*, ProjectedDiagEntry> store;
+  return store;
+}
+
+void store_projected_diag(const std::shared_ptr<Orthogonal_Basis>& owner,
+                          std::vector<std::shared_ptr<MultiTensor_<double>>> diag,
+                          std::vector<bool> state_conv) {
+  std::lock_guard<std::mutex> lock(projected_diag_mutex());
+  auto& store = projected_diag_store();
+  for (auto it = store.begin(); it != store.end(); ) {
+    if (it->second.owner.expired()) it = store.erase(it);
+    else ++it;
+  }
+  store[owner.get()] = ProjectedDiagEntry{owner, std::move(diag), std::move(state_conv)};
+}
+
+std::vector<std::shared_ptr<MultiTensor_<double>>> lookup_projected_diag(const Orthogonal_Basis* owner) {
+  std::lock_guard<std::mutex> lock(projected_diag_mutex());
+  auto& store = projected_diag_store();
+  auto it = store.find(owner);
+  if (it == store.end() || it->second.owner.expired()) return {};
+  return it->second.diag_projected;
+}
+
+bool is_state_converged(const Orthogonal_Basis* owner, int istate) {
+  std::lock_guard<std::mutex> lock(projected_diag_mutex());
+  auto& store = projected_diag_store();
+  auto it = store.find(owner);
+  if (it == store.end() || it->second.owner.expired()) return false;
+  return istate >= 0 && static_cast<size_t>(istate) < it->second.state_conv.size()
+      && it->second.state_conv[istate];
+}
+
+void erase_projected_diag(const Orthogonal_Basis* owner) {
+  std::lock_guard<std::mutex> lock(projected_diag_mutex());
+  auto& store = projected_diag_store();
+  for (auto it = store.begin(); it != store.end(); ) {
+    if (it->first == owner || it->second.owner.expired()) it = store.erase(it);
+    else ++it;
+  }
+}
+
+struct PendingLambdaDiag {
+  const Orthogonal_Basis* owner = nullptr;
+  int nstates = 0;
+  std::vector<std::shared_ptr<MultiTensor_<double>>> diag;
+  std::vector<double> weights;
+  bool active = false;
+};
+
+std::mutex& pending_lambda_diag_mutex() {
+  static std::mutex m;
+  return m;
+}
+
+PendingLambdaDiag& pending_lambda_diag() {
+  static PendingLambdaDiag p;
+  return p;
+}
+
+void clear_pending_lambda_diag() {
+  std::lock_guard<std::mutex> lock(pending_lambda_diag_mutex());
+  pending_lambda_diag() = PendingLambdaDiag{};
+}
+
+struct ScopedPendingLambdaDiag {
+  ~ScopedPendingLambdaDiag() { clear_pending_lambda_diag(); }
+};
+}
+
 CASPT2::CASPT2::CASPT2(shared_ptr<const SMITH_Info<double>> ref) : SpinFreeMethod(ref) {
   eig_ = f1_->diag();
   nstates_ = info_->nact() ? ref->ciwfn()->nstates() : 1;
 
+  const bool defer_rall = solver_mem_opt_enabled() && mpi__->size() == 1 && info_->sssr()
+                       && info_->orthogonal_basis() && projected_residual_enabled(*info_);
   // MS-CASPT2: t2 and s as MultiTensor (t2all, sall)
   for (int i = 0; i != nstates_; ++i) {
     auto tmp = make_shared<MultiTensor>(nstates_);
@@ -52,7 +193,7 @@ CASPT2::CASPT2::CASPT2(shared_ptr<const SMITH_Info<double>> ref) : SpinFreeMetho
       }
     t2all_.push_back(tmp);
     sall_.push_back(tmp2);
-    rall_.push_back(tmp2->clone());
+    rall_.push_back(defer_rall ? make_shared<MultiTensor>(nstates_) : tmp2->clone());
   }
   energy_.resize(nstates_);
   pt2energy_.resize(nstates_);
@@ -60,6 +201,7 @@ CASPT2::CASPT2::CASPT2(shared_ptr<const SMITH_Info<double>> ref) : SpinFreeMetho
 
 
 CASPT2::CASPT2::CASPT2(const CASPT2& cas) : SpinFreeMethod(cas) {
+  const double tp0 = caspt2_iter_profile_enabled() ? steady_now_sec() : 0.0;
   info_    = cas.info_;
   virt_    = cas.virt_;
   active_  = cas.active_;
@@ -79,8 +221,15 @@ CASPT2::CASPT2::CASPT2(const CASPT2& cas) : SpinFreeMethod(cas) {
   t2all_ = cas.t2all_;
   t_orthogonal_ = cas.t_orthogonal_;
   rall_  = cas.rall_;
+  const bool skip_sall_copy = solver_mem_opt_enabled() && mpi__->size() == 1
+      && cas.t_orthogonal_ && mixed_lambda_source(*cas.info_, cas.nstates_)
+      && projected_residual_enabled(*cas.info_)
+      && static_cast<int>(lookup_projected_diag(cas.t_orthogonal_.get()).size()) == cas.nstates_;
   for (int i = 0; i != nstates_; ++i) {
-    sall_.push_back(cas.sall_[i]->copy());
+    if (skip_sall_copy)
+      sall_.push_back(make_shared<MultiTensor>(nstates_));
+    else
+      sall_.push_back(cas.sall_[i]->copy());
   }
   h1_ = cas.h1_;
   f1_ = cas.f1_;
@@ -92,6 +241,11 @@ CASPT2::CASPT2::CASPT2(const CASPT2& cas) : SpinFreeMethod(cas) {
   rdm3all_ = cas.rdm3all_;
   rdm4fall_ = cas.rdm4fall_;
   rdm4all_ = cas.rdm4all_;
+  if (caspt2_iter_profile_enabled()) {
+    std::clog << std::fixed << std::setprecision(3)
+              << "CASPT2_PHASE_PROFILE tag=property_copy dt=" << (steady_now_sec() - tp0)
+              << " skip_sall_copy=" << (skip_sall_copy ? 1 : 0) << std::endl;
+  }
 }
 
 
@@ -105,6 +259,8 @@ void CASPT2::CASPT2::solve() {
   if (!info_->orthogonal_basis())
     print_iteration();
 
+  const bool iprof = caspt2_iter_profile_enabled();
+  const double ts0 = iprof ? steady_now_sec() : 0.0;
   // <proj_jst|H|0_K> set to sall in ms-caspt2
   for (int istate = 0; istate != nstates_; ++istate) { //K states
     t2all_[istate]->fac(istate) = 0.0;
@@ -120,16 +276,25 @@ void CASPT2::CASPT2::solve() {
         sourceq->next_compute();
     }
   }
+  if (solver_mem_opt_enabled())
+    s.reset();
+  const double ts1 = iprof ? steady_now_sec() : 0.0;
 
   // solve linear equation for t amplitudes
   if (info_->orthogonal_basis()) {
-    tie(t_orthogonal_, t2all_) = solve_linear_orthogonal(sall_, t2all_);
+    if (solver_mem_opt_enabled()) {
+      auto t_in = std::move(t2all_);
+      tie(t_orthogonal_, t2all_) = solve_linear_orthogonal(sall_, std::move(t_in));
+    } else {
+      tie(t_orthogonal_, t2all_) = solve_linear_orthogonal(sall_, t2all_);
+    }
   } else {
     t2all_ = solve_linear(sall_, t2all_);
   }
 
   timer.tick_print("CASPT2 energy evaluation");
   cout << endl;
+  const double tn0 = iprof ? steady_now_sec() : 0.0;
 
   // The Hylleraas energy returned by the linear solver contains the real
   // level-shift contribution
@@ -159,25 +324,43 @@ void CASPT2::CASPT2::solve() {
 
     const double shifted_energy = energy_[istate] + (*eref_)(istate,istate);
     if (info_->shift_imag() && info_->shift() != 0.0) {
-      rall_[istate]->zero();
-      for (int jst = 0; jst != nstates_; ++jst) { // bra
-        for (int ist = 0; ist != nstates_; ++ist) { // ket
-          if (info_->sssr() && (jst != istate || ist != istate))
-            continue;
-          set_rdm(jst, ist);
-          t2 = t2all_[istate]->at(ist);
-          r = rall_[istate]->at(jst);
-
-          e0_ = e0all_[istate];
-          shared_ptr<Queue> queue = make_residualq(false, jst == ist);
-          while (!queue->done())
-            queue->next_compute();
-          diagonal(r, t2, jst == ist);
+      if (projected_residual_enabled(*info_) && t_orthogonal_ && is_state_converged(t_orthogonal_.get(), istate)) {
+        auto tcovar = t_orthogonal_->get_contravariant(istate, true);
+        const double shift2 = info_->shift() * info_->shift();
+        const double cx = detail::real(tcovar->dot_product(*t_orthogonal_->data(istate)));
+        pt2energy_[istate] = shifted_energy - shift2 * cx;
+        if (istate + 1 == nstates_)
+          cout << "PROJECTED_RESIDUAL_REUSE states=" << nstates_
+               << " skipped_unshifted_actions=" << nstates_ << endl;
+      } else {
+        if (!rall_[istate])
+          rall_[istate] = make_shared<MultiTensor>(nstates_);
+        for (int jst = 0; jst != nstates_; ++jst) {
+          for (int ist = 0; ist != nstates_; ++ist) {
+            if (info_->sssr() && (jst != istate || ist != istate)) continue;
+            if (!rall_[istate]->at(jst)) rall_[istate]->at(jst) = init_residual();
+          }
         }
+        rall_[istate]->zero();
+        for (int jst = 0; jst != nstates_; ++jst) { // bra
+          for (int ist = 0; ist != nstates_; ++ist) { // ket
+            if (info_->sssr() && (jst != istate || ist != istate))
+              continue;
+            set_rdm(jst, ist);
+            t2 = t2all_[istate]->at(ist);
+            r = rall_[istate]->at(jst);
+
+            e0_ = e0all_[istate];
+            shared_ptr<Queue> queue = make_residualq(false, jst == ist);
+            while (!queue->done())
+              queue->next_compute();
+            diagonal(r, t2, jst == ist);
+          }
+        }
+        pt2energy_[istate] = (*eref_)(istate,istate)
+                            + 2.0 * detail::real(dot_product_transpose(sall_[istate], t2all_[istate]))
+                            + detail::real(dot_product_transpose(rall_[istate], t2all_[istate]));
       }
-      pt2energy_[istate] = (*eref_)(istate,istate)
-                          + 2.0 * detail::real(dot_product_transpose(sall_[istate], t2all_[istate]))
-                          + detail::real(dot_product_transpose(rall_[istate], t2all_[istate]));
     } else {
       pt2energy_[istate] = shifted_energy - info_->shift() * norm;
     }
@@ -187,6 +370,13 @@ void CASPT2::CASPT2::solve() {
     cout << "        reference weight      " << fixed << setw(20) << setprecision(10) << 1.0/(1.0+norm) << endl;
     cout << endl;
   }
+  if (solver_mem_opt_enabled()) {
+    n.reset();
+    t2.reset();
+    r.reset();
+  }
+  const double tn1 = iprof ? steady_now_sec() : 0.0;
+  double t_heff_src = 0.0, t_heff_dot = 0.0;
 
   // TODO Implement off-diagonal shift correction for nonrelativistic energy + nuclear gradients
   if (info_->shift() && info_->do_ms() && !info_->shift_diag())
@@ -198,6 +388,7 @@ void CASPT2::CASPT2::solve() {
 
     for (int ist = 0; ist != nstates_; ++ist) {
       auto sist = make_shared<MultiTensor>(nstates_);
+      const double th0 = iprof ? steady_now_sec() : 0.0;
       for (int jst = 0; jst != nstates_; ++jst) {
         if (sall_[ist]->at(jst)) {
           sist->at(jst) = sall_[ist]->at(jst);
@@ -210,6 +401,7 @@ void CASPT2::CASPT2::solve() {
           sist->at(jst) = s;
         }
       }
+      const double th1 = iprof ? steady_now_sec() : 0.0;
 
       for (int jst = 0; jst != nstates_; ++jst) {
         if (ist == jst) {
@@ -221,7 +413,14 @@ void CASPT2::CASPT2::solve() {
           (*heff_)(jst, ist) = dot_product_transpose(sist, t2all_[jst]) + (*eref_)(jst, ist);
         }
       }
+      if (iprof) {
+        const double th2 = steady_now_sec();
+        t_heff_src += th1 - th0;
+        t_heff_dot += th2 - th1;
+      }
     }
+    if (solver_mem_opt_enabled())
+      s.reset();
     heff_->symmetrize();
 
     // print out the effective Hamiltonian
@@ -266,6 +465,17 @@ void CASPT2::CASPT2::solve() {
   } else {
     heff_ = make_shared<Matrix>(1,1);
     heff_->element(0,0) = 1.0;
+  }
+  if (iprof) {
+    std::clog << std::fixed << std::setprecision(3)
+              << "CASPT2_PHASE_PROFILE tag=energy_outer sourceq=" << (ts1 - ts0)
+              << " normq=" << (tn1 - tn0)
+              << " heff_offdiag_sourceq=" << t_heff_src
+              << " heff_dot_transpose=" << t_heff_dot << std::endl;
+    for (int istate = 0; istate != nstates_; ++istate) {
+      std::clog << "CASPT2_ENERGY_FULLPREC state=" << istate
+                << " E=" << std::setprecision(17) << pt2energy_[istate] << std::endl;
+    }
   }
   energy_ = pt2energy_;
 
@@ -320,6 +530,18 @@ vector<shared_ptr<MultiTensor_<double>>> CASPT2::CASPT2::solve_linear(vector<sha
   // ms-caspt2: R_K = <proj_jst| H0 - E0_K |1_ist> + <proj_jst| H |0_K> is set to rall
   // loop over state of interest
   bool converged = true;
+  const bool iter_profile = [] {
+    const char* env = getenv("BAGEL_CASPT2_ITER_PROFILE");
+    return env && string(env) == "1";
+  }();
+  double pt_zero_norm = 0, pt_to_red = 0, pt_make_q = 0, pt_exec_q = 0, pt_diag = 0,
+         pt_to_orth = 0, pt_shift = 0, pt_solver = 0, pt_update = 0;
+  size_t pt_iters = 0;
+  auto now_sec = []() -> double {
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+  };
+
   for (int i = 0; i != nstates_; ++i) {  // K states
     bool conv = false;
     double error = 0.0;
@@ -335,7 +557,9 @@ vector<shared_ptr<MultiTensor_<double>>> CASPT2::CASPT2::solve_linear(vector<sha
       update_amplitude(t[i], s[i]);
     }
 
-    auto solver = make_shared<LinearRM<MultiTensor>>(info_->davidson_subspace(), s[i]);
+    auto solver = make_shared<CASPT2LinearRM>(info_->davidson_subspace(), s[i]);
+    // The rotated reference and its RDMs are fixed throughout this SS-SR solve.
+    ResidualGammaCache gamma_cache(info_->sssr());
     for (int iter = 0; iter != info_->maxiter(); ++iter) {
       rall_[i]->zero();
 
@@ -349,12 +573,13 @@ vector<shared_ptr<MultiTensor_<double>>> CASPT2::CASPT2::solve_linear(vector<sha
             continue;
           // first term <proj_jst| H0 - E0_K |1_ist>
           set_rdm(jst, ist);
+          gamma_cache.set_state_pair(jst, ist);
           t2 = t[i]->at(ist);
           r = rall_[i]->at(jst);
 
           // compute residuals named r for each K
           e0_ = e0all_[i] - info_->shift();
-          shared_ptr<Queue> queue = make_residualq(false, jst == ist);
+          shared_ptr<Queue> queue = make_residualq(false, jst == ist, &gamma_cache);
           while (!queue->done())
             queue->next_compute();
 
@@ -399,32 +624,217 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
   cout << "       #      aibj      arbs      arbi      airj      risj      airs      arst      rist         Etot      error   time" << endl;
   cout << "      ------------------------------------------------------------------------------------------------------------------" << endl << endl;
 
-  auto source = make_shared<Orthogonal_Basis>(info_, closed_, active_, virt_, eig_, e0all_, fockact_, denom_, /*residual=*/true);
-  auto amplitude = make_shared<Orthogonal_Basis>(*source, /*clone=*/true, /*residual=*/false);
-  auto residual = make_shared<Orthogonal_Basis>(*source, /*clone=*/true, /*residual=*/true);
+  const bool iprof = caspt2_iter_profile_enabled();
+  const bool mem_opt = solver_mem_opt_enabled() && info_->sssr() && mpi__->size() == 1;
+  const double to0 = iprof ? steady_now_sec() : 0.0;
+  using Denominators = Orthogonal_Basis::SolverDenominators;
+  const char* denom_env = std::getenv("BAGEL_SHARE_SOLVER_DENOM");
+  const std::string denom_mode = denom_env ? denom_env : (mem_opt ? "1" : "0");
+  if (denom_mode != "0" && denom_mode != "1")
+    throw std::invalid_argument("BAGEL_SHARE_SOLVER_DENOM must be 0 or 1");
+  const bool share_denom = denom_mode == "1" && info_->sssr() && mpi__->size() == 1;
+  const auto denominators = (mem_opt && share_denom) ? Denominators::share_read_only_deferred
+                          : (share_denom ? Denominators::share_read_only : Denominators::deep_copy);
+  shared_ptr<Orthogonal_Basis> source;
+  if (mem_opt && t_orthogonal_ && share_denom) {
+    source = make_shared<Orthogonal_Basis>(*t_orthogonal_, /*clone=*/true, /*residual=*/true, Denominators::share_read_only_deferred);
+  } else {
+    source = make_shared<Orthogonal_Basis>(info_, closed_, active_, virt_, eig_, e0all_, fockact_, denom_, /*residual=*/true);
+  }
+  auto amplitude = std::shared_ptr<Orthogonal_Basis>(
+      new Orthogonal_Basis(*source, /*clone=*/true, /*residual=*/false, denominators),
+      [](Orthogonal_Basis* p) { erase_projected_diag(p); delete p; });
+  auto residual = make_shared<Orthogonal_Basis>(*source, /*clone=*/true, /*residual=*/true, denominators);
+  const double to1 = iprof ? steady_now_sec() : 0.0;
+  if (!source->has_materialized_denom()) {
+    auto dv = source->denom_view();
+    size_t elements = 0;
+    for (int i = 0; i != nstates_; ++i)
+      elements += dv->total_elements(i);
+    cout << "ORTHO_DENOM_LAZY states=" << nstates_
+         << " avoided_denom_bytes=" << elements * sizeof(double) << endl;
+  } else if (share_denom) {
+    size_t elements = 0;
+    for (int i = 0; i != nstates_; ++i)
+      elements += source->denom(i)->size() - source->denom(i)->nref();
+    cout << "ORTHO_DENOM_SHARED states=" << nstates_
+         << " avoided_window_bytes=" << 2 * elements * sizeof(double) << endl;
+  }
+
+  // Each property copy shares the parent's energy residuals. Keep the A0*T from
+  // the unshifted Hylleraas evaluation available to every subsequent property,
+  // including a gradient requested after a derivative coupling.
+  const bool save_projected_diag = !t_orthogonal_ && projected_residual_enabled(*info_);
+  std::vector<std::shared_ptr<MultiTensor_<double>>> saved_diag(save_projected_diag ? nstates_ : 0);
+  std::vector<bool> state_conv(nstates_, false);
+  PendingLambdaDiag lambda_diag;
+  if (t_orthogonal_) {
+    std::lock_guard<std::mutex> lock(pending_lambda_diag_mutex());
+    auto& p = pending_lambda_diag();
+    if (p.active && p.owner == t_orthogonal_.get() && p.nstates == nstates_ &&
+        p.diag.size() == static_cast<size_t>(nstates_)) {
+      lambda_diag = std::move(p);
+    }
+    p = PendingLambdaDiag{};
+  }
+  const bool retain_energy_action = t_orthogonal_ && mixed_lambda_source(*info_, nstates_) && !lambda_diag.active;
+  const bool consume_s = mem_opt && static_cast<bool>(t_orthogonal_);
+  shared_ptr<MultiTensor_<double>> shared_work;
+  const bool use_shared_work = mem_opt && !retain_energy_action;
+  const bool phase2_eligible =
+      info_->sssr() && info_->shift_imag() && info_->shift() != 0.0 && mpi__->size() == 1;
+  const bool use_ws = auto_rt::pt2_buffer_reuse_enabled() && phase2_eligible;
+  bagel::SMITH::CASPT2::SolverWorkspace ws(info_->davidson_subspace());
+  const bool iter_profile = iprof;
+  double pt_zero_norm = 0, pt_to_red = 0, pt_make_q = 0, pt_exec_q = 0, pt_diag = 0,
+         pt_to_orth = 0, pt_shift = 0, pt_solver = 0, pt_update = 0,
+         pt_init_src_orth = 0, pt_init_upd = 0;
+  double pt_sol_proj = 0, pt_sol_small = 0, pt_sol_comb = 0, pt_sol_alloc = 0;
+  double pt_upd_only = 0, pt_print_conv = 0, pt_final_red = 0, pt_save_diag = 0;
+  size_t pt_iters = 0;
+  auto now_sec = []() -> double {
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+  };
 
   for (int i = 0; i != nstates_; ++i) {  // K states
     bool conv = false;
     double error = 0.0;
     e0_ = e0all_[i];
     energy_[i] = 0.0;
+    const double ti0 = iprof ? now_sec() : 0.0;
+    if (use_ws && !source->data(i))
+      source->attach_state_data(i, ws.acquire_for_state(*source, i, /*zero_it=*/false));
     source->transform_to_orthogonal(s[i], i);
+    if (lambda_diag.active && lambda_diag.diag[i]) {
+      source->data(i)->ax_plus_y(lambda_diag.weights[i], lambda_diag.diag[i]);
+      lambda_diag.diag[i].reset();
+    }
 
-    if (s[i]->rms() < 1.0e-15) {
+    const double src_rms = lambda_diag.active ? source->data(i)->rms() : s[i]->rms();
+    if (consume_s) s[i].reset();
+    const double ti1 = iprof ? now_sec() : 0.0;
+    const bool fuse_red_b05 = auto_rt::pt2_fuse_red_enabled() && phase2_eligible;
+    const bool fuse_orth_b06 = auto_rt::pt2_fuse_orth_enabled() && phase2_eligible;
+    double carried_amp_norm = -1.0;
+    if (src_rms < 1.0e-15) {
+      if (use_ws && !amplitude->data(i))
+        amplitude->attach_state_data(i, ws.acquire_for_state(*amplitude, i, /*zero_it=*/true));
+      else
+        amplitude->ensure_state_data(i);
+      for (int ist = 0; ist != nstates_; ++ist) {
+        if ((!info_->sssr() || ist == i) && !t[i]->at(ist))
+          t[i]->at(ist) = init_amplitude();
+      }
+      state_conv[i] = true;
+      if (save_projected_diag)
+        saved_diag[i] = source->data(i)->copy();
       amplitude->print_convergence(source, source, i, 0, 0.0, mtimer.tick());
+      if (use_ws) {
+        ws.release_multitensor(source->detach_state_data(i));
+        ws.release_multitensor(residual->detach_state_data(i));
+      } else if (mem_opt) {
+        source->release_state_data(i);
+        residual->release_state_data(i);
+      }
+      if (iprof) {
+        pt_init_src_orth += ti1 - ti0;
+        pt_init_upd += now_sec() - ti1;
+      }
       if (i+1 != nstates_) cout << endl;
       continue;
     } else {
-      amplitude->update(source, i);
+      if (use_ws && !amplitude->data(i)) {
+        amplitude->attach_state_data(i, ws.acquire_for_state(*amplitude, i, /*zero_it=*/false));
+        if (fuse_red_b05 || auto_rt::pt2_fuse_update_enabled())
+          carried_amp_norm = amplitude->update_overwrite_with_norm(source, i);
+        else
+          amplitude->update_overwrite(source, i);
+      } else if ((fuse_red_b05 || auto_rt::pt2_fuse_update_enabled()) && phase2_eligible) {
+        amplitude->ensure_state_data(i);
+        carried_amp_norm = amplitude->update_overwrite_with_norm(source, i);
+      } else {
+        amplitude->update(source, i);
+      }
+    }
+    const double ti2 = iprof ? now_sec() : 0.0;
+    if (iprof) {
+      pt_init_src_orth += ti1 - ti0;
+      pt_init_upd += ti2 - ti1;
     }
 
-    auto solver = make_shared<LinearRM<MultiTensor>>(info_->davidson_subspace(), source->data(i));
+    auto solver = make_shared<CASPT2LinearRM>(info_->davidson_subspace(), source->data(i));
+    const bool fused_rm = fused_linear_rm_enabled() && mpi__->size() == 1;
+    // The rotated reference and its RDMs are fixed throughout this SS-SR solve.
+    ResidualGammaCache gamma_cache(info_->sssr());
+    shared_ptr<MultiTensor_<double>> work;
+    if (use_shared_work) {
+      if (!shared_work) {
+        shared_work = make_shared<MultiTensor_<double>>(nstates_);
+        shared_work->at(i) = init_residual();
+      } else {
+        // Move the single reusable residual tensor into slot i
+        shared_ptr<Tensor_<double>> buf;
+        for (size_t k = 0; k < shared_work->nref(); ++k) {
+          if (shared_work->at(k)) { buf = shared_work->at(k); shared_work->at(k).reset(); break; }
+        }
+        shared_work->at(i) = buf ? std::move(buf) : init_residual();
+      }
+      work = shared_work;
+    } else {
+      work = retain_energy_action ? rall_[i]->clone() : rall_[i];
+    }
+    if (use_ws && !residual->data(i))
+      residual->attach_state_data(i, ws.acquire_matching(*source->data(i), /*zero_it=*/false));
+    else if (mem_opt)
+      residual->ensure_state_data(i);
+    const bool fuse_upd_b08 =
+        auto_rt::pt2_fuse_update_enabled() && phase2_eligible && fused_rm && solver->is_fused_batch();
+    shared_ptr<const bagel::SMITH::CASPT2::DenominatorView> dview_b08 =
+        (fuse_upd_b08 && auto_rt::pt2_denom_mode() >= 2) ? source->denom_view() : nullptr;
+    const MultiTensor_<double>* dmt_b08 =
+        (fuse_upd_b08 && !dview_b08) ? source->denom(i).get() : nullptr;
+    double e0loc_diag = 0.0;
+    if (fuse_orth_b06) {
+      set_rdm(i, i);
+      double sum = 0.0;
+      for (const auto& i1 : active_) {
+        for (const auto& i0 : active_) {
+          if (f1_->is_local(i0, i1)) {
+            unique_ptr<double[]> fdata = f1_->get_block(i0, i1);
+            unique_ptr<double[]> rdata = rdm1_->get_block(i0, i1);
+            sum += blas::dot_product_noconj(fdata.get(), i0.size() * i1.size(), rdata.get());
+          }
+        }
+      }
+      mpi__->allreduce(&sum, 1);
+      e0loc_diag = sum - e0all_[i];
+    }
     for (int iter = 0; iter != info_->maxiter(); ++iter) {
-      rall_[i]->zero();
-
-      const double norm = amplitude->data(i)->norm();
-      amplitude->data(i)->scale(1.0/norm);
-      t[i] = amplitude->transform_to_redundant(i);
+      ++pt_iters;
+      const double t0 = iter_profile ? now_sec() : 0.0;
+      double inv_norm = 1.0;
+      if (fuse_red_b05) {
+        parallel_zero_multitensor(*work);
+        const double norm = (carried_amp_norm >= 0.0)
+            ? carried_amp_norm
+            : parallel_norm_multitensor(*amplitude->data(i));
+        carried_amp_norm = -1.0;
+        inv_norm = 1.0 / norm;
+      } else if (fused_rm) {
+        parallel_zero_multitensor(*work);
+        parallel_norm_and_scale_multitensor(*amplitude->data(i));
+      } else {
+        work->zero();
+        const double norm = amplitude->data(i)->norm();
+        amplitude->data(i)->scale(1.0/norm);
+      }
+      const double t1 = iter_profile ? now_sec() : 0.0;
+      t[i] = fuse_red_b05
+          ? amplitude->scale_and_transform_to_redundant_reuse(i, inv_norm, std::move(t[i]))
+          : (fused_rm ? amplitude->transform_to_redundant_reuse(i, std::move(t[i]))
+                      : amplitude->transform_to_redundant(i));
+      const double t2_ts = iter_profile ? now_sec() : 0.0;
 
       // compute residuals named r for each K
       for (int jst = 0; jst != nstates_; ++jst) { // jst bra vector
@@ -433,41 +843,304 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
             continue;
           // first term <proj_jst| H0 - E0_K |1_ist>
           set_rdm(jst, ist);
+          gamma_cache.set_state_pair(jst, ist);
           t2 = t[i]->at(ist);
-          r = rall_[i]->at(jst);
+          r = work->at(jst);
 
           // compute residuals named r for each K
           e0_ = e0all_[i];
-          shared_ptr<Queue> queue = make_residualq(false, jst == ist);
+          const double tq0 = iter_profile ? now_sec() : 0.0;
+          shared_ptr<Queue> queue = make_residualq(false, jst == ist, &gamma_cache);
+          const double tq1 = iter_profile ? now_sec() : 0.0;
           while (!queue->done())
             queue->next_compute();
+          const double tq2 = iter_profile ? now_sec() : 0.0;
 
-          diagonal(r, t2, jst == ist);
+          if (!fuse_orth_b06)
+            diagonal(r, t2, jst == ist);
+          if (iter_profile) {
+            const double tq3 = now_sec();
+            pt_make_q += tq1 - tq0;
+            pt_exec_q += tq2 - tq1;
+            pt_diag += tq3 - tq2;
+          }
         }
       }
-      residual->transform_to_orthogonal(rall_[i], i);
-      if (info_->shift() != 0.0)
+      if (fused_rm) {
+        t2.reset();
+        r.reset();
+      }
+      const double t3 = iter_profile ? now_sec() : 0.0;
+      if (!residual->data(i)) {
+        auto rbuf = solver->take_recycled_or_empty();
+        if (!rbuf && use_ws)
+          rbuf = ws.acquire_matching(*source->data(i), /*zero_it=*/false);
+        if (!rbuf)
+          rbuf = solver->take_recycled_or_clone(*source->data(i), /*zero_it=*/false);
+        residual->attach_state_data(i, std::move(rbuf));
+      }
+      if (fuse_orth_b06)
+        residual->transform_to_orthogonal_fused(work, t[i]->at(i), amplitude, i, e0loc_diag);
+      else
+        residual->transform_to_orthogonal(work, i);
+      const double t4 = iter_profile ? now_sec() : 0.0;
+      if (info_->shift() != 0.0 && !fuse_orth_b06)
         residual->add_shift(amplitude, i);
-      residual->data(i) = solver->compute_residual(amplitude->data(i), residual->data(i));
-      amplitude->data(i) = solver->civec();
+      const double t5 = iter_profile ? now_sec() : 0.0;
+      static const bool every_iter_energy = [] {
+        const char* env = getenv("BAGEL_SMITH_ITER_ENERGY");
+        const string mode = env ? env : "last";
+        if (mode != "last" && mode != "every")
+          throw runtime_error("BAGEL_SMITH_ITER_ENERGY must be last or every");
+        return mode == "every";
+      }();
+      double t6 = t5, t6_pc = t5, t6_upd = t5;
+      if (fuse_upd_b08) {
+        auto c_in = std::move(amplitude->data(i));
+        auto s_in = std::move(residual->data(i));
+        auto next_buf = solver->take_recycled_or_empty();
+        if (!next_buf && use_ws && !solver->will_recycle_on_next_step())
+          next_buf = ws.acquire_matching(*source->data(i), /*zero_it=*/false);
+        const bool mat_res = every_iter_energy || (iter + 1 == info_->maxiter());
+        auto step = solver->solve_orthogonal_step(
+            std::move(c_in), std::move(s_in), dview_b08.get(), dmt_b08, i,
+            info_->shift() * info_->shift(), mat_res, /*compute_next_amp=*/true,
+            std::move(next_buf), nullptr);
+        if (iter_profile) {
+          const auto& st_t = solver->last_step_timing();
+          pt_sol_proj += st_t.project_s;
+          pt_sol_small += st_t.small_s;
+          pt_sol_comb += st_t.combine_s;
+          pt_sol_alloc += st_t.alloc_s;
+        }
+        error = step.res_norm / pow(source->data(i)->size(), 0.25);
+        conv = error < info_->thresh();
+        t6 = iter_profile ? now_sec() : 0.0;
+        if (!step.used_fused) {
+          residual->data(i) = std::move(step.residual);
+          amplitude->data(i) = (use_ws && conv)
+              ? solver->take_civec_and_release([&](std::shared_ptr<const MultiTensor_<double>> m) { ws.release_multitensor(std::move(m)); })
+              : solver->civec();
+          if (every_iter_energy || conv || iter + 1 == info_->maxiter())
+            energy_[i] = amplitude->print_convergence(source, residual, i, iter, error, mtimer.tick());
+          else
+            cout << setw(8) << iter << setw(93) << "" << setw(11) << setprecision(7) << error
+                 << setw(7) << setprecision(2) << mtimer.tick() << endl;
+          t6_pc = iter_profile ? now_sec() : 0.0;
+          if (!conv) {
+            if (use_ws)
+              carried_amp_norm = amplitude->update_overwrite_with_norm(residual, i);
+            else {
+              amplitude->data(i)->zero();
+              amplitude->update(residual, i);
+            }
+          }
+          t6_upd = iter_profile ? now_sec() : 0.0;
+        } else if (conv) {
+          if (!step.residual) {
+            residual->data(i) = solver->materialize_current_residual(std::move(step.next_amp));
+          } else {
+            residual->data(i) = std::move(step.residual);
+            if (step.next_amp && use_ws)
+              ws.release_multitensor(std::move(step.next_amp));
+          }
+          if (use_ws)
+            amplitude->data(i) = solver->take_civec_and_release(
+                [&](std::shared_ptr<const MultiTensor_<double>> m) { ws.release_multitensor(std::move(m)); });
+          else
+            amplitude->data(i) = solver->take_civec();
+          energy_[i] = amplitude->print_convergence(source, residual, i, iter, error, mtimer.tick());
+          t6_pc = iter_profile ? now_sec() : 0.0;
+          t6_upd = t6_pc;
+        } else if (every_iter_energy || iter + 1 == info_->maxiter()) {
+          residual->data(i) = std::move(step.residual);
+          auto ctmp = solver->civec();
+          amplitude->data(i) = ctmp;
+          energy_[i] = amplitude->print_convergence(source, residual, i, iter, error, mtimer.tick());
+          t6_pc = iter_profile ? now_sec() : 0.0;
+          if (iter + 1 < info_->maxiter()) {
+            amplitude->data(i) = std::move(step.next_amp);
+            carried_amp_norm = step.next_amp_norm;
+            if (use_ws) {
+              ws.release_multitensor(std::move(ctmp));
+              ws.release_multitensor(residual->detach_state_data(i));
+            } else {
+              residual->release_state_data(i);
+            }
+          } else if (step.next_amp && use_ws) {
+            ws.release_multitensor(std::move(step.next_amp));
+          }
+          t6_upd = iter_profile ? now_sec() : 0.0;
+        } else {
+          cout << setw(8) << iter << setw(93) << "" << setw(11) << setprecision(7) << error
+               << setw(7) << setprecision(2) << mtimer.tick() << endl;
+          t6_pc = iter_profile ? now_sec() : 0.0;
+          amplitude->data(i) = std::move(step.next_amp);
+          carried_amp_norm = step.next_amp_norm;
+          t6_upd = t6_pc;
+        }
+      } else {
+        if (fused_rm) {
+          auto c_in = std::move(amplitude->data(i));
+          auto s_in = std::move(residual->data(i));
+          residual->data(i) = solver->compute_residual(std::move(c_in), std::move(s_in));
+        } else {
+          residual->data(i) = solver->compute_residual(amplitude->data(i), residual->data(i));
+        }
+        if (iter_profile) {
+          const auto& st_t = solver->last_step_timing();
+          pt_sol_proj += st_t.project_s;
+          pt_sol_small += st_t.small_s;
+          pt_sol_comb += st_t.combine_s;
+          pt_sol_alloc += st_t.alloc_s;
+        }
 
-      // compute rms for state i
-      error = residual->data(i)->norm() / pow(residual->data(i)->size(), 0.25);
-      energy_[i] = amplitude->print_convergence(source, residual, i, iter, error, mtimer.tick());
-      conv = error < info_->thresh();
+        // compute rms for state i
+        const double res_norm = solver->has_last_residual_norm() ? solver->last_residual_norm() : residual->data(i)->norm();
+        error = res_norm / pow(residual->data(i)->size(), 0.25);
+        conv = error < info_->thresh();
+        // smith_accel: the sector energies printed per iteration need a full contravariant (and, with an
+        // imaginary shift, denominator-weighted) copy of the amplitudes, ~13% of an iteration.
+        // Convergence is decided by `error`; only the final iteration's energy is used afterwards.
+        // BAGEL_SMITH_ITER_ENERGY = last (default: evaluate on the final iteration only) | every (legacy).
+        const bool need_civec = !fused_rm || every_iter_energy || conv || iter + 1 == info_->maxiter();
+        if (need_civec) {
+          if (fused_rm && !every_iter_energy) {
+            if (use_ws && conv)
+              amplitude->data(i) = solver->take_civec_and_release(
+                  [&](std::shared_ptr<const MultiTensor_<double>> m) { ws.release_multitensor(std::move(m)); });
+            else
+              amplitude->data(i) = solver->take_civec();
+          } else {
+            amplitude->data(i) = solver->civec();
+          }
+        }
+        t6 = iter_profile ? now_sec() : 0.0;
 
-      if (!conv) {
-        amplitude->data(i)->zero();
-        amplitude->update(residual, i);
+        if (every_iter_energy || conv || iter + 1 == info_->maxiter()) {
+          energy_[i] = amplitude->print_convergence(source, residual, i, iter, error, mtimer.tick());
+        } else {
+          cout << setw(8) << iter << setw(93) << "" << setw(11) << setprecision(7) << error
+               << setw(7) << setprecision(2) << mtimer.tick() << endl;
+        }
+        t6_pc = iter_profile ? now_sec() : 0.0;
+
+        if (!conv) {
+          if (fused_rm) {
+            if (!amplitude->data(i)) {
+              amplitude->data(i) = solver->take_recycled_or_empty();
+              if (!amplitude->data(i) && use_ws)
+                amplitude->data(i) = ws.acquire_matching(*source->data(i), /*zero_it=*/false);
+              if (!amplitude->data(i))
+                amplitude->data(i) = solver->take_recycled_or_clone(*source->data(i), /*zero_it=*/false);
+            }
+            amplitude->update_overwrite(residual, i);
+          } else {
+            amplitude->data(i)->zero();
+            amplitude->update(residual, i);
+          }
+        }
+        t6_upd = iter_profile ? now_sec() : 0.0;
       }
       if (conv) {
-        t[i] = amplitude->transform_to_redundant(i);
+        if (save_projected_diag) {
+          shared_ptr<MultiTensor_<double>> d;
+          if (use_ws && residual->data(i) && residual->data(i).use_count() == 1)
+            d = residual->detach_state_data(i);
+          else
+            d = residual->data(i)->copy();
+          d->ax_plus_y(-(info_->shift() * info_->shift()), amplitude->data(i));
+          saved_diag[i] = std::move(d);
+        }
+      }
+      const double t6_sd = iter_profile ? now_sec() : 0.0;
+      state_conv[i] = conv;
+      if (conv) {
+        t[i] = fuse_red_b05
+            ? amplitude->scale_and_transform_to_redundant_reuse(i, 1.0, std::move(t[i]))
+            : (fused_rm ? amplitude->transform_to_redundant_reuse(i, std::move(t[i]))
+                        : amplitude->transform_to_redundant(i));
+        if (iter_profile) {
+          const double t7 = now_sec();
+          pt_zero_norm += t1 - t0;
+          pt_to_red += t2_ts - t1;
+          pt_to_orth += t4 - t3;
+          pt_shift += t5 - t4;
+          pt_solver += t6 - t5;
+          pt_update += t7 - t6;
+          pt_print_conv += t6_pc - t6;
+          pt_upd_only += t6_upd - t6_pc;
+          pt_save_diag += t6_sd - t6_upd;
+          pt_final_red += t7 - t6_sd;
+        }
         break;
       }
+      if (iter_profile) {
+        const double t7 = now_sec();
+        pt_zero_norm += t1 - t0;
+        pt_to_red += t2_ts - t1;
+        pt_to_orth += t4 - t3;
+        pt_shift += t5 - t4;
+        pt_solver += t6 - t5;
+        pt_update += t7 - t6;
+        pt_print_conv += t6_pc - t6;
+        pt_upd_only += t6_upd - t6_pc;
+        pt_save_diag += t6_sd - t6_upd;
+      }
+    }
+    if (use_ws) {
+      if (solver) {
+        solver->release_all_to([&](std::shared_ptr<const MultiTensor_<double>> m) {
+          ws.release_multitensor(std::move(m));
+        });
+        solver.reset();
+      }
+      ws.release_multitensor(source->detach_state_data(i));
+      ws.release_multitensor(residual->detach_state_data(i));
+      t2.reset();
+      r.reset();
+    } else if (mem_opt) {
+      source->release_state_data(i);
+      residual->release_state_data(i);
+      t2.reset();
+      r.reset();
     }
     if (i+1 != nstates_) cout << endl;
     converged &= conv;
   }
+  shared_work.reset();
+  if (iter_profile) {
+    const double tot = pt_zero_norm + pt_to_red + pt_make_q + pt_exec_q + pt_diag
+                     + pt_to_orth + pt_shift + pt_solver + pt_update;
+    std::clog << std::fixed << std::setprecision(3)
+              << "CASPT2_ITER_PROFILE iters=" << pt_iters << " total=" << tot << "s"
+              << " zero_norm=" << pt_zero_norm
+              << " to_red=" << pt_to_red
+              << " make_q=" << pt_make_q
+              << " exec_q=" << pt_exec_q
+              << " diag=" << pt_diag
+              << " to_orth=" << pt_to_orth
+              << " shift=" << pt_shift
+              << " solver=" << pt_solver
+              << " update_print=" << pt_update << std::endl;
+    std::clog << std::fixed << std::setprecision(3)
+              << "CASPT2_ITER_DETAIL tag=" << (t_orthogonal_ ? "lambda_ortho" : "energy_ortho")
+              << " sol_project=" << pt_sol_proj
+              << " sol_small=" << pt_sol_small
+              << " sol_combine=" << pt_sol_comb
+              << " sol_alloc=" << pt_sol_alloc
+              << " update=" << pt_upd_only
+              << " print_conv=" << pt_print_conv
+              << " final_red=" << pt_final_red
+              << " save_diag=" << pt_save_diag << std::endl;
+    std::clog << std::fixed << std::setprecision(3)
+              << "CASPT2_PHASE_PROFILE tag=" << (t_orthogonal_ ? "lambda_ortho" : "energy_ortho")
+              << " ortho_construct=" << (to1 - to0)
+              << " init_src_orth=" << pt_init_src_orth
+              << " init_update=" << pt_init_upd << std::endl;
+  }
+  if (save_projected_diag)
+    store_projected_diag(amplitude, converged ? std::move(saved_diag) : std::vector<std::shared_ptr<MultiTensor_<double>>>{}, std::move(state_conv));
   print_iteration(!converged);
   return make_tuple(amplitude, t);
 }
@@ -487,15 +1160,99 @@ void CASPT2::CASPT2::solve_gradient(const int targetJ, const int targetI, shared
   // First solve lambda equation if this is MS-CASPT2
   assert (!((targetJ != targetI) && (nstates_ == 1)));
 
+  const bool iprof = caspt2_iter_profile_enabled();
+  const bool mem_opt = solver_mem_opt_enabled() && info_->sssr() && mpi__->size() == 1;
   if ((info_->do_ms() && nstates_ > 1) || info_->shift() != 0.0) {
+    const double tl0 = iprof ? steady_now_sec() : 0.0;
     // Lambda equation solver
+    const bool defer_lall = mem_opt && info_->orthogonal_basis();
     for (int i = 0; i != nstates_; ++i)
-      lall_.push_back(t2all_[i]->clone());
+      lall_.push_back(defer_lall ? make_shared<MultiTensor>(nstates_) : t2all_[i]->clone());
     if (!info_->orthogonal_basis())
       print_iteration();
 
+    ScopedPendingLambdaDiag pending_lambda_guard;
     // source stores the result of summation over M'
-    if (targetJ == targetI) {
+    if (t_orthogonal_ && mixed_lambda_source(*info_, nstates_)) {
+      auto cached_diag = projected_residual_enabled(*info_) ? lookup_projected_diag(t_orthogonal_.get()) : std::vector<std::shared_ptr<MultiTensor_<double>>>{};
+      const bool use_projected_diag = static_cast<int>(cached_diag.size()) == nstates_;
+      if (use_projected_diag) {
+        std::lock_guard<std::mutex> lock(pending_lambda_diag_mutex());
+        auto& p = pending_lambda_diag();
+        p.owner = t_orthogonal_.get();
+        p.nstates = nstates_;
+        p.diag = cached_diag;
+        p.weights.assign(nstates_, 0.0);
+        p.active = true;
+      }
+      // Fixed-bra derivative of the imaginary-shift Hylleraas energy (covers both
+      // gradient targetJ == targetI and NACME / transition-dipole targetJ != targetI).
+      // With u_L = R_{L,J} and v_L = R_{L,I}, diagonal weight is 2*u_L*v_L and
+      // off-diagonal RDM weight is 0.5*(u_L*v_N + v_L*u_N).
+      for (int l = 0; l != nstates_; ++l) {
+        const double u = (*heff_)(l, targetJ);
+        const double v = (*heff_)(l, targetI);
+        const double diagonal_weight = 2.0 * u * v;
+        if (!sall_[l]->at(l)) sall_[l]->at(l) = init_residual();
+        s = sall_[l]->at(l);
+        if (use_projected_diag) {
+          s->zero();
+          std::lock_guard<std::mutex> lock(pending_lambda_diag_mutex());
+          pending_lambda_diag().weights[l] = diagonal_weight;
+        } else {
+          s->scale(diagonal_weight);
+          if (rall_[l] && rall_[l]->at(l)) {
+            s->ax_plus_y(diagonal_weight, rall_[l]->at(l));
+          } else {
+            // Reconstruct unshifted residual on demand if rall_ was deferred cleanly
+            set_rdm(l, l);
+            t2 = t2all_[l]->at(l);
+            r = init_residual();
+            e0_ = e0all_[l];
+            shared_ptr<Queue> rqueue = make_residualq(true, true);
+            while (!rqueue->done()) rqueue->next_compute();
+            diagonal(r, t2, true);
+            s->ax_plus_y(diagonal_weight, r);
+            t2.reset();
+            r.reset();
+          }
+        }
+
+        // set_rdm handles the SMITH bra/ket index order. The source DAG uses
+        // ranks 0..3; all its RDM-independent terms are diagonal-only.
+        auto mixed1 = rdm1all_->at(l, l)->clone();
+        auto mixed2 = rdm2all_->at(l, l)->clone();
+        auto mixed3 = rdm3all_->at(l, l)->clone();
+        bool any_offdiag = false;
+        for (int nstate = 0; nstate != nstates_; ++nstate) {
+          if (nstate == l) continue;
+          const double weight = 0.5 * (u * (*heff_)(nstate, targetI) + v * (*heff_)(nstate, targetJ));
+          if (weight == 0.0) continue;
+          any_offdiag = true;
+          set_rdm(l, nstate);
+          mixed1->ax_plus_y(weight, rdm1_);
+          mixed2->ax_plus_y(weight, rdm2_);
+          mixed3->ax_plus_y(weight, rdm3_);
+        }
+        if (any_offdiag) {
+          swap(rdm1_, mixed1);
+          swap(rdm2_, mixed2);
+          swap(rdm3_, mixed3);
+          auto queue = make_sourceq(false, false);
+          while (!queue->done())
+            queue->next_compute();
+          swap(rdm1_, mixed1);
+          swap(rdm2_, mixed2);
+          swap(rdm3_, mixed3);
+        }
+      }
+      if (solver_mem_opt_enabled())
+        s.reset();
+      cout << "    * SS-SR mixed lambda source (" << (targetJ == targetI ? "diag" : "offdiag")
+           << "): off-diagonal queues=" << nstates_
+           << (use_projected_diag ? " projected_diag_reuse=" : " reused unshifted actions=")
+           << nstates_ << endl;
+    } else if (targetJ == targetI) {
       // Gradient: is special case of targetJ = targetI.
       const int target = targetJ;
 
@@ -709,9 +1466,20 @@ void CASPT2::CASPT2::solve_gradient(const int targetJ, const int targetI, shared
         }
       }
     }
+    if (iprof) {
+      std::clog << std::fixed << std::setprecision(3)
+                << "CASPT2_PHASE_PROFILE tag=lambda_sourceq dt=" << (steady_now_sec() - tl0)
+                << std::endl;
+    }
     // solve linear equation and store lambda in lall
     if (info_->orthogonal_basis()) {
-      tie(l_orthogonal_, lall_) = solve_linear_orthogonal(sall_, lall_);
+      if (mem_opt) {
+        auto s_in = std::move(sall_);
+        auto l_in = std::move(lall_);
+        tie(l_orthogonal_, lall_) = solve_linear_orthogonal(std::move(s_in), std::move(l_in));
+      } else {
+        tie(l_orthogonal_, lall_) = solve_linear_orthogonal(sall_, lall_);
+      }
     } else {
       lall_ = solve_linear(sall_, lall_);
     }
@@ -862,12 +1630,33 @@ void CASPT2::CASPT2::solve_gradient(const int targetJ, const int targetI, shared
     shared_ptr<const Matrix> fock = focksub(ref->rdm1_mat(), coeff_->slice(0, ref->nocc()), true); // f
     shared_ptr<const Matrix> gd2 = focksub(den2_, coeff_->slice(ncore, coeff_->mdim()), false); // g(d2)
 
+    auto* csf=native_csf::current();
+    std::shared_ptr<Matrix> rotated, unrotated;
+    std::vector<std::vector<double>> excitation;
+    if (csf) {
+      if (!csf->source) throw std::logic_error("missing native CSF derivative from SMITH");
+      rotated=csf->reference(*info_->ciwfn()->civectors());
+      unrotated=csf->reference(*info_orig_->ciwfn()->civectors());
+      const auto density_ref=csf->reference(*ref->civectors());
+      excitation.resize(nstates_);
+      for (int s=0;s<nstates_;++s) {
+        const double* v=density_ref->element_ptr(0,s);
+        csf->table->first(std::vector<double>(v,v+density_ref->ndim()),excitation[s]);
+      }
+    }
+    // <a|sum_pq op_pq E_pq|Psi_s> for every CSF a of a target.
+    auto add_one=[&](int target,int state,const Matrix& op) {
+      const int rows=csf->source->ndim();
+      dgemv_("N",rows,nact*nact,2.0,excitation[state].data(),rows,op.data(),1,
+             1.0,csf->source->element_ptr(0,target),1);
+    };
     // correct cideriv for fock derivative [Celani-Werner Eq. (C1), some terms in first and second lines]
     // y_I += (g[d^(2)]_ij - Nf_ij) <I|E_ij|0>
     for (int ist = 0; ist != nstates_; ++ist) {
       const Matrix op(*gd2 * (1.0/nstates_) - *fock * correlated_norm_[ist]);
-      shared_ptr<const Dvec> deriv = ref->rdm1deriv(ist);
-      for (int i = 0; i != nact; ++i)
+      shared_ptr<const Dvec> deriv = csf ? nullptr : ref->rdm1deriv(ist);
+      if (csf) add_one(ist,ist,op);
+      else for (int i = 0; i != nact; ++i)
         for (int j = 0; j != nact; ++j)
           ci_deriv_->data(ist)->ax_plus_y(2.0*op(j,i), deriv->data(j+i*nact));
     }
@@ -879,14 +1668,17 @@ void CASPT2::CASPT2::solve_gradient(const int targetJ, const int targetI, shared
       const int target = targetJ;
       for (int ist = 0; ist != nstates_; ++ist)
         for (int jst = 0; jst != nstates_; ++jst)
-          ci_deriv_->data(jst)->ax_plus_y(2.0*ur(ist,target)*(*heff_)(jst,target)*info_orig_->ref()->energy(ist), info_orig_->ciwfn()->civectors()->data(ist));
+          if (csf) daxpy_(csf->source->ndim(),2.0*ur(ist,target)*(*heff_)(jst,target)*info_orig_->ref()->energy(ist),
+                         unrotated->element_ptr(0,ist),1,csf->source->element_ptr(0,jst),1);
+          else ci_deriv_->data(jst)->ax_plus_y(2.0*ur(ist,target)*(*heff_)(jst,target)*info_orig_->ref()->energy(ist), info_orig_->ciwfn()->civectors()->data(ist));
     } else {
       // NACME case. targetJ and target I are separately used
       const Matrix ur(xmsmat_ ? *xmsmat_ * *heff_ : *heff_);
       for (int ist = 0; ist != nstates_; ++ist)
         for (int jst = 0; jst != nstates_; ++jst) {
           double urheff = (ur(ist,targetJ)*(*heff_)(jst,targetI) + ur(ist, targetI)*(*heff_)(jst,targetJ)) * info_orig_->ref()->energy(ist);
-          ci_deriv_->data(jst)->ax_plus_y(urheff, info_orig_->ciwfn()->civectors()->data(ist));
+          if (csf) daxpy_(csf->source->ndim(), urheff, unrotated->element_ptr(0,ist), 1, csf->source->element_ptr(0,jst), 1);
+          else ci_deriv_->data(jst)->ax_plus_y(urheff, info_orig_->ciwfn()->civectors()->data(ist));
         }
     }
 
@@ -896,7 +1688,10 @@ void CASPT2::CASPT2::solve_gradient(const int targetJ, const int targetI, shared
       shared_ptr<Tensor> dc = rdm1_->clone();
       for (int i = 0; i != nstates_; ++i)
         for (int j = 0; j != i; ++j) {
-          double cy = info_->ciwfn()->civectors()->data(j)->dot_product(ci_deriv_->data(i))
+          double cy = csf ?
+                ddot_(rotated->ndim(),rotated->element_ptr(0,j),1,csf->source->element_ptr(0,i),1)
+               -ddot_(rotated->ndim(),rotated->element_ptr(0,i),1,csf->source->element_ptr(0,j),1)
+              : info_->ciwfn()->civectors()->data(j)->dot_product(ci_deriv_->data(i))
                     - info_->ciwfn()->civectors()->data(i)->dot_product(ci_deriv_->data(j));
           // If this is Full NACME, <U | dU/dX> contribution should be added
           if ((targetJ != targetI) && (nacmtype->is_full() || nacmtype->is_etf())) {
@@ -913,19 +1708,21 @@ void CASPT2::CASPT2::solve_gradient(const int targetJ, const int targetI, shared
       // fill this into CI derivative. (Y contribution is done inside Z-CASSCF together with frozen core)
       shared_ptr<const Matrix> gdc = focksub(dcheck_, acoeff, false);
       for (int ist = 0; ist != nstates_; ++ist) {
-        shared_ptr<const Dvec> deriv = ref->rdm1deriv(ist);
+        shared_ptr<const Dvec> deriv = csf ? nullptr : ref->rdm1deriv(ist);
         for (int jst = 0; jst != nstates_; ++jst) {
           Matrix op(*fock * wmn(jst, ist));
           if (ist == jst)
             op += *gdc * (1.0/nstates_) * 0.5;
-          for (int i = 0; i != nact; ++i)
+          if (csf) add_one(jst,ist,op);
+          else for (int i = 0; i != nact; ++i)
             for (int j = 0; j != nact; ++j)
               ci_deriv_->data(jst)->ax_plus_y(2.0*op(j,i), deriv->data(j+i*nact));
         }
       }
 
       // also rotate cideriv back to the MS states
-      btas::contract(1.0, *ci_deriv_->copy(), {0,1,2}, (*xmsmat_), {3,2}, 0.0, *ci_deriv_, {0,1,3});
+      if (csf) csf->source=make_shared<Matrix>(*csf->source ^ *xmsmat_);
+      else btas::contract(1.0, *ci_deriv_->copy(), {0,1,2}, (*xmsmat_), {3,2}, 0.0, *ci_deriv_, {0,1,3});
     }
   }
 

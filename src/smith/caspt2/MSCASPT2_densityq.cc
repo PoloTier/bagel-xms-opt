@@ -28,14 +28,83 @@
 
 #include <src/smith/caspt2/MSCASPT2.h>
 #include <src/smith/caspt2/MSCASPT2_tasks.h>
+#include <src/smith/caspt2/smith_dag_opt.h>
+#include <src/smith/caspt2/fused_density_deci_kernels.h>
+#include <src/smith/caspt2/density_four_task.h>
+#include <src/smith/caspt2/auto_builder_mscaspt2_densityq.h>
+#include <src/smith/caspt2/generated_v2/auto_v2_builder_mscaspt2_densityq.h>
 
 using namespace std;
 using namespace bagel;
 using namespace bagel::SMITH;
 
 shared_ptr<Queue> MSCASPT2::MSCASPT2::make_densityq(const bool reset, const bool diagonal) {
+  return make_densityq_direct4(reset, diagonal, nullptr);
+}
+
+shared_ptr<Queue> MSCASPT2::MSCASPT2::make_densityq_direct4(const bool reset, const bool diagonal,
+                                                            shared_ptr<RDM<3>> weight) {
+  if (weight && (!diagonal || weight->norb() != active_.size()))
+    throw invalid_argument("direct four-density requires a diagonal state and an active-space weight");
+
 
   array<shared_ptr<const IndexRange>,3> pindex = {{rclosed_, ractive_, rvirt_}};
+  if (::bagel::SMITH::auto_rt::auto_codegen_v2_enabled() && mpi__->size() == 1) {
+    static const bool ann = [] {
+      std::cout << "AUTO_CODEGEN_V2 active: MSCASPT2_densityq" << std::endl;
+      return true;
+    }();
+    (void)ann;
+    #define AUTO_V2_DENSITY_G(N) (::bagel::SMITH::auto_rt::materialize_future(this->Gamma##N##_()))
+    auto resolve_gamma = [this](int gid) -> std::shared_ptr<Tensor> {
+      return AUTO_GAMMA_RESOLVE_DensityQ(gid, AUTO_V2_DENSITY_G);
+    };
+    #undef AUTO_V2_DENSITY_G
+    std::map<std::string, std::shared_ptr<Tensor>> tmap{{"den2", den2}, {"t2", t2}, {"l2", l2}};
+    auto opaque_cb = [this, weight](const ::bagel::SMITH::v2_rt::OpaqueSpec& op,
+                                    const std::shared_ptr<Tensor>& out_t,
+                                    const std::vector<std::shared_ptr<Tensor>>& in_ts) -> std::shared_ptr<Task> {
+      if (std::string(op.instance_id) == "wick") {
+        return std::make_shared<density_four::ContractDensity>(
+            out_t, in_ts.at(0), in_ts.at(1), rdm1_, rdm2_, rdm3_, weight);
+      }
+      throw std::runtime_error(std::string("Unknown densityq v2 opaque: ") + op.instance_id);
+    };
+    return ::bagel::SMITH::v2_gen::build_auto_v2_mscaspt2_densityq_diag<std::shared_ptr<Queue>>(
+        reset, diagonal, 0.0, std::shared_ptr<const std::vector<double>>(),
+        pindex, tmap, resolve_gamma, nullptr, false, (weight != nullptr), opaque_cb);
+  }
+  if (::bagel::SMITH::auto_rt::auto_codegen_enabled() && mpi__->size() == 1) {
+    static const bool announced_auto = [] {
+      std::cout << "AUTO_CODEGEN active: MSCASPT2_densityq (auto-synthesized C++20 compiler kernels)" << std::endl;
+      return true;
+    }();
+    (void)announced_auto;
+    #define AUTO_DENSITY_G(N) (::bagel::SMITH::auto_rt::materialize_future(this->Gamma##N##_()))
+    auto auto_q = ::bagel::SMITH::MSCASPT2::build_auto_DensityQ(
+        reset, diagonal, 0.0, std::shared_ptr<const std::vector<double>>(), pindex,
+        {{"den2", den2}, {"t2", t2}, {"l2", l2}},
+        [&](int gid) { return AUTO_GAMMA_RESOLVE_DensityQ(gid, AUTO_DENSITY_G); },
+        rdm1_, rdm2_, rdm3_, weight);
+    #undef AUTO_DENSITY_G
+    return auto_q;
+  }
+  const bool use_dag_opt = dagopt::densityq_dag_opt_enabled() && mpi__->size() == 1;
+  const bool use_fused_dd = use_dag_opt && dagopt::density_deci_fused_enabled();
+  if (use_fused_dd) {
+    static const bool announced_dq = [] {
+      std::cout << "DENSITYQ_FUSED_KERNELS active (5 zero-copy aibj kernels, eliminates 2x277MB I80/I247)" << std::endl;
+      return true;
+    }();
+    (void)announced_dq;
+  }
+  if (use_dag_opt) {
+    static const bool announced_den = [] {
+      std::cout << "DENSITYQ_DAG_OPT active (cse_caca_4to1, cse_vv_6to1_fused, cse_ccva_6to1, cse_vvxx_2to1)" << std::endl;
+      return true;
+    }();
+    (void)announced_den;
+  }
   auto densityq = make_shared<Queue>();
   auto tensor28 = vector<shared_ptr<Tensor>>{den2};
   auto task28 = make_shared<Task28>(tensor28, reset);
@@ -335,33 +404,51 @@ shared_ptr<Queue> MSCASPT2::MSCASPT2::make_densityq(const bool reset, const bool
   task70->add_dep(task28);
   densityq->add_task(task70);
 
-  vector<IndexRange> I16_index = {active_, active_, active_, active_, active_, active_};
-  auto I16 = make_shared<Tensor>(I16_index);
-  auto tensor71 = vector<shared_ptr<Tensor>>{I15, Gamma5_(), I16};
-  auto task71 = make_shared<Task71>(tensor71, pindex);
-  task70->add_dep(task71);
-  task71->add_dep(task28);
-  densityq->add_task(task71);
+  if (weight) {
+    // The two existing T/lambda products retain their input layouts and state coefficients.
+    const vector<IndexRange> indices(6,active_);
+    auto I16 = make_shared<Tensor>(indices);
+    auto I175 = make_shared<Tensor>(indices);
+    auto task72 = make_shared<Task72>(vector<shared_ptr<Tensor>>{I16,t2,l2},pindex);
+    auto task74 = make_shared<Task74>(vector<shared_ptr<Tensor>>{I175,t2,l2},pindex);
+    auto wick = make_shared<density_four::ContractDensity>(I15,I16,I175,rdm1_,rdm2_,rdm3_,weight);
+    task70->add_dep(wick);
+    wick->add_dep(task72);
+    wick->add_dep(task74);
+    task72->add_dep(task28);
+    task74->add_dep(task28);
+    densityq->add_task(task72);
+    densityq->add_task(task74);
+    densityq->add_task(wick);
+  } else {
+    vector<IndexRange> I16_index = {active_, active_, active_, active_, active_, active_};
+    auto I16 = make_shared<Tensor>(I16_index);
+    auto tensor71 = vector<shared_ptr<Tensor>>{I15, Gamma5_(), I16};
+    auto task71 = make_shared<Task71>(tensor71, pindex);
+    task70->add_dep(task71);
+    task71->add_dep(task28);
+    densityq->add_task(task71);
 
-  auto tensor72 = vector<shared_ptr<Tensor>>{I16, t2, l2};
-  auto task72 = make_shared<Task72>(tensor72, pindex);
-  task71->add_dep(task72);
-  task72->add_dep(task28);
-  densityq->add_task(task72);
+    auto tensor72 = vector<shared_ptr<Tensor>>{I16, t2, l2};
+    auto task72 = make_shared<Task72>(tensor72, pindex);
+    task71->add_dep(task72);
+    task72->add_dep(task28);
+    densityq->add_task(task72);
 
-  vector<IndexRange> I175_index = {active_, active_, active_, active_, active_, active_};
-  auto I175 = make_shared<Tensor>(I175_index);
-  auto tensor73 = vector<shared_ptr<Tensor>>{I15, Gamma58_(), I175};
-  auto task73 = make_shared<Task73>(tensor73, pindex);
-  task70->add_dep(task73);
-  task73->add_dep(task28);
-  densityq->add_task(task73);
+    vector<IndexRange> I175_index = {active_, active_, active_, active_, active_, active_};
+    auto I175 = make_shared<Tensor>(I175_index);
+    auto tensor73 = vector<shared_ptr<Tensor>>{I15, Gamma58_(), I175};
+    auto task73 = make_shared<Task73>(tensor73, pindex);
+    task70->add_dep(task73);
+    task73->add_dep(task28);
+    densityq->add_task(task73);
 
-  auto tensor74 = vector<shared_ptr<Tensor>>{I175, t2, l2};
-  auto task74 = make_shared<Task74>(tensor74, pindex);
-  task73->add_dep(task74);
-  task74->add_dep(task28);
-  densityq->add_task(task74);
+    auto tensor74 = vector<shared_ptr<Tensor>>{I175, t2, l2};
+    auto task74 = make_shared<Task74>(tensor74, pindex);
+    task73->add_dep(task74);
+    task74->add_dep(task28);
+    densityq->add_task(task74);
+  }
 
   vector<IndexRange> I18_index = {closed_, closed_};
   auto I18 = make_shared<Tensor>(I18_index);
@@ -653,19 +740,33 @@ shared_ptr<Queue> MSCASPT2::MSCASPT2::make_densityq(const bool reset, const bool
   task115->add_dep(task28);
   densityq->add_task(task115);
 
-  vector<IndexRange> I52_index = {closed_, virt_, closed_, active_};
-  auto I52 = make_shared<Tensor>(I52_index);
-  auto tensor116 = vector<shared_ptr<Tensor>>{I48, l2, I52};
-  auto task116 = make_shared<Task116>(tensor116, pindex);
-  task113->add_dep(task116);
-  task116->add_dep(task28);
-  densityq->add_task(task116);
+  if (use_dag_opt) {
+    auto I48_tmp116 = make_shared<Tensor>(I48_index);
+    auto tensor116 = vector<shared_ptr<Tensor>>{I48_tmp116, l2, I49};
+    auto task116 = make_shared<Task116>(tensor116, pindex);
+    task116->add_dep(task115);
+    task116->add_dep(task28);
+    densityq->add_task(task116);
+    auto task116_acc = make_shared<dagopt::ScaledAccumTask>(I48, I48_tmp116, -0.5);
+    task113->add_dep(task116_acc);
+    task116_acc->add_dep(task116);
+    task116_acc->add_dep(task28);
+    densityq->add_task(task116_acc);
+  } else {
+    vector<IndexRange> I52_index = {closed_, virt_, closed_, active_};
+    auto I52 = make_shared<Tensor>(I52_index);
+    auto tensor116 = vector<shared_ptr<Tensor>>{I48, l2, I52};
+    auto task116 = make_shared<Task116>(tensor116, pindex);
+    task113->add_dep(task116);
+    task116->add_dep(task28);
+    densityq->add_task(task116);
 
-  auto tensor117 = vector<shared_ptr<Tensor>>{I52, Gamma16_(), t2};
-  auto task117 = make_shared<Task117>(tensor117, pindex);
-  task116->add_dep(task117);
-  task117->add_dep(task28);
-  densityq->add_task(task117);
+    auto tensor117 = vector<shared_ptr<Tensor>>{I52, Gamma16_(), t2};
+    auto task117 = make_shared<Task117>(tensor117, pindex);
+    task116->add_dep(task117);
+    task117->add_dep(task28);
+    densityq->add_task(task117);
+  }
 
   vector<IndexRange> I54_index = {closed_, closed_};
   auto I54 = make_shared<Tensor>(I54_index);
@@ -674,33 +775,56 @@ shared_ptr<Queue> MSCASPT2::MSCASPT2::make_densityq(const bool reset, const bool
   task118->add_dep(task28);
   densityq->add_task(task118);
 
-  vector<IndexRange> I55_index = {closed_, virt_, closed_, active_};
-  auto I55 = make_shared<Tensor>(I55_index);
-  auto tensor119 = vector<shared_ptr<Tensor>>{I54, l2, I55};
-  auto task119 = make_shared<Task119>(tensor119, pindex);
-  task118->add_dep(task119);
-  task119->add_dep(task28);
-  densityq->add_task(task119);
+  if (use_dag_opt) {
+    auto I54_tmp119 = make_shared<Tensor>(I54_index);
+    auto tensor119 = vector<shared_ptr<Tensor>>{I54_tmp119, l2, I49};
+    auto task119 = make_shared<Task119>(tensor119, pindex);
+    task119->add_dep(task115);
+    task119->add_dep(task28);
+    densityq->add_task(task119);
+    auto task119_acc = make_shared<dagopt::ScaledAccumTask>(I54, I54_tmp119, -0.5);
+    task118->add_dep(task119_acc);
+    task119_acc->add_dep(task119);
+    task119_acc->add_dep(task28);
+    densityq->add_task(task119_acc);
+  } else {
+    vector<IndexRange> I55_index = {closed_, virt_, closed_, active_};
+    auto I55 = make_shared<Tensor>(I55_index);
+    auto tensor119 = vector<shared_ptr<Tensor>>{I54, l2, I55};
+    auto task119 = make_shared<Task119>(tensor119, pindex);
+    task118->add_dep(task119);
+    task119->add_dep(task28);
+    densityq->add_task(task119);
 
-  auto tensor120 = vector<shared_ptr<Tensor>>{I55, Gamma16_(), t2};
-  auto task120 = make_shared<Task120>(tensor120, pindex);
-  task119->add_dep(task120);
-  task120->add_dep(task28);
-  densityq->add_task(task120);
+    auto tensor120 = vector<shared_ptr<Tensor>>{I55, Gamma16_(), t2};
+    auto task120 = make_shared<Task120>(tensor120, pindex);
+    task119->add_dep(task120);
+    task120->add_dep(task28);
+    densityq->add_task(task120);
+  }
 
-  vector<IndexRange> I61_index = {closed_, virt_, closed_, active_};
-  auto I61 = make_shared<Tensor>(I61_index);
-  auto tensor121 = vector<shared_ptr<Tensor>>{I54, l2, I61};
-  auto task121 = make_shared<Task121>(tensor121, pindex);
-  task118->add_dep(task121);
-  task121->add_dep(task28);
-  densityq->add_task(task121);
+  if (use_dag_opt) {
+    auto tensor121 = vector<shared_ptr<Tensor>>{I54, l2, I49};
+    auto task121 = make_shared<Task121>(tensor121, pindex);
+    task118->add_dep(task121);
+    task121->add_dep(task115);
+    task121->add_dep(task28);
+    densityq->add_task(task121);
+  } else {
+    vector<IndexRange> I61_index = {closed_, virt_, closed_, active_};
+    auto I61 = make_shared<Tensor>(I61_index);
+    auto tensor121 = vector<shared_ptr<Tensor>>{I54, l2, I61};
+    auto task121 = make_shared<Task121>(tensor121, pindex);
+    task118->add_dep(task121);
+    task121->add_dep(task28);
+    densityq->add_task(task121);
 
-  auto tensor122 = vector<shared_ptr<Tensor>>{I61, Gamma16_(), t2};
-  auto task122 = make_shared<Task122>(tensor122, pindex);
-  task121->add_dep(task122);
-  task122->add_dep(task28);
-  densityq->add_task(task122);
+    auto tensor122 = vector<shared_ptr<Tensor>>{I61, Gamma16_(), t2};
+    auto task122 = make_shared<Task122>(tensor122, pindex);
+    task121->add_dep(task122);
+    task122->add_dep(task28);
+    densityq->add_task(task122);
+  }
 
   vector<IndexRange> I57_index = {virt_, virt_};
   auto I57 = make_shared<Tensor>(I57_index);
@@ -709,33 +833,61 @@ shared_ptr<Queue> MSCASPT2::MSCASPT2::make_densityq(const bool reset, const bool
   task123->add_dep(task28);
   densityq->add_task(task123);
 
-  vector<IndexRange> I58_index = {closed_, virt_, closed_, active_};
-  auto I58 = make_shared<Tensor>(I58_index);
-  auto tensor124 = vector<shared_ptr<Tensor>>{I57, l2, I58};
-  auto task124 = make_shared<Task124>(tensor124, pindex);
-  task123->add_dep(task124);
-  task124->add_dep(task28);
-  densityq->add_task(task124);
+  if (use_dag_opt) {
+    auto I57_tmp124 = make_shared<Tensor>(I57_index);
+    auto tensor124 = vector<shared_ptr<Tensor>>{I57_tmp124, l2, I49};
+    auto task124 = make_shared<Task124>(tensor124, pindex);
+    task124->add_dep(task115);
+    task124->add_dep(task28);
+    densityq->add_task(task124);
+    auto task124_acc = make_shared<dagopt::ScaledAccumTask>(I57, I57_tmp124, 0.5);
+    task123->add_dep(task124_acc);
+    task124_acc->add_dep(task124);
+    task124_acc->add_dep(task28);
+    densityq->add_task(task124_acc);
+  } else {
+    vector<IndexRange> I58_index = {closed_, virt_, closed_, active_};
+    auto I58 = make_shared<Tensor>(I58_index);
+    auto tensor124 = vector<shared_ptr<Tensor>>{I57, l2, I58};
+    auto task124 = make_shared<Task124>(tensor124, pindex);
+    task123->add_dep(task124);
+    task124->add_dep(task28);
+    densityq->add_task(task124);
 
-  auto tensor125 = vector<shared_ptr<Tensor>>{I58, Gamma16_(), t2};
-  auto task125 = make_shared<Task125>(tensor125, pindex);
-  task124->add_dep(task125);
-  task125->add_dep(task28);
-  densityq->add_task(task125);
+    auto tensor125 = vector<shared_ptr<Tensor>>{I58, Gamma16_(), t2};
+    auto task125 = make_shared<Task125>(tensor125, pindex);
+    task124->add_dep(task125);
+    task125->add_dep(task28);
+    densityq->add_task(task125);
+  }
 
-  vector<IndexRange> I64_index = {closed_, virt_, closed_, active_};
-  auto I64 = make_shared<Tensor>(I64_index);
-  auto tensor126 = vector<shared_ptr<Tensor>>{I57, l2, I64};
-  auto task126 = make_shared<Task126>(tensor126, pindex);
-  task123->add_dep(task126);
-  task126->add_dep(task28);
-  densityq->add_task(task126);
+  if (use_dag_opt) {
+    auto I57_tmp126 = make_shared<Tensor>(I57_index);
+    auto tensor126 = vector<shared_ptr<Tensor>>{I57_tmp126, l2, I49};
+    auto task126 = make_shared<Task126>(tensor126, pindex);
+    task126->add_dep(task115);
+    task126->add_dep(task28);
+    densityq->add_task(task126);
+    auto task126_acc = make_shared<dagopt::ScaledAccumTask>(I57, I57_tmp126, -1.0);
+    task123->add_dep(task126_acc);
+    task126_acc->add_dep(task126);
+    task126_acc->add_dep(task28);
+    densityq->add_task(task126_acc);
+  } else {
+    vector<IndexRange> I64_index = {closed_, virt_, closed_, active_};
+    auto I64 = make_shared<Tensor>(I64_index);
+    auto tensor126 = vector<shared_ptr<Tensor>>{I57, l2, I64};
+    auto task126 = make_shared<Task126>(tensor126, pindex);
+    task123->add_dep(task126);
+    task126->add_dep(task28);
+    densityq->add_task(task126);
 
-  auto tensor127 = vector<shared_ptr<Tensor>>{I64, Gamma16_(), t2};
-  auto task127 = make_shared<Task127>(tensor127, pindex);
-  task126->add_dep(task127);
-  task127->add_dep(task28);
-  densityq->add_task(task127);
+    auto tensor127 = vector<shared_ptr<Tensor>>{I64, Gamma16_(), t2};
+    auto task127 = make_shared<Task127>(tensor127, pindex);
+    task126->add_dep(task127);
+    task127->add_dep(task28);
+    densityq->add_task(task127);
+  }
 
   vector<IndexRange> I66_index = {active_, closed_};
   auto I66 = make_shared<Tensor>(I66_index);
@@ -809,18 +961,27 @@ shared_ptr<Queue> MSCASPT2::MSCASPT2::make_densityq(const bool reset, const bool
   densityq->add_task(task137);
 
   vector<IndexRange> I80_index = {closed_, virt_, closed_, virt_};
-  auto I80 = make_shared<Tensor>(I80_index);
-  auto tensor138 = vector<shared_ptr<Tensor>>{I79, t2, I80};
-  auto task138 = make_shared<Task138>(tensor138, pindex);
-  task137->add_dep(task138);
-  task138->add_dep(task28);
-  densityq->add_task(task138);
+  shared_ptr<Tensor> I80;
+  shared_ptr<Task> task139;
+  if (use_fused_dd) {
+    auto task138 = make_shared<dagopt::FusedAibjCacx2IdxTask<false>>(I79, t2, l2, pindex, -2.0, 4.0);
+    task137->add_dep(task138);
+    task138->add_dep(task28);
+    densityq->add_task(task138);
+  } else {
+    I80 = make_shared<Tensor>(I80_index);
+    auto tensor138 = vector<shared_ptr<Tensor>>{I79, t2, I80};
+    auto task138 = make_shared<Task138>(tensor138, pindex);
+    task137->add_dep(task138);
+    task138->add_dep(task28);
+    densityq->add_task(task138);
 
-  auto tensor139 = vector<shared_ptr<Tensor>>{I80, l2};
-  auto task139 = make_shared<Task139>(tensor139, pindex);
-  task138->add_dep(task139);
-  task139->add_dep(task28);
-  densityq->add_task(task139);
+    auto tensor139 = vector<shared_ptr<Tensor>>{I80, l2};
+    task139 = make_shared<Task139>(tensor139, pindex);
+    task138->add_dep(task139);
+    task139->add_dep(task28);
+    densityq->add_task(task139);
+  }
 
   vector<IndexRange> I84_index = {active_, virt_};
   auto I84 = make_shared<Tensor>(I84_index);
@@ -1123,19 +1284,33 @@ shared_ptr<Queue> MSCASPT2::MSCASPT2::make_densityq(const bool reset, const bool
   task182->add_dep(task28);
   densityq->add_task(task182);
 
-  vector<IndexRange> I288_index = {virt_, virt_, active_, active_};
-  auto I288 = make_shared<Tensor>(I288_index);
-  auto tensor183 = vector<shared_ptr<Tensor>>{I141, l2, I288};
-  auto task183 = make_shared<Task183>(tensor183, pindex);
-  task178->add_dep(task183);
-  task183->add_dep(task28);
-  densityq->add_task(task183);
+  if (use_dag_opt) {
+    auto I141_tmp183 = make_shared<Tensor>(I141_index);
+    auto tensor183 = vector<shared_ptr<Tensor>>{I141_tmp183, l2, I282};
+    auto task183 = make_shared<Task183>(tensor183, pindex);
+    task183->add_dep(task153);
+    task183->add_dep(task28);
+    densityq->add_task(task183);
+    auto task183_acc = make_shared<dagopt::ScaledAccumTask>(I141, I141_tmp183, -2.0);
+    task178->add_dep(task183_acc);
+    task183_acc->add_dep(task183);
+    task183_acc->add_dep(task28);
+    densityq->add_task(task183_acc);
+  } else {
+    vector<IndexRange> I288_index = {virt_, virt_, active_, active_};
+    auto I288 = make_shared<Tensor>(I288_index);
+    auto tensor183 = vector<shared_ptr<Tensor>>{I141, l2, I288};
+    auto task183 = make_shared<Task183>(tensor183, pindex);
+    task178->add_dep(task183);
+    task183->add_dep(task28);
+    densityq->add_task(task183);
 
-  auto tensor184 = vector<shared_ptr<Tensor>>{I288, Gamma60_(), t2};
-  auto task184 = make_shared<Task184>(tensor184, pindex);
-  task183->add_dep(task184);
-  task184->add_dep(task28);
-  densityq->add_task(task184);
+    auto tensor184 = vector<shared_ptr<Tensor>>{I288, Gamma60_(), t2};
+    auto task184 = make_shared<Task184>(tensor184, pindex);
+    task183->add_dep(task184);
+    task184->add_dep(task28);
+    densityq->add_task(task184);
+  }
 
   vector<IndexRange> I153_index = {active_, closed_};
   auto I153 = make_shared<Tensor>(I153_index);
@@ -1265,19 +1440,38 @@ shared_ptr<Queue> MSCASPT2::MSCASPT2::make_densityq(const bool reset, const bool
   task202->add_dep(task28);
   densityq->add_task(task202);
 
-  vector<IndexRange> I209_index = {closed_, virt_, closed_, virt_};
-  auto I209 = make_shared<Tensor>(I209_index);
-  auto tensor203 = vector<shared_ptr<Tensor>>{I208, t2, I209};
-  auto task203 = make_shared<Task203>(tensor203, pindex);
-  task202->add_dep(task203);
-  task203->add_dep(task28);
-  densityq->add_task(task203);
+  if (use_fused_dd) {
+    auto task203 = make_shared<dagopt::FusedDensityI208Task>(I208, t2, l2, pindex);
+    task202->add_dep(task203);
+    task203->add_dep(task28);
+    densityq->add_task(task203);
+  } else if (use_dag_opt) {
+    auto I208_tmp203 = make_shared<Tensor>(I208_index);
+    auto tensor203 = vector<shared_ptr<Tensor>>{I208_tmp203, t2, I80};
+    auto task203 = make_shared<Task203>(tensor203, pindex);
+    task203->add_dep(task139);
+    task203->add_dep(task28);
+    densityq->add_task(task203);
+    auto task203_acc = make_shared<dagopt::ScaledAccumTask>(I208, I208_tmp203, 2.0);
+    task202->add_dep(task203_acc);
+    task203_acc->add_dep(task203);
+    task203_acc->add_dep(task28);
+    densityq->add_task(task203_acc);
+  } else {
+    vector<IndexRange> I209_index = {closed_, virt_, closed_, virt_};
+    auto I209 = make_shared<Tensor>(I209_index);
+    auto tensor203 = vector<shared_ptr<Tensor>>{I208, t2, I209};
+    auto task203 = make_shared<Task203>(tensor203, pindex);
+    task202->add_dep(task203);
+    task203->add_dep(task28);
+    densityq->add_task(task203);
 
-  auto tensor204 = vector<shared_ptr<Tensor>>{I209, l2};
-  auto task204 = make_shared<Task204>(tensor204, pindex);
-  task203->add_dep(task204);
-  task204->add_dep(task28);
-  densityq->add_task(task204);
+    auto tensor204 = vector<shared_ptr<Tensor>>{I209, l2};
+    auto task204 = make_shared<Task204>(tensor204, pindex);
+    task203->add_dep(task204);
+    task204->add_dep(task28);
+    densityq->add_task(task204);
+  }
 
   shared_ptr<Tensor> I213;
   if (diagonal) {
@@ -1292,27 +1486,47 @@ shared_ptr<Queue> MSCASPT2::MSCASPT2::make_densityq(const bool reset, const bool
     densityq->add_task(task205);
   }
 
-  shared_ptr<Tensor> I214;
-  if (diagonal) {
-    vector<IndexRange> I214_index = {closed_, virt_, closed_, virt_};
-    I214 = make_shared<Tensor>(I214_index);
-  }
-  shared_ptr<Task206> task206;
-  if (diagonal) {
-    auto tensor206 = vector<shared_ptr<Tensor>>{I213, t2, I214};
-    task206 = make_shared<Task206>(tensor206, pindex);
+  if (diagonal && use_fused_dd) {
+    auto task206 = make_shared<dagopt::FusedDensityI213Task>(I213, t2, l2, pindex);
     task205->add_dep(task206);
     task206->add_dep(task28);
     densityq->add_task(task206);
-  }
+  } else if (diagonal && use_dag_opt) {
+    vector<IndexRange> I213_tmp206_index = {closed_, closed_};
+    auto I213_tmp206 = make_shared<Tensor>(I213_tmp206_index);
+    auto tensor206 = vector<shared_ptr<Tensor>>{I213_tmp206, t2, I80};
+    auto task206 = make_shared<Task206>(tensor206, pindex);
+    task206->add_dep(task139);
+    task206->add_dep(task28);
+    densityq->add_task(task206);
+    auto task206_acc = make_shared<dagopt::ScaledAccumTask>(I213, I213_tmp206, -4.0);
+    task205->add_dep(task206_acc);
+    task206_acc->add_dep(task206);
+    task206_acc->add_dep(task28);
+    densityq->add_task(task206_acc);
+  } else if (diagonal) {
+    shared_ptr<Tensor> I214;
+    if (diagonal) {
+      vector<IndexRange> I214_index = {closed_, virt_, closed_, virt_};
+      I214 = make_shared<Tensor>(I214_index);
+    }
+    shared_ptr<Task206> task206;
+    if (diagonal) {
+      auto tensor206 = vector<shared_ptr<Tensor>>{I213, t2, I214};
+      task206 = make_shared<Task206>(tensor206, pindex);
+      task205->add_dep(task206);
+      task206->add_dep(task28);
+      densityq->add_task(task206);
+    }
 
-  shared_ptr<Task207> task207;
-  if (diagonal) {
-    auto tensor207 = vector<shared_ptr<Tensor>>{I214, l2};
-    task207 = make_shared<Task207>(tensor207, pindex);
-    task206->add_dep(task207);
-    task207->add_dep(task28);
-    densityq->add_task(task207);
+    shared_ptr<Task207> task207;
+    if (diagonal) {
+      auto tensor207 = vector<shared_ptr<Tensor>>{I214, l2};
+      task207 = make_shared<Task207>(tensor207, pindex);
+      task206->add_dep(task207);
+      task207->add_dep(task28);
+      densityq->add_task(task207);
+    }
   }
 
   shared_ptr<Tensor> I217;
@@ -1328,27 +1542,47 @@ shared_ptr<Queue> MSCASPT2::MSCASPT2::make_densityq(const bool reset, const bool
     densityq->add_task(task208);
   }
 
-  shared_ptr<Tensor> I218;
-  if (diagonal) {
-    vector<IndexRange> I218_index = {closed_, virt_, closed_, virt_};
-    I218 = make_shared<Tensor>(I218_index);
-  }
-  shared_ptr<Task209> task209;
-  if (diagonal) {
-    auto tensor209 = vector<shared_ptr<Tensor>>{I217, t2, I218};
-    task209 = make_shared<Task209>(tensor209, pindex);
+  if (diagonal && use_fused_dd) {
+    auto task209 = make_shared<dagopt::FusedDensityI217Task>(I217, t2, l2, pindex);
     task208->add_dep(task209);
     task209->add_dep(task28);
     densityq->add_task(task209);
-  }
+  } else if (diagonal && use_dag_opt) {
+    vector<IndexRange> I217_tmp209_index = {virt_, virt_};
+    auto I217_tmp209 = make_shared<Tensor>(I217_tmp209_index);
+    auto tensor209 = vector<shared_ptr<Tensor>>{I217_tmp209, t2, I80};
+    auto task209 = make_shared<Task209>(tensor209, pindex);
+    task209->add_dep(task139);
+    task209->add_dep(task28);
+    densityq->add_task(task209);
+    auto task209_acc = make_shared<dagopt::ScaledAccumTask>(I217, I217_tmp209, 4.0);
+    task208->add_dep(task209_acc);
+    task209_acc->add_dep(task209);
+    task209_acc->add_dep(task28);
+    densityq->add_task(task209_acc);
+  } else if (diagonal) {
+    shared_ptr<Tensor> I218;
+    if (diagonal) {
+      vector<IndexRange> I218_index = {closed_, virt_, closed_, virt_};
+      I218 = make_shared<Tensor>(I218_index);
+    }
+    shared_ptr<Task209> task209;
+    if (diagonal) {
+      auto tensor209 = vector<shared_ptr<Tensor>>{I217, t2, I218};
+      task209 = make_shared<Task209>(tensor209, pindex);
+      task208->add_dep(task209);
+      task209->add_dep(task28);
+      densityq->add_task(task209);
+    }
 
-  shared_ptr<Task210> task210;
-  if (diagonal) {
-    auto tensor210 = vector<shared_ptr<Tensor>>{I218, l2};
-    task210 = make_shared<Task210>(tensor210, pindex);
-    task209->add_dep(task210);
-    task210->add_dep(task28);
-    densityq->add_task(task210);
+    shared_ptr<Task210> task210;
+    if (diagonal) {
+      auto tensor210 = vector<shared_ptr<Tensor>>{I218, l2};
+      task210 = make_shared<Task210>(tensor210, pindex);
+      task209->add_dep(task210);
+      task210->add_dep(task28);
+      densityq->add_task(task210);
+    }
   }
 
   vector<IndexRange> I221_index = {closed_, active_};
@@ -1493,19 +1727,26 @@ shared_ptr<Queue> MSCASPT2::MSCASPT2::make_densityq(const bool reset, const bool
   task230->add_dep(task28);
   densityq->add_task(task230);
 
-  vector<IndexRange> I247_index = {closed_, virt_, closed_, virt_};
-  auto I247 = make_shared<Tensor>(I247_index);
-  auto tensor231 = vector<shared_ptr<Tensor>>{I246, t2, I247};
-  auto task231 = make_shared<Task231>(tensor231, pindex);
-  task230->add_dep(task231);
-  task231->add_dep(task28);
-  densityq->add_task(task231);
+  if (use_fused_dd) {
+    auto task231 = make_shared<dagopt::FusedAibjArbi2IdxTask<false>>(I246, t2, l2, pindex, -4.0, 2.0);
+    task230->add_dep(task231);
+    task231->add_dep(task28);
+    densityq->add_task(task231);
+  } else {
+    vector<IndexRange> I247_index = {closed_, virt_, closed_, virt_};
+    auto I247 = make_shared<Tensor>(I247_index);
+    auto tensor231 = vector<shared_ptr<Tensor>>{I246, t2, I247};
+    auto task231 = make_shared<Task231>(tensor231, pindex);
+    task230->add_dep(task231);
+    task231->add_dep(task28);
+    densityq->add_task(task231);
 
-  auto tensor232 = vector<shared_ptr<Tensor>>{I247, l2};
-  auto task232 = make_shared<Task232>(tensor232, pindex);
-  task231->add_dep(task232);
-  task232->add_dep(task28);
-  densityq->add_task(task232);
+    auto tensor232 = vector<shared_ptr<Tensor>>{I247, l2};
+    auto task232 = make_shared<Task232>(tensor232, pindex);
+    task231->add_dep(task232);
+    task232->add_dep(task28);
+    densityq->add_task(task232);
+  }
 
   vector<IndexRange> I257_index = {closed_, closed_};
   auto I257 = make_shared<Tensor>(I257_index);
@@ -1528,89 +1769,111 @@ shared_ptr<Queue> MSCASPT2::MSCASPT2::make_densityq(const bool reset, const bool
   task235->add_dep(task28);
   densityq->add_task(task235);
 
-  vector<IndexRange> I261_index = {virt_, closed_, virt_, active_};
-  auto I261 = make_shared<Tensor>(I261_index);
-  auto tensor236 = vector<shared_ptr<Tensor>>{I257, l2, I261};
-  auto task236 = make_shared<Task236>(tensor236, pindex);
-  task233->add_dep(task236);
-  task236->add_dep(task28);
-  densityq->add_task(task236);
+  if (use_dag_opt) {
+    auto I257_tmp236 = make_shared<Tensor>(I257_index);
+    auto tensor236 = vector<shared_ptr<Tensor>>{I257_tmp236, l2, I258};
+    auto task236 = make_shared<Task236>(tensor236, pindex);
+    task236->add_dep(task235);
+    task236->add_dep(task28);
+    densityq->add_task(task236);
+    auto task236_acc = make_shared<dagopt::ScaledAccumTask>(I257, I257_tmp236, -2.0);
+    task233->add_dep(task236_acc);
+    task236_acc->add_dep(task236);
+    task236_acc->add_dep(task28);
+    densityq->add_task(task236_acc);
+  } else {
+    vector<IndexRange> I261_index = {virt_, closed_, virt_, active_};
+    auto I261 = make_shared<Tensor>(I261_index);
+    auto tensor236 = vector<shared_ptr<Tensor>>{I257, l2, I261};
+    auto task236 = make_shared<Task236>(tensor236, pindex);
+    task233->add_dep(task236);
+    task236->add_dep(task28);
+    densityq->add_task(task236);
 
-  auto tensor237 = vector<shared_ptr<Tensor>>{I261, Gamma65_(), t2};
-  auto task237 = make_shared<Task237>(tensor237, pindex);
-  task236->add_dep(task237);
-  task237->add_dep(task28);
-  densityq->add_task(task237);
+    auto tensor237 = vector<shared_ptr<Tensor>>{I261, Gamma65_(), t2};
+    auto task237 = make_shared<Task237>(tensor237, pindex);
+    task236->add_dep(task237);
+    task237->add_dep(task28);
+    densityq->add_task(task237);
+  }
 
-  vector<IndexRange> I263_index = {virt_, virt_};
-  auto I263 = make_shared<Tensor>(I263_index);
-  auto tensor238 = vector<shared_ptr<Tensor>>{den2, I263};
-  auto task238 = make_shared<Task238>(tensor238, pindex);
-  task238->add_dep(task28);
-  densityq->add_task(task238);
+  if (use_dag_opt) {
+    auto task238_fused = make_shared<dagopt::FusedDensityVVTask>(den2, l2, I258, pindex);
+    task238_fused->add_dep(task235);
+    task238_fused->add_dep(task28);
+    densityq->add_task(task238_fused);
+  } else {
+    vector<IndexRange> I263_index = {virt_, virt_};
+    auto I263 = make_shared<Tensor>(I263_index);
+    auto tensor238 = vector<shared_ptr<Tensor>>{den2, I263};
+    auto task238 = make_shared<Task238>(tensor238, pindex);
+    task238->add_dep(task28);
+    densityq->add_task(task238);
 
-  vector<IndexRange> I264_index = {virt_, closed_, virt_, active_};
-  auto I264 = make_shared<Tensor>(I264_index);
-  auto tensor239 = vector<shared_ptr<Tensor>>{I263, l2, I264};
-  auto task239 = make_shared<Task239>(tensor239, pindex);
-  task238->add_dep(task239);
-  task239->add_dep(task28);
-  densityq->add_task(task239);
+    vector<IndexRange> I264_index = {virt_, closed_, virt_, active_};
+    auto I264 = make_shared<Tensor>(I264_index);
+    auto tensor239 = vector<shared_ptr<Tensor>>{I263, l2, I264};
+    auto task239 = make_shared<Task239>(tensor239, pindex);
+    task238->add_dep(task239);
+    task239->add_dep(task28);
+    densityq->add_task(task239);
 
-  auto tensor240 = vector<shared_ptr<Tensor>>{I264, Gamma65_(), t2};
-  auto task240 = make_shared<Task240>(tensor240, pindex);
-  task239->add_dep(task240);
-  task240->add_dep(task28);
-  densityq->add_task(task240);
+    auto tensor240 = vector<shared_ptr<Tensor>>{I264, Gamma65_(), t2};
+    auto task240 = make_shared<Task240>(tensor240, pindex);
+    task239->add_dep(task240);
+    task240->add_dep(task28);
+    densityq->add_task(task240);
 
-  vector<IndexRange> I267_index = {virt_, closed_, virt_, active_};
-  auto I267 = make_shared<Tensor>(I267_index);
-  auto tensor241 = vector<shared_ptr<Tensor>>{I263, l2, I267};
-  auto task241 = make_shared<Task241>(tensor241, pindex);
-  task238->add_dep(task241);
-  task241->add_dep(task28);
-  densityq->add_task(task241);
+    vector<IndexRange> I267_index = {virt_, closed_, virt_, active_};
+    auto I267 = make_shared<Tensor>(I267_index);
+    auto tensor241 = vector<shared_ptr<Tensor>>{I263, l2, I267};
+    auto task241 = make_shared<Task241>(tensor241, pindex);
+    task238->add_dep(task241);
+    task241->add_dep(task28);
+    densityq->add_task(task241);
 
-  auto tensor242 = vector<shared_ptr<Tensor>>{I267, Gamma65_(), t2};
-  auto task242 = make_shared<Task242>(tensor242, pindex);
-  task241->add_dep(task242);
-  task242->add_dep(task28);
-  densityq->add_task(task242);
+    auto tensor242 = vector<shared_ptr<Tensor>>{I267, Gamma65_(), t2};
+    auto task242 = make_shared<Task242>(tensor242, pindex);
+    task241->add_dep(task242);
+    task242->add_dep(task28);
+    densityq->add_task(task242);
 
-  vector<IndexRange> I269_index = {virt_, virt_};
-  auto I269 = make_shared<Tensor>(I269_index);
-  auto tensor243 = vector<shared_ptr<Tensor>>{den2, I269};
-  auto task243 = make_shared<Task243>(tensor243, pindex);
-  task243->add_dep(task28);
-  densityq->add_task(task243);
+    vector<IndexRange> I269_index = {virt_, virt_};
+    auto I269 = make_shared<Tensor>(I269_index);
+    auto tensor243 = vector<shared_ptr<Tensor>>{den2, I269};
+    auto task243 = make_shared<Task243>(tensor243, pindex);
+    task243->add_dep(task28);
+    densityq->add_task(task243);
 
-  vector<IndexRange> I270_index = {virt_, closed_, virt_, active_};
-  auto I270 = make_shared<Tensor>(I270_index);
-  auto tensor244 = vector<shared_ptr<Tensor>>{I269, l2, I270};
-  auto task244 = make_shared<Task244>(tensor244, pindex);
-  task243->add_dep(task244);
-  task244->add_dep(task28);
-  densityq->add_task(task244);
+    vector<IndexRange> I270_index = {virt_, closed_, virt_, active_};
+    auto I270 = make_shared<Tensor>(I270_index);
+    auto tensor244 = vector<shared_ptr<Tensor>>{I269, l2, I270};
+    auto task244 = make_shared<Task244>(tensor244, pindex);
+    task243->add_dep(task244);
+    task244->add_dep(task28);
+    densityq->add_task(task244);
 
-  auto tensor245 = vector<shared_ptr<Tensor>>{I270, Gamma65_(), t2};
-  auto task245 = make_shared<Task245>(tensor245, pindex);
-  task244->add_dep(task245);
-  task245->add_dep(task28);
-  densityq->add_task(task245);
+    auto tensor245 = vector<shared_ptr<Tensor>>{I270, Gamma65_(), t2};
+    auto task245 = make_shared<Task245>(tensor245, pindex);
+    task244->add_dep(task245);
+    task245->add_dep(task28);
+    densityq->add_task(task245);
 
-  vector<IndexRange> I273_index = {virt_, closed_, virt_, active_};
-  auto I273 = make_shared<Tensor>(I273_index);
-  auto tensor246 = vector<shared_ptr<Tensor>>{I269, l2, I273};
-  auto task246 = make_shared<Task246>(tensor246, pindex);
-  task243->add_dep(task246);
-  task246->add_dep(task28);
-  densityq->add_task(task246);
+    vector<IndexRange> I273_index = {virt_, closed_, virt_, active_};
+    auto I273 = make_shared<Tensor>(I273_index);
+    auto tensor246 = vector<shared_ptr<Tensor>>{I269, l2, I273};
+    auto task246 = make_shared<Task246>(tensor246, pindex);
+    task243->add_dep(task246);
+    task246->add_dep(task28);
+    densityq->add_task(task246);
 
-  auto tensor247 = vector<shared_ptr<Tensor>>{I273, Gamma65_(), t2};
-  auto task247 = make_shared<Task247>(tensor247, pindex);
-  task246->add_dep(task247);
-  task247->add_dep(task28);
-  densityq->add_task(task247);
+    auto tensor247 = vector<shared_ptr<Tensor>>{I273, Gamma65_(), t2};
+    auto task247 = make_shared<Task247>(tensor247, pindex);
+    task246->add_dep(task247);
+    task247->add_dep(task28);
+    densityq->add_task(task247);
+
+  }
 
   vector<IndexRange> I275_index = {active_, closed_};
   auto I275 = make_shared<Tensor>(I275_index);
