@@ -185,6 +185,42 @@ tuple<shared_ptr<const RDM<3>>, shared_ptr<RDM<3>>> SMITH_Info<double>::rdm34f(c
 }
 
 
+namespace bagel {
+namespace SMITH {
+
+namespace {
+void fill_rdm12(FCI_bare& fci, int bra, int ket, RealTransitionRDM& rdm) {
+  fci.compute_rdm12(bra, ket);
+  rdm.one = fci.rdm1(bra, ket);
+  rdm.two = fci.rdm2(bra, ket);
+}
+}
+
+vector<RealTransitionRDM> weighted_rdm_bra_batch(const SMITH_Info<double>& info, int bra,
+    const vector<int>& kets, shared_ptr<const Matrix> fock, size_t& local_ebra_slabs) {
+  FCI_bare fci(info.ciwfn());
+  vector<RealTransitionRDM> out(kets.size());
+  for (size_t i = 0; i != kets.size(); ++i)
+    fill_rdm12(fci, bra, kets[i], out[i]);
+  auto higher = fci.rdm34f_bra_batch(bra, kets, fock, 0, &local_ebra_slabs);
+  for (size_t i = 0; i != kets.size(); ++i)
+    tie(out[i].three, out[i].four_f) = higher.at(i);
+  return out;
+}
+
+RealTransitionRDM full_diagonal_rdm(const SMITH_Info<double>& info, int state, shared_ptr<const Matrix> fock) {
+  FCI_bare fci(info.ciwfn());
+  RealTransitionRDM out;
+  fill_rdm12(fci, state, state, out);
+  tie(out.three, out.four) = fci.rdm34(state, state);
+  out.four_f = info.rdm4f_contract(out.three, out.four, fock);
+  return out;
+}
+
+}
+}
+
+
 template<>
 shared_ptr<RDM<3>> SMITH_Info<double>::rdm4f_contract(shared_ptr<const RDM<3>> rdm3, shared_ptr<const RDM<4>> rdm4, shared_ptr<const Matrix> fock) const {
   shared_ptr<RDM<3>> rdm4f = rdm3->clone();

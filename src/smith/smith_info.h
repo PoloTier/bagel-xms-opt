@@ -169,6 +169,22 @@ class SMITH_Info {
     std::shared_ptr<const PTree> aniso_data() const { return aniso_data_; }
 };
 
+namespace SMITH {
+
+struct RealTransitionRDM {
+  std::shared_ptr<const RDM<1>> one;
+  std::shared_ptr<const RDM<2>> two;
+  std::shared_ptr<const RDM<3>> three;
+  std::shared_ptr<RDM<3>> four_f;
+  std::shared_ptr<const RDM<4>> four;
+};
+
+std::vector<RealTransitionRDM> weighted_rdm_bra_batch(const SMITH_Info<double>& info, int bra,
+    const std::vector<int>& kets, std::shared_ptr<const Matrix> fock, size_t& local_ebra_slabs);
+RealTransitionRDM full_diagonal_rdm(const SMITH_Info<double>& info, int state, std::shared_ptr<const Matrix> fock);
+
+}
+
 template<> std::tuple<std::shared_ptr<const RDM<1>>, std::shared_ptr<const RDM<2>>> SMITH_Info<double>::rdm12(const int ist, const int jst) const;
 template<> std::tuple<std::shared_ptr<const RDM<3>>, std::shared_ptr<RDM<3>>> SMITH_Info<double>::rdm34f(const int ist, const int jst, std::shared_ptr<const Matrix> fock) const;
 template<> std::tuple<std::shared_ptr<const RDM<3>>, std::shared_ptr<const RDM<4>>> SMITH_Info<double>::rdm34(const int ist, const int jst) const;

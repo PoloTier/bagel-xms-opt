@@ -66,5 +66,15 @@ BOOST_AUTO_TEST_CASE(CASPT2_Opt) {
     BOOST_CHECK(compare(run_force("lif_svp_xmscaspt2_grad_imag"), reference_xms_imag(), 1.0e-5));
 }
 
+BOOST_AUTO_TEST_CASE(Imag_Shift_Gradient_Multipass) {
+    // The input splits the 1225 determinants into three passes. Compare to one pass.
+    const std::vector<double> reference = {
+        0.0319649679,  0.0499894293, -0.0463494898,
+       -0.0448389757,  0.0144843544,  0.0830720147,
+        0.0128740077, -0.0644737837, -0.0367225248
+    };
+    BOOST_CHECK(compare(run_force("h2o_svp_xmscaspt2_grad_imag_multipass"), reference, 1.0e-7));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 #endif

@@ -23,6 +23,8 @@
 //
 
 #include <src/ci/fci/fci.h>
+#include <src/ci/fci/native_csf/native_context.h>
+#include <src/ci/fci/native_csf/native_reference.h>
 #include <src/ci/fci/harrison.h>
 #include <src/ci/fci/knowles.h>
 #include <src/ci/fci/space.h>
@@ -304,6 +306,30 @@ shared_ptr<const CIWfn> FCI::conv_to_ciwfn() const {
 void FCI::compute() {
   Timer pdebug(3);
 
+  if (idata_ && native_csf::requested(idata_)) {
+    if (mpi__->size()!=1 || nelea_!=neleb_ || norb_==0 || jop_->hz())
+      throw invalid_argument("ci_basis=csf requires real singlets, the spatial Knowles-Handy integral layout and one MPI rank");
+    const auto path=idata_->get<string>("csf_table");
+    const auto table=csf_rdm4::load(path.c_str(),norb_,nelea_,neleb_,det_->size());
+    shared_ptr<Matrix> previous;
+    if (cc_) {
+      previous=make_shared<Matrix>(table->ncsf(),nstate_,true);
+      for (int s=0;s<nstate_;++s)
+        table->compress(cc_->data(s)->data(),previous->element_ptr(0,s));
+    }
+    const double core=geom_->nuclear_repulsion()+jop_->core_energy();
+    const auto roots=native_csf::reference_roots(table,*jop_,nstate_,max_iter_,davidson_subspace_,nguess_,thresh_,core,previous);
+    energy_=roots.energies;
+    cc_=make_shared<Dvec>(det_,nstate_);
+    for (int s=0;s<nstate_;++s)
+      table->expand(roots.coefficients->element_ptr(0,s),cc_->data(s)->data());
+#ifndef DISABLE_SERIALIZATION
+    if (restart_) {
+      OArchive archive("fci_native_converged");
+      archive << static_cast<Method*>(this);
+    }
+#endif
+  } else {
   if (!restarted_) {
     // Creating an initial CI vector
     cc_ = make_shared<Dvec>(det_, nstate_); // B runs first
@@ -393,6 +419,7 @@ void FCI::compute() {
 
   auto cc = make_shared<CASDvec>(davidson_->civec());
   cc_ = make_shared<Dvec>(*cc);
+  }
   cc_->print(print_thresh_);
 
   if (dipoles_) {

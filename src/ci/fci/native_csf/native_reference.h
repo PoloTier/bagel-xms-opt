@@ -1,0 +1,129 @@
+// Block Davidson for a real spin-free Hamiltonian in the complete singlet CSF space.
+#pragma once
+#include <src/ci/fci/native_csf/native_solver.h>
+#include <src/ci/fci/csf_sigma.h>
+#include <src/util/math/davidson.h>
+#include <iomanip>
+#include <numeric>
+#include <random>
+
+namespace bagel { namespace native_csf {
+
+struct ReferenceRoots {
+  std::vector<double> energies;
+  std::shared_ptr<Matrix> coefficients;
+};
+
+inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> table, const MOFile& jop,
+    int states, int maxiter, int subspace, int nguess, double tolerance, double core,
+    const std::shared_ptr<const Matrix>& previous) {
+  const size_t rows=table->ncsf();
+  if (states<1 || static_cast<size_t>(states)>rows || maxiter<1 || subspace<2 || !(tolerance>0))
+    throw std::invalid_argument("invalid native CSF Davidson parameters");
+  if (previous && (previous->ndim()!=rows || previous->mdim()!=states))
+    throw std::invalid_argument("incompatible CSF reference guess dimensions");
+  csf_sigma::Operator op(table);
+  std::vector<double> c(rows), pairs, work, image;
+  const auto diagonal=hamiltonian_diagonal(*table,jop);
+  auto apply=[&](const double* trial) {
+    std::copy_n(trial,rows,c.data());
+    op.prepare(c,pairs);
+    op.apply(pairs,jop,work,image);
+  };
+  std::vector<std::shared_ptr<const Matrix>> trials(states),images(states);
+  if (previous) {
+    for (int s=0; s<states; ++s) trials[s]=previous->get_submatrix(0,s,rows,1);
+  } else {
+    // Diagonalise the selected low-diagonal CSF model. Add a deterministic,
+    // full-space component to seed other spatial symmetries on cold starts.
+    const size_t m=std::min(rows,std::max<size_t>(states+8,std::max(states,nguess)));
+    std::vector<size_t> order(rows);
+    std::iota(order.begin(),order.end(),size_t{0});
+    std::partial_sort(order.begin(),order.begin()+m,order.end(),[&](size_t a,size_t b){
+      return diagonal[a]==diagonal[b] ? a<b : diagonal[a]<diagonal[b];
+    });
+    Matrix model(m,m,true);
+    std::vector<double> unit(rows,0.);
+    for (size_t j=0; j<m; ++j) {
+      unit[order[j]]=1.;
+      apply(unit.data());
+      for (size_t i=0; i<m; ++i) model.element(i,j)=image[order[i]];
+      unit[order[j]]=0.;
+    }
+    VectorB eigenvalues(m);
+    model.diagonalize(eigenvalues);
+    std::mt19937_64 rng(1729);
+    std::uniform_real_distribution<double> random(-1.,1.);
+    for (int s=0; s<states; ++s) {
+      auto guess=std::make_shared<Matrix>(rows,1,true);
+      if (m<rows) {
+        const double scale=0.02/std::sqrt(double(rows));
+        for (size_t i=0; i<rows; ++i) guess->data()[i]=scale*random(rng);
+      }
+      for (size_t a=0; a<m; ++a) guess->data()[order[a]]+=model.element(a,s);
+      guess->scale(1./guess->norm());
+      trials[s]=guess;
+    }
+  }
+  DavidsonDiag<Matrix> davidson(states,subspace);
+  std::cout<<"NATIVE_CSF_FCI rows="<<rows<<" states="<<states<<" guess="
+           <<(previous ? "previous_reference" : "csf_model")<<std::endl;
+  std::cout<<"  === FCI iteration ==="<<std::endl<<std::endl;
+  for (int iter=0; iter<maxiter; ++iter) {
+    const auto start=std::chrono::steady_clock::now();
+    for (int s=0; s<states; ++s) {
+      images[s].reset();
+      if (!trials[s]) continue;
+      apply(trials[s]->data());
+      auto sigma=std::make_shared<Matrix>(rows,1,true);
+      std::copy_n(image.data(),rows,sigma->data());
+      images[s]=sigma;
+    }
+    auto energies=davidson.compute(trials,images);
+    auto residuals=davidson.residual();
+    bool converged=true;
+    for (int s=0; s<states; ++s) {
+      // Use the equivalent norm in the determinant-sized physical metric.
+      const double err=residuals[s]->norm()/std::sqrt(double(table->ndet()));
+      if (!std::isfinite(err) || !std::isfinite(energies[s])) throw std::runtime_error("nonfinite native CSF FCI residual");
+      const bool done=err<tolerance;
+      double elapsed=s==0 ? std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count() : 0.;
+      std::cout<<std::setw(7)<<iter<<std::setw(3)<<s<<std::setw(2)<<(done ? "*" : " ")
+               <<std::setw(17)<<std::fixed<<std::setprecision(8)<<energies[s]+core<<"   "
+               <<std::setw(10)<<std::scientific<<std::setprecision(2)<<err<<std::fixed
+               <<std::setw(10)<<std::setprecision(2)<<elapsed<<std::endl;
+      trials[s].reset();
+      if (done) continue;
+      converged=false;
+      auto& v=*residuals[s];
+      for (size_t k=0; k<rows; ++k) v.data()[k]/=std::min(energies[s]-diagonal[k],-0.1);
+      v.scale(1./v.norm());
+      trials[s]=residuals[s];
+    }
+    if (!converged) continue;
+    auto roots=davidson.civec();
+    auto out=std::make_shared<Matrix>(rows,states,true);
+    // Reapply H after the final subspace rotation. This independent audit is
+    // also valid for a one-step solve when the model spans the singlet space.
+    double max_rms=0.;
+    for (int s=0;s<states;++s) {
+      const double* vec=roots[s]->data();
+      apply(vec);
+      double square=0.;
+      for (size_t i=0;i<rows;++i) {
+        const double residual=image[i]-energies[s]*vec[i];
+        square+=residual*residual;
+      }
+      const double rms=std::sqrt(square/table->ndet());
+      if (!std::isfinite(rms) || rms>=tolerance) throw std::runtime_error("native CSF FCI failed independent residual audit");
+      max_rms=std::max(max_rms,rms);
+      std::copy_n(vec,rows,out->element_ptr(0,s));
+      energies[s]+=core;
+    }
+    std::printf("NATIVE_CSF_FCI_DONE roots=%d iterations=%d true_max_rms=%.16e threshold=%.16e\n",states,iter+1,max_rms,tolerance);
+    return {energies,out};
+  }
+  throw std::runtime_error("native CSF FCI did not converge within maxiter_fci");
+}
+
+} }

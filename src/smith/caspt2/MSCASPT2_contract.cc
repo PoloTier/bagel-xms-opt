@@ -26,11 +26,118 @@
 #ifdef COMPILE_SMITH
 
 #include <src/smith/caspt2/MSCASPT2.h>
+#include <src/ci/fci/ci_deriv_pairs.h>
+#include <src/ci/fci/csf_rdm4.h>
+#include <src/ci/fci/native_csf/native_context.h>
+#include <src/ci/fci/native_csf/csf_ci_kernel.h>
+#include <limits>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 using namespace std;
 using namespace bagel;
 using namespace bagel::SMITH;
 
+
+namespace {
+
+struct PackedCIDensities {
+  Matrix two, three, one;
+  std::vector<double> zero;
+
+  PackedCIDensities(size_t p, size_t states)
+    : two(p*(p+1)/2, (p+1)*states, true), three(p*(p+1)/2, (p+1)*states, true),
+      one(p, states, true), zero(states) {}
+};
+
+#include <src/smith/caspt2/ci_fock_fold.inc>
+
+// The first column per target projects directly onto the CI derivative.
+// The next a^2 columns are the matrix contracted with E_ij links.
+void pack_ci_density(PackedCIDensities& w, int state, const Matrix& fock,
+                     double den0, const RDM<1>& den1, const RDM<2>& den2,
+                     const RDM<3>& den3, const RDM<3>& den4) {
+  const size_t n = den1.norb(), p = n*n, cols = p*p, n5 = cols*n;
+  auto den3f = den3.copy();
+  dgemm_("N", "T", n5, n, n, -1.0, den4.data(), n5, fock.data(), n, 1.0, den3f->data(), n5);
+  auto scalar2 = den2.copy(), scalar3 = den2.clone();
+  for (size_t i = 0; i < n; ++i)
+    for (size_t j = 0; j < n; ++j)
+      for (size_t l = 0; l < n; ++l)
+        for (size_t m = 0; m < n; ++m)
+          for (size_t r = 0; r < n; ++r) {
+            scalar2->element(i,l,m,r) -= den3f->element(i,j,j,l,m,r) + den3f->element(m,j,i,l,j,r);
+            scalar3->element(i,l,m,r) -= den4.element(j,r,i,l,m,j) + den4.element(i,l,j,r,m,j);
+          }
+
+  w.zero[state] = den0;
+  copy_n(den1.data(), p, w.one.element_ptr(0,state));
+  // Generated from the two dense projection GEMMs in contract_rdm_deriv().
+  #include <src/smith/caspt2/ci_deriv_projection.inc>
+}
+
+// Apply the transpose excitation links. A determinant slice can contribute
+// outside itself, so parallel ownership is by target state, not by slice.
+void scatter_ci_derivative(const Determinants& det, size_t offset, size_t count, const double* dt,
+                           double factor, double* target) {
+  const int n = det.norb(), p = n*n;
+  const size_t lenb = det.lenb(), end = offset+count;
+  for (int ij = 0; ij < p; ++ij) {
+    const double* input = dt + ij*count;
+    const int i = ij%n, j = ij/n;
+    for (const auto& link : det.phia(i,j)) {
+      const size_t src = size_t(link.target)*lenb, dest = size_t(link.source)*lenb;
+      const size_t first = max(src,offset), last = min(src+lenb,end);
+      const double weight = factor*link.sign;
+      for (size_t d = first; d < last; ++d)
+        target[dest+(d-src)] += weight*input[d-offset];
+    }
+    const auto& links = det.phib(i,j);
+    for (size_t ia = offset/lenb; ia < (end+lenb-1)/lenb; ++ia) {
+      const size_t base = ia*lenb;
+      if (base >= offset && base+lenb <= end) {
+        const double* src = input + (base-offset);
+        for (const auto& link : links)
+          target[base+link.source] += factor*link.sign*src[link.target];
+      } else {
+        for (const auto& link : links) {
+          const size_t d = base + link.target;
+          if (d >= offset && d < end)
+            target[base+link.source] += factor*link.sign*input[d-offset];
+        }
+      }
+    }
+  }
+}
+
+void contract_ci_chunk(size_t offset, size_t count, double factor, const Civec& ket,
+                       const Dvec& d1, const Matrix& d2f, const Matrix& fock,
+                       const PackedCIDensities& weights, Dvec& ci_deriv, bool fold_fock) {
+  const auto& det = *d1.det();
+  auto packed = ci_deriv::packed_derivatives(d1, offset, count, d2f, fock, fold_fock);
+  const int p = d1.ij(), states = weights.zero.size();
+  const int pairs = weights.two.ndim();
+  const size_t rhs = weights.two.mdim();
+  Matrix product(count, rhs, true);
+  #include <src/smith/caspt2/ci_deriv_gemms.inc>
+  // The first column in each target panel also receives its one-body projection.
+  for (int m = 0; m < states; ++m)
+    ci_deriv::project_columns(count, p, d1.data()+offset, det.size(), weights.one.element_ptr(0,m), true,
+                              product.element_ptr(0,size_t(m)*(p+1)));
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(static) if (!omp_in_parallel() && count*p >= 16384)
+#endif
+  for (int m = 0; m < states; ++m) {
+    const double* scalar = product.element_ptr(0,size_t(m)*(p+1));
+    double* result = ci_deriv.data(m)->data();
+    for (size_t d = 0; d < count; ++d)
+      result[offset+d] += factor*(scalar[d] + weights.zero[m]*ket.data()[offset+d]);
+    scatter_ci_derivative(det, offset, count, scalar+count, factor, result);
+  }
+}
+
+} // namespace
 
 void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
   Timer timer(1);
@@ -42,21 +149,128 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
   std::shared_ptr<VecRDM<3>> den4cirdm;
   tie(den0cirdm, den1cirdm, den2cirdm, den3cirdm, den4cirdm) = feed_denci();
 
-  ci_deriv_ = make_shared<Dvec>(info_->ref()->ciwfn()->det(), nstates);
+  auto* native = native_csf::current();
+  if (!native) ci_deriv_ = make_shared<Dvec>(info_->ref()->ciwfn()->det(), nstates);
   const size_t nact  = info_->nact();
   const size_t norb2 = nact * nact;
-  const size_t ndet = ci_deriv_->data(0)->size();
+  const size_t ndet = info_->ref()->ciwfn()->det()->size();
   const size_t ijmax = info_->cimaxchunk();
   const size_t ijnum = ndet * norb2 * norb2;
-  const size_t npass = ndet < 1000 ? 1 : ((mpi__->size() > ((ijnum-1) / ijmax + 1)) && (mpi__->size() != 1)) ? mpi__->size() : (ijnum - 1) / ijmax + 1;
+  const size_t requested_passes = ndet < 1000 ? 1 : ((mpi__->size() > ((ijnum-1) / ijmax + 1)) && (mpi__->size() != 1)) ? mpi__->size() : (ijnum - 1) / ijmax + 1;
+  // Each compact GEMM has a determinant row count and leading dimension
+  // representable by the configured LP64 BLAS, even with a large cimaxchunk.
+  const size_t max_blas_rows = std::numeric_limits<int>::max();
+  const size_t npass = std::max(requested_passes, (ndet-1)/max_blas_rows+1);
   const size_t nsize = (ndet - 1) / npass + 1;
 
+  const char* requested = std::getenv("BAGEL_CI_DERIVATIVE");
+  const std::string mode = requested ? requested : "packed";
+  if (mode != "packed" && mode != "legacy")
+    throw std::invalid_argument("BAGEL_CI_DERIVATIVE must be packed or legacy");
+  const char* setting = std::getenv("BAGEL_CI_FOCK_FOLD");
+  const std::string fold_setting = setting ? setting : "0";
+  if (fold_setting != "0" && fold_setting != "1")
+    throw std::invalid_argument("BAGEL_CI_FOCK_FOLD must be 0 or 1");
+  const bool fold_fock = fold_setting == "1" && mode == "packed";
+  // The same packed densities serve both backends and all row slabs of a bra.
+  auto make_weights = [&](int nst, bool fold) {
+    std::unique_ptr<PackedCIDensities> weights(new PackedCIDensities(norb2,nstates));
+    for (int mst=0; mst<nstates; ++mst)
+      pack_ci_density(*weights,mst,*fockact_,*den0cirdm->at(nst,mst),*den1cirdm->at(nst,mst),
+                      *den2cirdm->at(nst,mst),*den3cirdm->at(nst,mst),*den4cirdm->at(nst,mst));
+    if (fold) fold_fock_correction(*weights,*fockact_);
+    return weights;
+  };
+  std::shared_ptr<Dvec> csf_check;
+  const char* backend=std::getenv("BAGEL_CI_CSF");
+  const std::string csf_mode=native ? "1" : (backend ? backend : "0");
+  if (csf_mode!="0" && csf_mode!="1" && csf_mode!="check")
+    throw std::invalid_argument("BAGEL_CI_CSF must be 0, 1 or check");
+  if (csf_mode!="0") {
+    const char* path=std::getenv("BAGEL_CI_CSF_TABLE");
+    if (!path || !*path) path=std::getenv("BAGEL_RDM4_CSF_TABLE");
+    if (native) path=native->table_path.c_str();
+    const auto det=info_->ref()->ciwfn()->det();
+    const auto ci=info_->ref()->civectors();
+    std::string reason;
+    std::shared_ptr<const csf_rdm4::Table> table;
+    if (mpi__->size()!=1) reason="requires single MPI rank";
+    else if (mode!="packed") reason="requires packed weights";
+    else if (det->nelea()!=det->neleb()) reason="reference is outside singlet sector";
+    else if (!path || !*path) reason="no CSF table";
+    else {
+      try {
+        table=csf_rdm4::load(path,nact,det->nelea(),det->neleb(),ndet);
+      } catch (const std::invalid_argument& e) {
+        reason=e.what();
+      }
+    }
+    std::vector<std::vector<double>> projected(nstates);
+    double max_residual=0.0;
+    size_t slab=0;
+    if (table) {
+      const size_t rows=table->ncsf();
+      const size_t pairs=norb2*(norb2+1)/2, rhs=size_t(nstates)*(norb2+1);
+      const size_t fixed=rhs+2*norb2+2*nstates+1;
+      // The CI work budget covers the slab and CI-row panels. The operator
+      // table and packed density weights have their own lifetimes.
+      if (rows>max_blas_rows || pairs>max_blas_rows || rhs>max_blas_rows)
+        reason="LP64 extent";
+      else if (rows>ijmax/fixed || pairs>ijmax-rows*fixed)
+        reason="CI row workspace limit";
+      else slab=std::min({rows,nsize,(ijmax-rows*fixed)/pairs});
+      for (int s=0; s<nstates && reason.empty(); ++s) {
+        const double residual=table->project(ci->data(s)->data(),projected[s]);
+        if (!(residual<=1.0e-8)) {
+          reason="reference singlet projection";
+          std::fprintf(stdout,"CI CSF projection rejected: state=%d residual=%.12e\n",s,residual);
+        }
+        max_residual=std::max(max_residual,residual);
+      }
+    }
+    if (!reason.empty()) {
+      if (native || csf_mode=="check") throw std::runtime_error("cannot check CSF CI derivative: "+reason);
+      std::cout << "    * CI CSF determinant fallback: " << reason << std::endl;
+    } else {
+      const size_t rows=table->ncsf();
+      std::fprintf(stdout,"CI CSF gradient: det=%zu csf=%zu states=%d slab=%zu projection_max=%.12e check=%d\n",
+                   ndet,rows,nstates,slab,max_residual,csf_mode=="check");
+      std::vector<double> sum(rows*nstates,0.0);
+      auto gemm=[](int m,int n,int k,const double* a,const double* b,double beta,double* c,int ldc) {
+        dgemm_("N","N",m,n,k,1.0,a,m,b,k,beta,c,ldc);
+      };
+      for (int s=0; s<nstates; ++s) {
+        auto weights=make_weights(s,true);
+        csf_ci::contract(*table,projected[s],*fockact_,*weights,slab,factor,sum.data(),gemm);
+      }
+      if (native) {
+        native->source=make_shared<Matrix>(rows,nstates,true);
+        copy(sum.begin(),sum.end(),native->source->data());
+        native->table=table;
+        printf("CSF_PT2_SOURCE rows=%zu roots=%d\n",rows,nstates);
+        return;
+      }
+      auto target=csf_mode=="check" ? std::make_shared<Dvec>(det,nstates) : ci_deriv_;
+      for (int s=0; s<nstates; ++s) table->expand(sum.data()+rows*s,target->data(s)->data());
+      if (csf_mode!="check") return;
+      csf_check=std::move(target);
+    }
+  }
+  cout << "    * CI Fock correction: " << (fold_fock ? "folded weights" : "determinant columns") << endl;
   for (int nst = 0; nst != nstates; ++nst) {
     if (npass > 1)
       cout << "       - CI derivative contraction (state " << setw(2) << nst + 1 << ") will be done with " << npass << " passes" << endl;
 
-    // Fock-weighted 2RDM derivative evaluated first (needed for calculating Fock-weighted 3RDM derivative)
-    rdm2fderiv_ = SpinFreeMethod<double>::feed_rdm_2fderiv(info_, fockact_, nst);
+    std::shared_ptr<Dvec> d1;
+    std::unique_ptr<PackedCIDensities> weights;
+    if (mode == "packed") {
+      // Dvec stores the complete CI columns consecutively, including across passes.
+      d1 = info_->ref()->rdm1deriv(nst);
+      rdm2fderiv_ = ci_deriv::fock_projection(*d1, *fockact_);
+      weights=make_weights(nst,fold_fock);
+    } else {
+      rdm2fderiv_ = SpinFreeMethod<double>::feed_rdm_2fderiv(info_, fockact_, nst);
+    }
 
     if (npass > 1)
       timer.tick_print("Fock-weighted 2RDM derivative");
@@ -68,29 +282,27 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
     const int icomm = mpi__->rank() / nproc;
     mpi__->split(ncomm);
 
-    for (int ipass = 0; ipass != npass; ++ipass) {
+    for (size_t ipass = 0; ipass != npass; ++ipass) {
       if (ipass % ncomm == icomm && ncomm != icomm) {
         const size_t ioffset = ipass * nsize;
-        const size_t isize = (ipass != (npass - 1)) ? nsize : ndet - ioffset;
-        tie(rdm0deriv_, rdm1deriv_, rdm2deriv_, rdm3fderiv_)
-          = SpinFreeMethod<double>::feed_rdm_deriv(info_, fockact_, nst, ioffset, isize, rdm2fderiv_);
-        for (int mst = 0; mst != nstates; ++mst) {
-          den0cirdmt = den0cirdm->at(nst, mst);
-          den1cirdmt = den1cirdm->at(nst, mst);
-          den2cirdmt = den2cirdm->at(nst, mst);
-          den3cirdmt = den3cirdm->at(nst, mst);
-          den4cirdmt = den4cirdm->at(nst, mst);
-          if (info_->shift_imag() && info_->shift() != 0.0) {
-            if (!info_->sssr() || nst == mst) {
-              *(den1cirdmt) += *(etensor1_->at(nst, mst));
-              *(den2cirdmt) += *(etensor2_->at(nst, mst));
-              *(den3cirdmt) += *(etensor3_->at(nst, mst));
-              *(den4cirdmt) += *(etensor4_->at(nst, mst));
-            }
-          }
+        if (ioffset >= ndet) continue;
+        const size_t isize = std::min(nsize, ndet-ioffset);
+        if (weights) {
+          contract_ci_chunk(ioffset, isize, factor, *info_->ref()->civectors()->data(nst),
+                            *d1, *rdm2fderiv_, *fockact_, *weights, *ci_deriv_, fold_fock);
+        } else {
+          tie(rdm0deriv_, rdm1deriv_, rdm2deriv_, rdm3fderiv_)
+            = SpinFreeMethod<double>::feed_rdm_deriv(info_, fockact_, nst, ioffset, isize, rdm2fderiv_);
+          for (int mst = 0; mst != nstates; ++mst) {
+            den0cirdmt = den0cirdm->at(nst, mst);
+            den1cirdmt = den1cirdm->at(nst, mst);
+            den2cirdmt = den2cirdm->at(nst, mst);
+            den3cirdmt = den3cirdm->at(nst, mst);
+            den4cirdmt = den4cirdm->at(nst, mst);
 
-          shared_ptr<VectorB> bdata = contract_rdm_deriv(info_->ciwfn(), ioffset, isize, fockact_);
-          blas::ax_plus_y_n(factor, bdata->data(), ndet, ci_deriv_->data(mst)->data());
+            shared_ptr<VectorB> bdata = contract_rdm_deriv(info_->ciwfn(), ioffset, isize, fockact_);
+            blas::ax_plus_y_n(factor, bdata->data(), ndet, ci_deriv_->data(mst)->data());
+          }
         }
 
         if (npass > 1) {
@@ -105,6 +317,24 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
   if (npass > 1)
     for (int mst = 0; mst != nstates; ++mst)
       mpi__->allreduce(ci_deriv_->data(mst)->data(), ndet);
+  if (csf_check) {
+    double max_abs=0, max_scaled=0;
+    for (int s=0; s<nstates; ++s) {
+      double dn=0, norm=0;
+      for (size_t r=0; r<ndet; ++r) {
+        const double d=ci_deriv_->data(s)->data()[r], c=csf_check->data(s)->data()[r];
+        if (!std::isfinite(d) || !std::isfinite(c)) throw std::runtime_error("nonfinite CI derivative");
+        const double error=c-d;
+        dn+=error*error;
+        norm+=d*d;
+        max_abs=std::max(max_abs,std::abs(error));
+      }
+      max_scaled=std::max(max_scaled,std::sqrt(dn)/std::max(1.0,std::sqrt(norm)));
+    }
+    std::fprintf(stdout,"CI CSF gradient check: max_abs=%.12e max_scaled_norm=%.12e\n",max_abs,max_scaled);
+    if (!(max_scaled<=2.0e-8)) throw std::runtime_error("CSF CI derivative differs from determinant reference");
+  }
+
 }
 
 
@@ -227,6 +457,13 @@ tuple<shared_ptr<Vec<double>>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared
                                        io3 + i3.offset() - off3, io4 + i4.offset() - off4, io5 + i5.offset() - off5));
                     }
           den4cirdm->emplace(nst, mst, d4);
+        }
+        // All determinant batches contract the same density for this reference pair.
+        if (info_->shift_imag() && info_->shift() != 0.0 && (!info_->sssr() || nst == mst)) {
+          *den1cirdm->at(nst, mst) += *etensor1_->at(nst, mst);
+          *den2cirdm->at(nst, mst) += *etensor2_->at(nst, mst);
+          *den3cirdm->at(nst, mst) += *etensor3_->at(nst, mst);
+          *den4cirdm->at(nst, mst) += *etensor4_->at(nst, mst);
         }
     }
   }

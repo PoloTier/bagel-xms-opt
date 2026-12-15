@@ -33,11 +33,34 @@
 
 namespace bagel {
 
+// Per Hamiltonian application statistics accumulated locally by the Z solve.
+struct KHActionProfile {
+  bool timed = false;
+  size_t builds = 0, uses = 0;
+  double forward = 0.0, gemm = 0.0, scatter = 0.0, one_electron = 0.0;
+};
+
+// The native pair columns belong to one fixed CI vector and its determinant ordering.
+class KHReferenceExcitations {
+  friend class KnowlesHandy;
+  std::shared_ptr<const Dvec> reference_;
+  std::vector<std::shared_ptr<Dvec>> pairs_;
+  size_t bytes_ = 0;
+
+  public:
+    size_t bytes() const { return bytes_; }
+    size_t states() const { return pairs_.size(); }
+};
+
 class KnowlesHandy : public FCI {
 
   protected:
     // denominator
     void const_denom() override;
+
+    void sigma_root(std::shared_ptr<const Civec> ci, std::shared_ptr<Civec> sigma,
+                    std::shared_ptr<const MOFile> jop, const double* packed, std::shared_ptr<Dvec> d,
+                    std::shared_ptr<Dvec> e, KHActionProfile* profile) const;
 
     // virtual application of Hamiltonian
     std::shared_ptr<Dvec> form_sigma(std::shared_ptr<const Dvec> c, std::shared_ptr<const MOFile> jop, const std::vector<int>& conv) const override;
@@ -76,6 +99,16 @@ class KnowlesHandy : public FCI {
         const int ncore = -1, const int nocc = -1, const int nstate = -1, const bool store = false);
 
     KnowlesHandy(std::shared_ptr<const CIWfn> ci, std::shared_ptr<const Reference> r);
+
+    KHReferenceExcitations cache_excitations(std::shared_ptr<const Dvec> reference) const;
+    std::shared_ptr<Dvec> form_sigma_cached(std::shared_ptr<const Dvec> c, std::shared_ptr<const MOFile> jop,
+                                const std::vector<int>& conv, const KHReferenceExcitations* fixed,
+                                KHActionProfile* profile) const;
+
+    // Add H|ci> using its preassembled native pair columns and caller-owned E workspace.
+    void add_sigma_from_pairs(std::shared_ptr<const Civec> ci, std::shared_ptr<Civec> sigma,
+                              std::shared_ptr<const MOFile> jop, const double* packed,
+                              std::shared_ptr<Dvec> e, KHActionProfile* profile) const;
 
     void update(std::shared_ptr<const Matrix>) override;
 };

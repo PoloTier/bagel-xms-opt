@@ -24,6 +24,11 @@
 
 
 #include <src/ci/fci/fci.h>
+#include <src/ci/fci/ci_deriv_pairs.h>
+#include <limits>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <src/wfn/rdm.h>
 #include <src/util/math/algo.h>
 #include <src/util/parallel/rmawindow.h>
@@ -319,4 +324,125 @@ tuple<shared_ptr<Matrix>,shared_ptr<Matrix>>
     }
 
   return make_tuple(ebra, fock_fbra);
+}
+
+namespace {
+
+// Add E_kl * input to the requested contiguous determinant slice. Alpha links
+// give contiguous beta strings. Only the two boundary rows need partial beta bounds.
+void add_excitation(const Determinants& det, const int k, const int l, size_t offset, size_t count,
+                    const double* input, double* out) {
+  const size_t lenb = det.lenb(), end = offset + count;
+  for (const auto& link : det.phia(k,l)) {
+    const size_t dest = size_t(link.source) * lenb;
+    const size_t src = size_t(link.target) * lenb;
+    const size_t first = max(dest, offset), last = min(dest + lenb, end);
+    for (size_t d = first; d < last; ++d)
+      out[d-offset] += link.sign * input[src + (d-dest)];
+  }
+  const auto& links = det.phib(k,l);
+  for (size_t ia = offset/lenb; ia < (end+lenb-1)/lenb; ++ia) {
+    const size_t base = ia*lenb;
+    if (base >= offset && base+lenb <= end) {
+      double* dest = out + (base-offset);
+      for (const auto& link : links) dest[link.source] += link.sign * input[base+link.target];
+    } else {
+      for (const auto& link : links) {
+        const size_t d = base + link.source;
+        if (d >= offset && d < end) out[d-offset] += link.sign * input[base+link.target];
+      }
+    }
+  }
+}
+
+} // namespace
+
+void bagel::ci_deriv::project_columns(size_t rows, size_t cols, const double* matrix, size_t leading,
+                                      const double* coeff, bool accumulate, double* out) {
+  if (!rows) return;
+  const size_t blas_limit = std::numeric_limits<int>::max();
+  if (cols && rows <= blas_limit && cols <= blas_limit && leading <= blas_limit) {
+    dgemv_("N", rows, cols, 1.0, matrix, leading, coeff, 1, accumulate ? 1.0 : 0.0, out, 1);
+  } else {
+    // LP64 BLAS cannot represent this leading dimension, even for a short slice.
+    if (!accumulate) std::fill_n(out, rows, 0.0);
+    for (size_t j = 0; j < cols; ++j) {
+      const double* col = matrix + j*leading;
+      for (size_t i = 0; i < rows; ++i) out[i] += col[i]*coeff[j];
+    }
+  }
+}
+
+std::shared_ptr<Matrix> bagel::ci_deriv::fock_projection(const Dvec& d1, const Matrix& fock) {
+  const auto& det = *d1.det();
+  const int n = det.norb(), npair = n*n;
+  const size_t ndet = det.size();
+  // D2_(kl,ij) = E_kl D1_ij - delta_(i,l) D1_kj. Pair exchange lets us
+  // apply E_kl directly to sum_ij F_ij D1_ij, with only one vector of scratch.
+  auto weighted = make_shared<VectorB>(ndet);
+  project_columns(ndet, npair, d1.data(), ndet, fock.data(), false, weighted->data());
+  auto result = make_shared<Matrix>(ndet, npair);
+  const int ranks = mpi__->size(), rank = mpi__->rank();
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(static) if (!omp_in_parallel() && ndet*npair >= 16384)
+#endif
+  for (int p = rank; p < npair; p += ranks) {
+    const int k = p % n, l = p / n;
+    double* dest = result->element_ptr(0, p);
+    add_excitation(det, k, l, 0, ndet, weighted->data(), dest);
+    for (int j = 0; j < n; ++j) {
+      const double w = fock.element(l,j);
+      const double* src = d1.data() + size_t(k+j*n)*ndet;
+      for (size_t d = 0; d < ndet; ++d) dest[d] -= w*src[d];
+    }
+  }
+  if (ranks > 1) result->allreduce();
+  return result;
+}
+
+pair<shared_ptr<Matrix>, shared_ptr<Matrix>>
+bagel::ci_deriv::packed_derivatives(const Dvec& d1, size_t offset, size_t count, const Matrix& d2f, const Matrix& fock) {
+  return packed_derivatives(d1, offset, count, d2f, fock, false);
+}
+
+pair<shared_ptr<Matrix>, shared_ptr<Matrix>>
+bagel::ci_deriv::packed_derivatives(const Dvec& d1, size_t offset, size_t count, const Matrix& d2f, const Matrix& fock, bool fold_fock) {
+  const auto& det = *d1.det();
+  const size_t ndet = det.size();
+  const int n = det.norb(), p = n*n, ntri = p*(p+1)/2;
+  auto d2 = make_shared<Matrix>(count, ntri);
+  auto d3f = make_shared<Matrix>(count, ntri);
+  const int rank = mpi__->rank(), ranks = mpi__->size();
+
+  // The next Fock correction needs D2 columns owned by other ranks, hence
+  // the reduction between the two stages when a determinant pass is shared.
+  for (int stage = 0; stage < 2; ++stage) {
+    const double* input = stage ? d2f.data() : d1.data();
+    Matrix& output = stage ? *d3f : *d2;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic,1) if (!omp_in_parallel() && count*ntri >= 16384)
+#endif
+    for (int ij = 0; ij < p; ++ij) {
+      const int i = ij%n, j = ij/n;
+      const double* src = input + ij*ndet;
+      for (int kl = ij+rank; kl < p; kl += ranks) {
+        const int k = kl%n, l = kl/n;
+        double* dest = output.element_ptr(0, pair_row(ij,p) + (kl-ij));
+        add_excitation(det, k, l, offset, count, src, dest);
+        if (i == l) {
+          const double* correction = input + (k+j*n)*ndet + offset;
+          for (size_t d = 0; d < count; ++d) dest[d] -= correction[d];
+        }
+        if (stage && !fold_fock) {
+          for (int m = 0; m < n; ++m) {
+            const double w = fock.element(l,m);
+            const double* correction = d2->element_ptr(0, column(ij, k+m*n, p));
+            for (size_t d = 0; d < count; ++d) dest[d] -= w*correction[d];
+          }
+        }
+      }
+    }
+    if (ranks > 1) output.allreduce();
+  }
+  return {d2, d3f};
 }

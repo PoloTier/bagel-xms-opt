@@ -46,6 +46,8 @@ namespace MSCASPT2 { class MSCASPT2; }
 
 namespace CASPT2{
 
+class ResidualGammaCache;
+
 class CASPT2 : public SpinFreeMethod<double> {
   friend class SPCASPT2::SPCASPT2;
   friend class MSCASPT2::MSCASPT2;
@@ -142,6 +144,7 @@ class CASPT2 : public SpinFreeMethod<double> {
     std::shared_ptr<FutureTensor> Gamma152_();
 
     std::shared_ptr<Queue> make_residualq(const bool reset = true, const bool diagonal = true);
+    std::shared_ptr<Queue> make_residualq(bool reset, bool diagonal, ResidualGammaCache* cache);
     std::shared_ptr<Queue> make_sourceq(const bool reset = true, const bool diagonal = true);
     std::shared_ptr<Queue> make_normq(const bool reset = true, const bool diagonal = true);
     std::shared_ptr<Queue> make_density1q(const bool reset = true, const bool diagonal = true);

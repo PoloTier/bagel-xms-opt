@@ -151,6 +151,7 @@ class MSCASPT2 {
     std::shared_ptr<FutureTensor> Gamma51_();
 
     std::shared_ptr<Queue> make_densityq(const bool reset = true, const bool diagonal = true);
+    std::shared_ptr<Queue> make_densityq_direct4(bool reset, bool diagonal, std::shared_ptr<RDM<3>> weight);
     std::shared_ptr<Queue> make_density1q(const bool reset = true, const bool diagonal = true);
     std::shared_ptr<Queue> make_density2q(const bool reset = true, const bool diagonal = true);
     std::shared_ptr<Queue> make_deciq(const bool reset = true, const bool diagonal = true);
@@ -164,9 +165,9 @@ class MSCASPT2 {
     void add_total(double factor);
     void do_rdm_deriv(double factor);
 
-    std::tuple<std::shared_ptr<RDM<1>>,std::shared_ptr<RDM<2>>,std::shared_ptr<RDM<3>>,std::shared_ptr<RDM<4>>> feed_rdm(const int ist, const int jst) const;
+    std::tuple<std::shared_ptr<RDM<1>>,std::shared_ptr<RDM<2>>,std::shared_ptr<RDM<3>>,std::shared_ptr<RDM<4>>> feed_rdm(const int ist, const int jst, const bool with_four = true) const;
     std::tuple<std::shared_ptr<Matrix>,std::shared_ptr<VecRDM<1>>,std::shared_ptr<VecRDM<2>>,std::shared_ptr<VecRDM<3>>,std::shared_ptr<VecRDM<3>>,std::vector<double>>
-      make_d2_imag() const;
+      make_d2_imag(std::vector<std::shared_ptr<RDM<3>>>* direct4_weights = nullptr) const;
 
     // same function as that implemented in SpinFreeMethod
     void set_rdm(const int ist, const int jst) {

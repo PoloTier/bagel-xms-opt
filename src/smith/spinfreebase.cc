@@ -27,9 +27,15 @@
 
 #include <algorithm>
 #include <numeric>
+#include <cmath>
+#include <cstdlib>
+#include <iomanip>
+#include <limits>
 #include <src/smith/extrap.h>
 #include <src/smith/moint.h>
 #include <src/smith/spinfreebase.h>
+#include <src/smith/caspt2/direct_rdm4.h>
+#include <src/smith/rdm_bra_plan.h>
 #include <src/smith/smith_util.h>
 #include <src/mat1e/cap.h>
 
@@ -270,6 +276,33 @@ void SpinFreeMethod<complex<double>>::reference_prop() const {
 }
 
 
+namespace {
+
+int rdm_bra_width(int nstates, size_t ndet, int nact) {
+  const double p = static_cast<double>(nact) * nact;
+  const double q = p * (p + 1) / 2;
+  // Per rank: shared D_bra, per-ket CI/F vectors, two Grams and returned RDMs.
+  // The FCI kernel schedules up to 192 MiB more for the transient E/RHS panel.
+  const double mib = 1024.0 * 1024.0;
+  const double available = (512.0 - 192.0) * mib - sizeof(double) * ndet * p;
+  const double per_ket = sizeof(double) * (ndet + 2*q*p + 2*p*p*p + p + p*p);
+  const double blas_width = numeric_limits<int>::max() / (2 * p);
+  int width = static_cast<int>(max(1.0, min<double>(nstates, min(blas_width, available / per_ket))));
+  if (const char* env = getenv("BAGEL_RDM_BRA_MAX_KETS")) {
+    const string value(env);
+    if (value.empty() || value.find_first_not_of("0123456789") != string::npos)
+      throw runtime_error("BAGEL_RDM_BRA_MAX_KETS must be a positive integer");
+    const int limit = stoi(value);
+    if (limit < 1)
+      throw runtime_error("BAGEL_RDM_BRA_MAX_KETS must be a positive integer");
+    width = min(width, limit);
+  }
+  return width;
+}
+
+}
+
+
 template<>
 void SpinFreeMethod<double>::feed_rdm_denom() {
   const int nclo = info_->nclosed();
@@ -279,9 +312,14 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
   rdm2all_ = make_shared<Vec<Tensor_<double>>>();
   rdm3all_ = make_shared<Vec<Tensor_<double>>>();
   rdm4fall_ = make_shared<Vec<Tensor_<double>>>();
+  const bool direct4 = caspt2_direct_rdm4(*info_);
+  const bool build_full_diagonal = info_->rdm4_eval() && !direct4;
   if (info_->rdm4_eval()) {
     rdm4all_ = make_shared<Vec<Tensor_<double>>>();
-    cout << "    * Calculating and saving rdm4" << endl << endl;
+    if (direct4)
+      cout << "    * SS-SR direct fourth-order density: weighted RDMs for all reference pairs" << endl << endl;
+    else
+      cout << "    * Calculating and saving rdm4" << endl << endl;
   } else {
     cout << "    * Calculating and saving rdm4f" << endl << endl;
   }
@@ -328,47 +366,116 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
     rdm3all_->emplace(bra, ket, rdm3t);
     rdm4fall_->emplace(bra, ket, rdm4ft);
     if (info_->rdm4_eval()) {
-      auto rdm4t = fill_block<8,double>(rdm4, vector<int>(8,nclo), vector<IndexRange>(8,active_));
+      // smith_accel: a null entry marks a pair whose full rdm4 is never read (see offdiag_rdm4 below);
+      // set_rdm() then sets rdm4_ to null, so an unexpected consumer fails loudly.
+      shared_ptr<Tensor_<double>> rdm4t;
+      if (rdm4)
+        rdm4t = fill_block<8,double>(rdm4, vector<int>(8,nclo), vector<IndexRange>(8,active_));
       rdm4all_->emplace(bra, ket, rdm4t);
     }
   };
 
-  for (int ist = 0; ist != nstates; ++ist) {       // ket
-    for (int jst = 0; jst <= ist; ++jst) {          // bra (lower triangle only)
+  // smith_accel: with SS-SR the full rank-8 rdm4 is consumed only for bra == ket (the four rdm4 Gammas
+  // live in densityq, which runs with jst == ist == istate; make_d2_imag feeds is == js), while
+  // off-diagonal pairs still need rdm1-3 and the Fock-contracted rdm4f (source terms, MS Heff,
+  // density1q/density2q).  rdm34f() provides those without forming rdm4 -- the CASPT2 energy path.
+  // BAGEL_SSSR_OFFDIAG_RDM4 = f (default) | full (legacy: rdm4 for every pair) | check (both; compare
+  // rdm3/rdm4f of the two routes and keep the legacy values).
+  const char* offdiag_env = getenv("BAGEL_SSSR_OFFDIAG_RDM4");
+  const string offdiag_mode = offdiag_env ? offdiag_env : "f";
+  if (offdiag_mode != "f" && offdiag_mode != "full" && offdiag_mode != "check")
+    throw runtime_error("BAGEL_SSSR_OFFDIAG_RDM4 must be f, full or check");
+  const bool skip_offdiag_rdm4 = build_full_diagonal && info_->sssr() && offdiag_mode != "full";
+  if (skip_offdiag_rdm4)
+    cout << "    * SS-SR: full rdm4 only for diagonal state pairs (off-diagonal pairs via rdm34f"
+         << (offdiag_mode == "check" ? ", checked against rdm34" : "") << ")" << endl << endl;
 
-      shared_ptr<const RDM<1>> rdm1;
-      shared_ptr<const RDM<2>> rdm2;
-      shared_ptr<const RDM<3>> rdm3;
-      shared_ptr<RDM<3>> rdm4f;
-      shared_ptr<const RDM<4>> rdm4;
-
-      tie(rdm1, rdm2) = info_->rdm12(jst, ist);
-      // CASPT2 energy needs only rdm4f. Others (including caspt2 grad) req rdm4
-      if (info_->rdm4_eval()) {
-        tie(rdm3, rdm4) = info_->rdm34(jst, ist);
-        rdm4f = info_->rdm4f_contract(rdm3, rdm4, fockact_);
-      } else {
-        tie(rdm3, rdm4f) = info_->rdm34f(jst, ist, fockact_);
-      }
-
-      // derive and store the bra-ket partner (ist,jst) BEFORE rdm4f is scaled in place
-      if (jst != ist) {
-        auto p1 = rdm1->clone();  sort_indices<1,0,0,1,1,1>            (rdm1->data(),  p1->data(),  nact, nact);
-        auto p2 = rdm2->clone();  sort_indices<1,0,3,2,0,1,1,1>        (rdm2->data(),  p2->data(),  nact, nact, nact, nact);
-        auto p3 = rdm3->clone();  sort_indices<1,0,3,2,5,4,0,1,1,1>    (rdm3->data(),  p3->data(),  nact, nact, nact, nact, nact, nact);
-        auto p4f = rdm4f->clone(); sort_indices<1,0,3,2,5,4,0,1,1,1>   (rdm4f->data(), p4f->data(), nact, nact, nact, nact, nact, nact);
-        shared_ptr<const RDM<4>> p4;
-        if (info_->rdm4_eval()) {
-          auto p4m = rdm4->clone();
-          sort_indices<1,0,3,2,5,4,7,6,0,1,1,1>(rdm4->data(), p4m->data(), nact, nact, nact, nact, nact, nact, nact, nact);
-          p4 = p4m;
-        }
-        store_rdms(ist, jst, p1, p2, p3, p4f, p4);
-      }
-      // store the directly-computed (jst,ist) pair (this scales rdm4f in place)
-      store_rdms(jst, ist, rdm1, rdm2, rdm3, rdm4f, rdm4);
+  auto store_pair = [&](int bra, int ket, const RealTransitionRDM& rdm) {
+    // store_rdms scales four_f in place, so build its Hermitian partner first.
+    if (bra != ket) {
+#include "rdm_pair_adjoint.inc"
     }
+    store_rdms(bra, ket, rdm.one, rdm.two, rdm.three, rdm.four_f, rdm.four);
+  };
+
+  size_t scalar_weighted_calls = 0;
+  auto scalar_pair = [&](int bra, int ket) {
+    RealTransitionRDM rdm;
+    tie(rdm.one, rdm.two) = info_->rdm12(bra, ket);
+    if (build_full_diagonal && !(skip_offdiag_rdm4 && bra != ket)) {
+      tie(rdm.three, rdm.four) = info_->rdm34(bra, ket);
+      rdm.four_f = info_->rdm4f_contract(rdm.three, rdm.four, fockact_);
+    } else {
+      ++scalar_weighted_calls;
+      tie(rdm.three, rdm.four_f) = info_->rdm34f(bra, ket, fockact_);
+      if (skip_offdiag_rdm4 && offdiag_mode == "check") {
+        shared_ptr<const RDM<3>> rdm3_full;
+        shared_ptr<const RDM<4>> rdm4_full;
+        tie(rdm3_full, rdm4_full) = info_->rdm34(bra, ket);
+        shared_ptr<RDM<3>> rdm4f_full = info_->rdm4f_contract(rdm3_full, rdm4_full, fockact_);
+        double d3 = 0.0, d4f = 0.0, r3 = 0.0, r4f = 0.0;
+        for (size_t i = 0; i != rdm.three->size(); ++i) {
+          d3 = max(d3, fabs(rdm.three->data()[i] - rdm3_full->data()[i]));
+          r3 = max(r3, fabs(rdm3_full->data()[i]));
+          d4f = max(d4f, fabs(rdm.four_f->data()[i] - rdm4f_full->data()[i]));
+          r4f = max(r4f, fabs(rdm4f_full->data()[i]));
+        }
+        cout << "    * rdm34f vs rdm34 (" << bra << "," << ket << "): max|d rdm3| " << scientific << setprecision(3) << d3
+             << " (" << r3 << ")  max|d rdm4f| " << d4f << " (" << r4f << ")" << defaultfloat << endl;
+        rdm.three = rdm3_full;      // check mode keeps the legacy values
+        rdm.four_f = rdm4f_full;
+      }
+    }
+    store_pair(bra, ket, rdm);
+  };
+
+  const char* batch_env = getenv("BAGEL_RDM_BRA_BATCH");
+  const string batch_mode = batch_env ? batch_env : "0";
+  if (batch_mode != "0" && batch_mode != "1")
+    throw runtime_error("BAGEL_RDM_BRA_BATCH must be 0 or 1");
+  const double orbital_pairs = static_cast<double>(nact) * nact;
+  const bool panel_fits_blas = nact > 0 && orbital_pairs * (orbital_pairs + 1) / 2 <= numeric_limits<int>::max();
+  const bool eligible = nstates > 1 && panel_fits_blas && info_->sssr() && info_->do_ms() && info_->method() == "caspt2"
+                     && info_->external_rdm().empty() && offdiag_mode == "f";
+  const bool batch = batch_mode == "1" && eligible;
+  size_t bra_groups = 0, batches = 0, local_slabs = 0, global_slabs = 0;
+  int width = 0;
+  if (batch) {
+    width = rdm_bra_width(nstates, info_->ciwfn()->det()->size(), nact);
+    int previous_bra = -1;
+    auto full = [&](int state) {
+      store_pair(state, state, full_diagonal_rdm(*info_, state, fockact_));
+    };
+    auto weighted = [&](int bra, const vector<int>& kets) {
+      size_t slabs = 0;
+      auto rdms = weighted_rdm_bra_batch(*info_, bra, kets, fockact_, slabs);
+      for (size_t i = 0; i != kets.size(); ++i)
+        store_pair(bra, kets[i], rdms[i]);
+      local_slabs += slabs;
+      ++batches;
+      if (bra != previous_bra)
+        ++bra_groups;
+      previous_bra = bra;
+    };
+    for_each_rdm_bra_batch(nstates, build_full_diagonal, width, full, weighted);
+    vector<size_t> rank_slabs(mpi__->size());
+    mpi__->allgather(&local_slabs, 1, rank_slabs.data(), 1);
+    global_slabs = accumulate(rank_slabs.begin(), rank_slabs.end(), size_t(0));
+  } else {
+    for (int ket = 0; ket != nstates; ++ket)
+      for (int bra = 0; bra <= ket; ++bra)
+        scalar_pair(bra, ket);
   }
+  const size_t full_diagonals = build_full_diagonal ? nstates : 0;
+  const size_t pairs = static_cast<size_t>(nstates) * (static_cast<size_t>(nstates) + 1) / 2;
+  cout << "    * RDM bra batch: mode=" << (batch ? "shared" : "pair")
+       << " eligible_pairs=" << (eligible ? pairs - full_diagonals : 0)
+       << " bra_groups=" << bra_groups << " batch_calls=" << batches << " max_kets=" << width
+       << " full_diagonals=" << full_diagonals << " scalar_weighted_calls=" << scalar_weighted_calls;
+  if (batch)
+    cout << " local_ebra_slabs=" << local_slabs << " global_ebra_slabs=" << global_slabs;
+  cout << endl;
+
   denom->compute();
   denom_ = denom;
 }

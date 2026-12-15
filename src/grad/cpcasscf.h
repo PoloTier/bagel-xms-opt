@@ -37,6 +37,39 @@
 
 namespace bagel {
 
+struct ZKHContext;
+class NativeZAction;
+
+struct ZTrialProfile {
+  bool timed = false;
+  size_t ordered_roots = 0, packed_roots = 0;
+  double ordered = 0.0, project = 0.0, apply = 0.0;
+  KHActionProfile kh;
+};
+
+// Transition densities needed by the orbital response, with the final orbital pair symmetrized.
+class ZResponseDensity {
+  private:
+    std::shared_ptr<const Dvec> reference_;
+    std::shared_ptr<const Determinants> det_;
+    std::vector<double> weights_;
+    std::vector<std::shared_ptr<const Matrix>> reference_pairs_;
+    std::tuple<std::shared_ptr<RDM<1>>,std::shared_ptr<RDM<2>>> compute_impl(
+        const Dvec& trial, const KnowlesHandy* kh, std::shared_ptr<const MOFile> jop,
+        Dvec* sigma, ZTrialProfile* profile) const;
+
+  public:
+    ZResponseDensity(std::shared_ptr<const Dvec> reference, std::shared_ptr<const Determinants> det,
+                     const std::vector<double>& weights);
+    std::tuple<std::shared_ptr<RDM<1>>,std::shared_ptr<RDM<2>>> compute(const Dvec& trial) const;
+    bool supports_trial_sigma(const Dvec& trial) const;
+    std::tuple<std::shared_ptr<RDM<1>>,std::shared_ptr<RDM<2>>> compute_profiled(
+        const Dvec& trial, ZTrialProfile& profile) const;
+    std::tuple<std::shared_ptr<RDM<1>>,std::shared_ptr<RDM<2>>> compute_with_trial_sigma(
+        const Dvec& trial, const KnowlesHandy& kh, std::shared_ptr<const MOFile> jop,
+        Dvec& sigma, ZTrialProfile& profile) const;
+};
+
 class CPCASSCF {
   protected:
     std::shared_ptr<const PairFile<Matrix, Dvec>> grad_;
@@ -60,9 +93,21 @@ class CPCASSCF {
 
     std::shared_ptr<PairFile<Matrix,Dvec>> form_sigma(std::shared_ptr<const PairFile<Matrix,Dvec>> z, std::shared_ptr<const DFFullDist>,
                                                       std::shared_ptr<const Determinants> det, std::shared_ptr<const Matrix>,
-                                                      const bool antisym, const double lambda) const;
+                                                      const bool antisym, const double lambda, const ZResponseDensity* response) const;
+    std::shared_ptr<PairFile<Matrix,Dvec>> form_z_sigma(std::shared_ptr<const PairFile<Matrix,Dvec>> z, std::shared_ptr<const DFFullDist>,
+                                                      std::shared_ptr<const Determinants> det, std::shared_ptr<const Matrix>,
+                                                      bool antisym, double lambda, const ZResponseDensity* response, ZKHContext* kh) const;
 
-    std::shared_ptr<Matrix> compute_amat(std::shared_ptr<const Dvec> z1, std::shared_ptr<const Dvec> c1, std::shared_ptr<const Determinants>) const;
+    // Common density-fitted orbital action; returns the induced active-space Hamiltonian.
+    std::shared_ptr<Htilde> complete_orbital_sigma(const std::shared_ptr<const Matrix>& z0,
+        const std::shared_ptr<const DFFullDist>& fullb, const std::shared_ptr<const Matrix>& cinv,
+        bool antisym, const std::shared_ptr<Matrix>& sigmaorb) const;
+    std::shared_ptr<PairFile<Matrix,Matrix>> form_native_z_sigma(std::shared_ptr<const PairFile<Matrix,Matrix>> trial,
+        std::shared_ptr<const DFFullDist> fullb, std::shared_ptr<const Matrix> cinv,
+        bool antisym, double lambda, NativeZAction& action) const;
+    std::shared_ptr<Matrix> compute_amat(std::shared_ptr<const Dvec> z1, std::shared_ptr<const Dvec> c1, std::shared_ptr<const Determinants>,
+                                         const ZResponseDensity* response) const;
+    std::shared_ptr<Matrix> compute_amat_from_rdms(std::shared_ptr<RDM<1>> one, std::shared_ptr<RDM<2>> two) const;
     std::tuple<std::shared_ptr<Matrix>,std::shared_ptr<Matrix>,std::shared_ptr<Matrix>> compute_orb_denom_and_fock() const;
 
   public:

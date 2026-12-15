@@ -24,67 +24,96 @@
 
 #include <src/ci/fci/knowles.h>
 
-// toggle for timing print out.
-static const bool tprint = false;
-
 BOOST_CLASS_EXPORT_IMPLEMENT(bagel::KnowlesHandy)
 
 using namespace std;
 using namespace bagel;
 
-shared_ptr<Dvec> KnowlesHandy::form_sigma(shared_ptr<const Dvec> ccvec, shared_ptr<const MOFile> jop,
-                     const vector<int>& conv) const { // d and e are scratch area for D and E intermediates
+namespace {
+void contract_pairs(const double* packed, Dvec& output, const MOFile& jop) {
+  const int rows = output.lena()*output.lenb(), pairs = output.ij();
+  dgemm_("n", "n", rows, pairs, pairs, 0.5, packed, rows, jop.mo2e_ptr(), pairs, 0.0, output.data(), rows);
+}
+}
 
+KHReferenceExcitations KnowlesHandy::cache_excitations(shared_ptr<const Dvec> reference) const {
+  KHReferenceExcitations out;
+  out.reference_ = reference;
+  const int ij = norb_*(norb_+1)/2;
+  if (reference->det()->norb() != norb_)
+    throw invalid_argument("KH reference excitation space does not match the active orbitals");
+  for (size_t state = 0; state < reference->ij(); ++state) {
+    // Dvec is zero-initialized. Match exactly the standard alpha/beta update order.
+    auto d = make_shared<Dvec>(reference->det(), ij);
+    sigma_2a1(reference->data(state), d);
+    sigma_2a2(reference->data(state), d);
+    out.bytes_ += d->size()*sizeof(double);
+    out.pairs_.push_back(std::move(d));
+  }
+  return out;
+}
+
+shared_ptr<Dvec> KnowlesHandy::form_sigma(shared_ptr<const Dvec> ccvec, shared_ptr<const MOFile> jop,
+                     const vector<int>& conv) const {
+  return form_sigma_cached(ccvec, jop, conv, nullptr, nullptr);
+}
+
+shared_ptr<Dvec> KnowlesHandy::form_sigma_cached(shared_ptr<const Dvec> ccvec, shared_ptr<const MOFile> jop,
+                     const vector<int>& conv, const KHReferenceExcitations* fixed, KHActionProfile* profile) const {
   const int ij = (norb_*(norb_+1))/2;
 
   const int nstate = ccvec->ij();
+  if (fixed && fixed->reference_.get() != ccvec.get())
+    throw invalid_argument("KH excitation cache belongs to a different reference CI vector");
   auto sigmavec = make_shared<Dvec>(ccvec->det(), nstate);
   sigmavec->zero();
 
   // we need two vectors for intermediate quantities
-  auto d = make_shared<Dvec>(ccvec->det(), ij);
+  auto d = fixed ? nullptr : make_shared<Dvec>(ccvec->det(), ij);
   auto e = make_shared<Dvec>(ccvec->det(), ij);
 
 
   for (int istate = 0; istate != nstate; ++istate) {
-    Timer pdebug(3);
     if (conv[istate]) continue;
-    shared_ptr<const Civec> cc = ccvec->data(istate);
-    shared_ptr<Civec> sigma = sigmavec->data(istate);
+    const double* packed = fixed ? fixed->pairs_[istate]->data() : nullptr;
+    sigma_root(ccvec->data(istate), sigmavec->data(istate), jop, packed, d, e, profile);
+  }
+  return sigmavec;
+}
 
-    // (task1) one-electron alpha: sigma(Psib, Psi'a) += sign h'(ij) C(Psib, Psia)
-    sigma_1(cc, sigma, jop);
-    pdebug.tick_print("task1");
+void KnowlesHandy::add_sigma_from_pairs(shared_ptr<const Civec> ci, shared_ptr<Civec> sigma,
+      shared_ptr<const MOFile> jop, const double* packed, shared_ptr<Dvec> e, KHActionProfile* profile) const {
+  if (!packed || !ci || !sigma || !jop || !e || sigma->data() == ci->data() || ci->det() != sigma->det() || e->det() != ci->det() || !ci->det()->compress()
+      || e->ij() != size_t(norb_)*(norb_+1)/2 || ci->det()->norb() != norb_)
+    throw invalid_argument("KH trial pair input is incompatible with the Hamiltonian action");
+  sigma_root(ci, sigma, jop, packed, nullptr, e, profile);
+}
 
-    // (task2) two electron contributions
+void KnowlesHandy::sigma_root(shared_ptr<const Civec> cc, shared_ptr<Civec> sigma,
+                              shared_ptr<const MOFile> jop, const double* packed, shared_ptr<Dvec> d,
+                              shared_ptr<Dvec> e, KHActionProfile* profile) const {
+  Timer timer(3);
+  const bool timed = profile && profile->timed;
+  sigma_1(cc, sigma, jop);
+  if (timed) profile->one_electron += timer.tick();
+  if (packed) {
+    if (profile) ++profile->uses;
+  } else {
     d->zero();
-
-    // step (c) (task2a-1) D(Phib, Phia, ij) += sign C(Psib, Phi'a)
     sigma_2a1(cc, d);
-    pdebug.tick_print("task2a-1");
-
-    // step (d) (task2a-2) D(Phib, Phia, ij) += sign C(Psib', Phia)
     sigma_2a2(cc, d);
-    pdebug.tick_print("task2a-2");
-
-    // step (e) (task2b) E(Phib, Phia, kl) = D(Psib, Phia, ij) (ij|kl)
-    sigma_2b(d, e, jop);
-    pdebug.tick_print("task2b");
-
-    // step (f) (task2c-1) sigma(Phib, Phia') += sign E(Psib, Phia, kl)
-    sigma_2c1(sigma, e);
-    pdebug.tick_print("task2c-1");
-
-    // step (g) (task2c-2) sigma(Phib', Phia) += sign E(Psib, Phia, kl)
-    sigma_2c2(sigma, e);
-    pdebug.tick_print("task2c-2");
-
-    // (task3) one-electron beta: sigma(Psib', Psia) += sign h'(ij) C(Psib, Psia)
-    sigma_3(cc, sigma, jop);
-    pdebug.tick_print("task3");
+    packed = d->data();
+    if (profile) ++profile->builds;
+    if (timed) profile->forward += timer.tick();
   }
 
-  return sigmavec;
+  contract_pairs(packed, *e, *jop);
+  if (timed) profile->gemm += timer.tick();
+  sigma_2c1(sigma, e);
+  sigma_2c2(sigma, e);
+  if (timed) profile->scatter += timer.tick();
+  sigma_3(cc, sigma, jop);
+  if (timed) profile->one_electron += timer.tick();
 }
 
 // The first two are a part of Base because they are needed in the RDM parts
@@ -179,11 +208,6 @@ void KnowlesHandy::sigma_3(shared_ptr<const Civec> cc, shared_ptr<Civec> sigma, 
 }
 
 void KnowlesHandy::sigma_2b(shared_ptr<Dvec> d, shared_ptr<Dvec> e, shared_ptr<const MOFile> jop) const {
-  const int la = d->lena();
-  const int lb = d->lenb();
-  const int ij = d->ij();
-  const int lenab = la*lb;
-  dgemm_("n", "n", lenab, ij, ij, 0.5, d->data(), lenab, jop->mo2e_ptr(), ij,
-                                  0.0, e->data(), lenab);
+  contract_pairs(d->data(), *e, *jop);
 }
 

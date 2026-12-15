@@ -101,6 +101,14 @@ class Tensor_ {
     void allocate();
     void fence() const { data_->fence(); }
 
+    const RMAWindow<DataType>& storage_window() const { return *data_; }
+    RMAWindow<DataType>& storage_window() { return *data_; }
+    bool same_storage_layout(const Tensor_& o) const {
+      return allocated_ && o.allocated_ && typeid(*data_) == typeid(Storage<DataType>)
+          && typeid(*o.data_) == typeid(Storage<DataType>) && range_ == o.range_ && sparse_ == o.sparse_
+          && data_->localsize() == o.data_->localsize();
+    }
+
     template<typename ...args>
     bool is_local(args&& ...p) const { return data_->is_local(std::forward<args>(p)...); }
     template<typename ...args>

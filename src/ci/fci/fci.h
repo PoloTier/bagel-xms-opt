@@ -103,6 +103,11 @@ class FCI : public FCI_base {
     // compute 3 and 4 RDMs
     std::tuple<std::shared_ptr<RDM<3>>, std::shared_ptr<RDM<4>>> rdm34(const int ist, const int jst) const override;
     std::tuple<std::shared_ptr<RDM<3>>, std::shared_ptr<RDM<3>>> rdm34f(const int ist, const int jst, std::shared_ptr<const Matrix> fock) const override;
+    // Call compute_rdm12(bra,ket) first. The output order is the ket order. Zero determinant_rows
+    // chooses a rank-distributed slab size. The optional counter reports the E slabs built on this rank.
+    std::vector<std::tuple<std::shared_ptr<RDM<3>>, std::shared_ptr<RDM<3>>>>
+      rdm34f_bra_batch(int bra, const std::vector<int>& kets, std::shared_ptr<const Matrix> fock,
+                       size_t determinant_rows = 0, size_t* local_ebra_slabs = nullptr) const;
     // compute "alpha" 1 and 2 RDMs <ia ja> and <ia ja, k, l>
     std::tuple<std::shared_ptr<RDM<1>>, std::shared_ptr<RDM<2>>> rdm12_alpha(const int ist, const int jst) const override;
     // compute "alpha" 3 and 4 RDMs <ia ja, k, l, m n>...

@@ -27,6 +27,8 @@
 
 #include <bagel_config.h>
 #include <complex>
+#include <functional>
+#include <vector>
 #include <memory>
 #ifdef HAVE_MPI_H
  #include <mpi.h>
@@ -86,6 +88,12 @@ class RMAWindow {
     DataType dot_product(std::shared_ptr<const RMAWindow<DataType>> o) const { return dot_product(*o); }
 
     const DataType* local_data() const { fence(); return win_base_; }
+
+    // Collective access to matching rank-local segments, including empty segments.
+    // The callback cannot retain the pointers past the end of this operation.
+    using LocalOperation = std::function<void(size_t, const std::vector<const DataType*>&, const std::vector<DataType*>&)>;
+    static void visit_local(const std::vector<const RMAWindow*>& inputs,
+                            const std::vector<RMAWindow*>& outputs, const LocalOperation& operation);
 
     // Blocking
     std::unique_ptr<DataType[]> rma_get(const size_t key) const;

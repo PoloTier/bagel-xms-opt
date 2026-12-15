@@ -24,6 +24,7 @@
 
 #include <bagel_config.h>
 
+#include <src/ci/fci/native_csf/native_context.h>
 #include <src/smith/smith.h>
 
 #ifdef COMPILE_SMITH
@@ -48,6 +49,24 @@ Smith::Smith(const shared_ptr<const PTree> idata, shared_ptr<const Geometry> g, 
     cout << "  === SMITH program ===" << endl << endl;
 
   // make a smith_info class
+  native_csf::Context context;
+  const bool native=native_csf::requested(idata_);
+  if (native) {
+    if (mpi__->size()!=1 || !ref_->nact() || !ref_->ciwfn() ||
+        ref_->ciwfn()->det()->nelea()!=ref_->ciwfn()->det()->neleb())
+      throw invalid_argument("ci_basis=csf requires a spatial singlet reference on one MPI rank");
+    context.table_path=idata_->get<string>("csf_table");
+  }
+  native_csf::TargetScope scope(native ? &context : native_csf::current());
+  if (native) {
+    const auto det=ref_->ciwfn()->det();
+    auto table=csf_rdm4::load(context.table_path.c_str(),det->norb(),det->nelea(),det->neleb(),det->size());
+    vector<double> compact;
+    const auto roots=ref_->ciwfn()->civectors();
+    for (int s=0;s<roots->ij();++s)
+      if (!(table->project(roots->data(s)->data(),compact)<=1.e-8))
+        throw invalid_argument("the CI reference contains a state outside the singlet CSF space");
+  }
   auto info = make_shared<const SMITH_Info<double>>(r, idata);
 
   if (idata->get<bool>("_grad", false) && !info->do_ms() && r->nstate() > 1)
@@ -100,6 +119,15 @@ Smith::Smith(const shared_ptr<const PTree> idata, shared_ptr<const Geometry> g, 
 
 void Smith::compute() {
 #ifdef COMPILE_SMITH
+  native_csf::Context context;
+  const bool native=native_csf::requested(idata_);
+  if (native) {
+    if (mpi__->size()!=1 || !ref_->nact() || !ref_->ciwfn() ||
+        ref_->ciwfn()->det()->nelea()!=ref_->ciwfn()->det()->neleb())
+      throw invalid_argument("ci_basis=csf requires a spatial singlet reference on one MPI rank");
+    context.table_path=idata_->get<string>("csf_table");
+  }
+  native_csf::TargetScope scope(native ? &context : native_csf::current());
   algo_->solve();
 #else
   throw logic_error("You must enable SMITH during compilation for this method to be available.");

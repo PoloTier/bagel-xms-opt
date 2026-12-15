@@ -225,6 +225,37 @@ DataType RMAWindow<DataType>::dot_product(const RMAWindow<DataType>& o) const {
 
 
 template<typename DataType>
+void RMAWindow<DataType>::visit_local(const vector<const RMAWindow*>& inputs, const vector<RMAWindow*>& outputs,
+                                     const LocalOperation& operation) {
+  assert(!inputs.empty());
+  const size_t size = inputs.front()->localsize();
+  vector<const DataType*> read;
+  vector<DataType*> write;
+  for (const auto* w : inputs) {
+    assert(w->initialized_ && w->localsize() == size);
+    read.push_back(w->win_base_);
+#ifdef HAVE_MPI_H
+    MPI_Win_flush_all(w->win_);
+#endif
+  }
+  for (auto* w : outputs) {
+    assert(w->initialized_ && w->localsize() == size);
+    write.push_back(w->win_base_);
+#ifdef HAVE_MPI_H
+    MPI_Win_flush_all(w->win_);
+#endif
+  }
+  // All origins finish pending RMA before any target accesses its private copy.
+  mpi__->barrier();
+  for (const auto* w : inputs) w->fence_local();
+  for (const auto* w : outputs) w->fence_local();
+  operation(size, read, write);
+  for (const auto* w : outputs) w->fence_local();
+  mpi__->barrier();
+}
+
+
+template<typename DataType>
 unique_ptr<DataType[]> RMAWindow<DataType>::rma_get(const size_t key) const {
   assert(initialized_);
   size_t rank, off, size;
