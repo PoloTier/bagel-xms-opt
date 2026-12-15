@@ -1,0 +1,22 @@
+{ "bagel" : [
+
+{
+  "title" : "molecule",
+  "basis" : "tzvpp",
+  "df_basis" : "tzvpp-jkfit",
+  "angstrom" : false,
+  "geometry" : [
+    { "atom" : "Li",  "xyz" : [   -0.000000,     -0.000000,      2.720616]},
+    { "atom" : "H",  "xyz"  : [   -0.000000,     -0.000000,      0.305956]}
+  ]
+},
+
+{
+  "title"  : "casscf",
+  "nstate" : 1,
+  "nopen"  : 0,
+  "nact"   : 2,
+  "nclosed" : 1
+}
+
+]}

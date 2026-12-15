@@ -1,0 +1,10 @@
+{ "bagel" : [
+
+{
+  "title" : "molecule",
+  "basis" : "molden",
+  "df_basis" : "svp-jkfit",
+  "molden_file" : "hf_write_mol_sph.molden"
+}
+
+]}

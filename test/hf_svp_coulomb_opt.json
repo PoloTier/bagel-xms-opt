@@ -1,0 +1,22 @@
+{ "bagel" : [
+
+{
+  "title" : "molecule",
+  "basis" : "svp",
+  "df_basis" : "cc-pvdz",
+  "angstrom" : false,
+  "geometry" : [
+    { "atom" : "F",  "xyz" : [   -0.000000,     -0.000000,      0.187040]},
+    { "atom" : "H",  "xyz" : [   -0.000000,     -0.000000,     -1.532091]}
+  ]
+},
+
+{
+  "title" : "optimize",
+  "method" : [
+    { "title" : "hf" },
+    { "title" : "dhf" }
+  ]
+}
+
+]}

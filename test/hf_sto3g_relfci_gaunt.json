@@ -1,0 +1,28 @@
+{ "bagel" : [
+
+{
+  "title" : "molecule",
+  "basis" : "sto-3g",
+  "df_basis" : "svp-jkfit",
+  "angstrom" : false,
+  "geometry" : [
+    { "atom" : "F",  "xyz" : [   -0.000000,     -0.000000,      2.720616]},
+    { "atom" : "H",  "xyz" : [   -0.000000,     -0.000000,      0.305956]}
+  ]
+},
+
+{
+  "title" : "dhf",
+  "gaunt" : true,
+  "breit" : false,
+  "thresh" : 1.0e-10
+},
+
+{
+  "title" : "zfci",
+  "state" : [1],
+  "davidson_subspace" : "4",
+  "thresh" : 5.0e-10
+}
+
+]}

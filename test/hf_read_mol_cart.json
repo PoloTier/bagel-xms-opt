@@ -1,0 +1,11 @@
+{ "bagel" : [
+
+{
+  "title" : "molecule",
+  "basis" : "molden",
+  "df_basis" : "svp-jkfit",
+  "cartesian" : true,
+  "molden_file" : "hf_write_mol_cart.molden"
+}
+
+]}

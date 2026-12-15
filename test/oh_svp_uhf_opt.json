@@ -1,0 +1,23 @@
+{ "bagel" : [
+
+{
+  "title" : "molecule",
+  "basis" : "svp",
+  "df_basis" : "svp-jkfit",
+  "angstrom" : false,
+  "geometry" : [
+    { "atom" : "O",   "xyz" : [   -0.000000,     -0.000000,      1.800000]},
+    { "atom" : "H",   "xyz" : [   -0.000000,     -0.000000,      0.000000]}
+  ]
+},
+
+{
+  "title" : "optimize",
+  "method" : [ {
+    "title" : "uhf",
+    "nact" : 1,
+    "thresh" : 1.0e-10
+  } ]
+}
+
+]}

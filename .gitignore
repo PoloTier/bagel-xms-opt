@@ -1,0 +1,28 @@
+# --- autotools & out-of-tree build outputs ---
+/build/
+/install/
+*.o
+*.lo
+*.la
+*.a
+*.so
+*.so.*
+*.d
+.libs/
+.deps/
+Makefile
+config.status
+config.log
+libtool
+stamp-h1
+/bagel_config.h
+autom4te.cache/
+/src/BAGEL
+*~
+__pycache__/
+*.pyc
+# --- run artifacts ---
+*.archive
+*.bgcsf
+*.log
+/casscf.log

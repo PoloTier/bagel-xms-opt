@@ -1,0 +1,22 @@
+{ "bagel" : [
+
+{
+  "title" : "molecule",
+  "basis" : "svp",
+  "df_basis" : "qzvpp-jkfit",
+  "angstrom" : false,
+  "geometry" : [
+    {"atom" : "Li",  "xyz" : [  -0.000000,     -0.000000,     10.000000]},
+    {"atom" : "F",   "xyz" : [  -0.000000,     -0.000000,      0.000000]}
+  ]
+},
+
+{
+  "title" : "casscf",
+  "nopen" : 0,
+  "nact" : 2,
+  "nclosed" : 5,
+  "thresh" : 1.0e-8
+}
+
+]}
