@@ -3969,6 +3969,254 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
 }
 
 
+double Orthogonal_Basis::metric_dot(const Orthogonal_Basis& other, const int istate, const int denom_power) const {
+  if (!data_[istate] || !other.data_[istate])
+    return 0.0;
+  if (!sssr_ || mpi__->size() != 1)
+    throw std::logic_error("Orthogonal_Basis::metric_dot requires SS-SR on single MPI rank");
+  const int dpow = imag_ ? denom_power : 0;
+  const bool use_dview =
+      (dpow > 0) && (auto_rt::pt2_denom_mode() >= 2) && sssr_ && imag_ && shift_ != 0.0 && mpi__->size() == 1;
+  shared_ptr<const CASPT2::DenominatorView> dview = use_dview ? denom_view() : nullptr;
+  if (dpow > 0 && !dview && !denom_[istate])
+    ensure_denom_materialized();
+  const double* eig_ptr = eig_.data();
+  const double e0_state = e0all_[istate];
+  const int nth = static_cast<int>(resources__->max_num_threads());
+
+  auto diag_dot = [nth, dpow, istate, &dview](
+                      const int iext,
+                      const Tensor_<double>& x,
+                      const Tensor_<double>& y,
+                      const Tensor_<double>* d) -> double {
+    double acc = 0.0;
+    constexpr size_t panel = 4096;
+    if (dpow > 0 && dview) {
+      RMAWindow<double>::visit_local(
+          {&x.storage_window(), &y.storage_window()}, {},
+          [&](size_t n, const vector<const double*>& in, const vector<double*>&) {
+            if (!n) return;
+            const double* xp = in[0];
+            const double* yp = in[1];
+            const size_t np = 1 + (n - 1) / panel;
+            vector<double> partial(np, 0.0);
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) num_threads(nth) if(np >= 2 && nth > 1 && !omp_in_parallel())
+#endif
+            for (size_t p = 0; p < np; ++p) {
+              const size_t beg = p * panel;
+              const size_t len = min<size_t>(panel, n - beg);
+              double d_panel[panel];
+              dview->fill_panel(istate, iext, beg, len, d_panel);
+              double loc = 0.0;
+              if (dpow == 2) {
+#ifdef _OPENMP
+                #pragma omp simd reduction(+:loc)
+#endif
+                for (size_t j = 0; j < len; ++j) {
+                  const double dv = d_panel[j];
+                  loc += (xp[beg + j] * dv) * (yp[beg + j] * dv);
+                }
+              } else {
+#ifdef _OPENMP
+                #pragma omp simd reduction(+:loc)
+#endif
+                for (size_t j = 0; j < len; ++j)
+                  loc += (xp[beg + j] * d_panel[j]) * yp[beg + j];
+              }
+              partial[p] = loc;
+            }
+            for (size_t p = 0; p < np; ++p) acc += partial[p];
+          });
+      return acc;
+    }
+    vector<const RMAWindow<double>*> inputs = {&x.storage_window(), &y.storage_window()};
+    if (dpow > 0) inputs.push_back(&d->storage_window());
+    RMAWindow<double>::visit_local(
+        inputs, {},
+        [&](size_t n, const vector<const double*>& in, const vector<double*>&) {
+          if (!n) return;
+          const double* xp = in[0];
+          const double* yp = in[1];
+          const double* dp = (dpow > 0) ? in[2] : nullptr;
+          const size_t np = 1 + (n - 1) / panel;
+          vector<double> partial(np, 0.0);
+#ifdef _OPENMP
+          #pragma omp parallel for schedule(static) num_threads(nth) if(np >= 8 && nth > 1 && !omp_in_parallel())
+#endif
+          for (size_t p = 0; p < np; ++p) {
+            const size_t beg = p * panel;
+            const size_t len = min<size_t>(panel, n - beg);
+            double loc = 0.0;
+            if (dpow == 2) {
+#ifdef _OPENMP
+              #pragma omp simd reduction(+:loc)
+#endif
+              for (size_t j = 0; j < len; ++j) {
+                const double dv = dp[beg + j];
+                loc += (xp[beg + j] * dv) * (yp[beg + j] * dv);
+              }
+            } else if (dpow == 1) {
+#ifdef _OPENMP
+              #pragma omp simd reduction(+:loc)
+#endif
+              for (size_t j = 0; j < len; ++j)
+                loc += (xp[beg + j] * dp[beg + j]) * yp[beg + j];
+            } else {
+#ifdef _OPENMP
+              #pragma omp simd reduction(+:loc)
+#endif
+              for (size_t j = 0; j < len; ++j)
+                loc += xp[beg + j] * yp[beg + j];
+            }
+            partial[p] = loc;
+          }
+          for (size_t p = 0; p < np; ++p) acc += partial[p];
+        });
+    return acc;
+  };
+
+  auto contra_dot = [nth, dpow, istate, &dview, eig_ptr, e0_state](
+                        const int iext,
+                        const Tensor_<double>& x,
+                        const Tensor_<double>& y,
+                        const Tensor_<double>* d,
+                        const IndexRange& r0, const IndexRange& r1,
+                        const IndexRange& r2, const IndexRange& r3,
+                        const double c0, const double c1) -> double {
+    struct T4 { size_t n0, n1, n2, n3, o0, o1, o2, o3, off0, off1; };
+    vector<T4> tiles;
+    for (auto& i3 : r3)
+      for (auto& i2 : r2)
+        for (auto& i1 : r1)
+          for (auto& i0 : r0)
+            if (x.is_local(i0, i1, i2, i3))
+              tiles.push_back(T4{i0.size(), i1.size(), i2.size(), i3.size(),
+                  i0.offset(), i1.offset(), i2.offset(), i3.offset(),
+                  block_offset(x, i0, i1, i2, i3),
+                  block_offset(x, i0, i3, i2, i1)});
+    const double* xb = x.storage_window().local_data();
+    const double* yb = y.storage_window().local_data();
+    const double* db = (dpow > 0 && !dview) ? d->storage_window().local_data() : nullptr;
+    const double* phi_p = (dpow > 0 && dview && iext != Excitations::aibj) ? dview->phi_ptr(istate, iext) : nullptr;
+    vector<double> partial(tiles.size(), 0.0);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(nth) if(tiles.size() >= 4 && nth > 1 && !omp_in_parallel())
+#endif
+    for (size_t idx = 0; idx < tiles.size(); ++idx) {
+      const auto& ti = tiles[idx];
+      const size_t n0 = ti.n0, n1 = ti.n1, n2 = ti.n2, n3 = ti.n3;
+      const size_t o0 = ti.o0, o1 = ti.o1, o2 = ti.o2, o3 = ti.o3;
+      const double* p0 = xb + ti.off0;
+      const double* p1 = xb + ti.off1;
+      const double* py = yb + ti.off0;
+      const double* pd = db ? (db + ti.off0) : nullptr;
+      double loc = 0.0;
+      for (size_t j3 = 0; j3 < n3; ++j3)
+        for (size_t j2 = 0; j2 < n2; ++j2)
+          for (size_t j1 = 0; j1 < n1; ++j1) {
+            const size_t off_0 = n0 * (j1 + n1 * (j2 + n2 * j3));
+            const size_t off_1 = n0 * (j3 + n3 * (j2 + n2 * j1));
+            const double* a0 = p0 + off_0;
+            const double* a1 = p1 + off_1;
+            const double* ay = py + off_0;
+            if (dpow > 0) {
+              if (dview) {
+                const double eo = CASPT2::DenominatorView::outer_energy(
+                    iext, e0_state, eig_ptr, o1 + j1, o2 + j2, o3 + j3);
+                if (iext == Excitations::aibj) {
+                  const double* ep = eig_ptr + o0;
+                  if (dpow == 2) {
+#ifdef _OPENMP
+                    #pragma omp simd reduction(+:loc)
+#endif
+                    for (size_t j0 = 0; j0 < n0; ++j0) {
+                      const double dv = eo - ep[j0];
+                      loc += ((c0 * a0[j0] + c1 * a1[j0]) * dv) * (ay[j0] * dv);
+                    }
+                  } else {
+#ifdef _OPENMP
+                    #pragma omp simd reduction(+:loc)
+#endif
+                    for (size_t j0 = 0; j0 < n0; ++j0)
+                      loc += ((c0 * a0[j0] + c1 * a1[j0]) * (eo - ep[j0])) * ay[j0];
+                  }
+                } else {
+                  const double* pp = phi_p + o0;
+                  if (dpow == 2) {
+#ifdef _OPENMP
+                    #pragma omp simd reduction(+:loc)
+#endif
+                    for (size_t j0 = 0; j0 < n0; ++j0) {
+                      const double dv = eo + pp[j0];
+                      loc += ((c0 * a0[j0] + c1 * a1[j0]) * dv) * (ay[j0] * dv);
+                    }
+                  } else {
+#ifdef _OPENMP
+                    #pragma omp simd reduction(+:loc)
+#endif
+                    for (size_t j0 = 0; j0 < n0; ++j0)
+                      loc += ((c0 * a0[j0] + c1 * a1[j0]) * (eo + pp[j0])) * ay[j0];
+                  }
+                }
+              } else {
+                const double* ad = pd + off_0;
+                if (dpow == 2) {
+#ifdef _OPENMP
+                  #pragma omp simd reduction(+:loc)
+#endif
+                  for (size_t j0 = 0; j0 < n0; ++j0) {
+                    const double dv = ad[j0];
+                    loc += ((c0 * a0[j0] + c1 * a1[j0]) * dv) * (ay[j0] * dv);
+                  }
+                } else {
+#ifdef _OPENMP
+                  #pragma omp simd reduction(+:loc)
+#endif
+                  for (size_t j0 = 0; j0 < n0; ++j0)
+                    loc += ((c0 * a0[j0] + c1 * a1[j0]) * ad[j0]) * ay[j0];
+                }
+              }
+            } else {
+#ifdef _OPENMP
+              #pragma omp simd reduction(+:loc)
+#endif
+              for (size_t j0 = 0; j0 < n0; ++j0)
+                loc += (c0 * a0[j0] + c1 * a1[j0]) * ay[j0];
+            }
+          }
+      partial[idx] = loc;
+    }
+    double acc = 0.0;
+    for (double v : partial) acc += v;
+    return acc;
+  };
+
+  double total = 0.0;
+  {
+    const int pos = Excitations::aibj;
+    const Tensor_<double>* dt = (dpow > 0 && !dview) ? denom_[istate]->at(pos).get() : nullptr;
+    total += contra_dot(Excitations::aibj,
+                        *data_[istate]->at(pos), *other.data_[istate]->at(pos), dt,
+                        closed_, virt_, closed_, virt_, 8.0, -4.0);
+  }
+  for (int iext = Excitations::arbs; iext != Excitations::aibj; ++iext) {
+    const int dataindex = iext + istate * Excitations::total;
+    const Tensor_<double>* dt = (dpow > 0 && !dview) ? denom_[istate]->at(iext).get() : nullptr;
+    if (iext == Excitations::arbi) {
+      total += contra_dot(iext, *data_[istate]->at(iext), *other.data_[istate]->at(iext), dt,
+                          interm_[dataindex], virt_, closed_, virt_, 2.0, -1.0);
+    } else if (iext == Excitations::airj) {
+      total += contra_dot(iext, *data_[istate]->at(iext), *other.data_[istate]->at(iext), dt,
+                          interm_[dataindex], closed_, virt_, closed_, 2.0, -1.0);
+    } else {
+      total += diag_dot(iext, *data_[istate]->at(iext), *other.data_[istate]->at(iext), dt);
+    }
+  }
+  return total;
+}
+
+
 // copy of the functions in SpinFreeMethod to initialize transformed tensors
 void Orthogonal_Basis::loop_over(function<void(const Index&, const Index&, const Index&, const Index&)> func) const {
   for (auto& i3 : virt_)

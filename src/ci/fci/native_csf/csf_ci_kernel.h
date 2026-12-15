@@ -14,9 +14,12 @@ using std::size_t;
 
 template<class Table, class Fock, class Weights, class Gemm>
 void contract(const Table& table, const std::vector<double>& c, const Fock& fock,
-              const Weights& w, size_t slab, double factor, double* result, Gemm gemm) {
+              const Weights& w, size_t slab, double factor, double* result, Gemm gemm,
+              const int diagonal_state = -1) {
   const size_t rows = table.ncsf(), n = table.norb(), p = n*n, pairs = p*(p+1)/2;
-  const size_t states = w.zero.size(), rhs = (p+1)*states;
+  const size_t states = w.zero.size(), panel_w = p + 1, rhs = panel_w * states;
+  const bool narrow_three = (diagonal_state >= 0 && static_cast<size_t>(diagonal_state) < states);
+  const size_t diag_col = narrow_three ? static_cast<size_t>(diagonal_state) * panel_w : 0;
   const size_t limit = std::numeric_limits<int>::max();
   if (!slab || !rows || !states || c.size()!=rows || rows>limit || pairs>limit || rhs>limit ||
       w.two.ndim()!=pairs || w.three.ndim()!=pairs || w.two.mdim()!=rhs || w.three.mdim()!=rhs ||
@@ -51,7 +54,10 @@ void contract(const Table& table, const std::vector<double>& c, const Fock& fock
       table.double_slab(first,begin,count,panel.data());
       gemm(count,rhs,pairs,panel.data(),w.two.data(),0.0,product.data()+begin,rows);
       table.double_slab(second_fock,begin,count,panel.data());
-      gemm(count,rhs,pairs,panel.data(),w.three.data(),1.0,product.data()+begin,rows);
+      if (narrow_three)
+        gemm(count,panel_w,pairs,panel.data(),w.three.data()+pairs*diag_col,1.0,product.data()+begin+rows*diag_col,rows);
+      else
+        gemm(count,rhs,pairs,panel.data(),w.three.data(),1.0,product.data()+begin,rows);
     }
   }
   for (size_t s=0; s<states; ++s)

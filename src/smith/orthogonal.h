@@ -152,6 +152,7 @@ class Orthogonal_Basis {
       return denom_[i];
     }
     std::shared_ptr<MultiTensor_<double>> get_contravariant(const int istate, const bool weight = false) const;
+    double metric_dot(const Orthogonal_Basis& other, const int istate, const int denom_power = 2) const;
 
     const MatView shalf(const int iext, const int ist) const { return d_->shalf(to_denom_.at(iext), ist); }
     double phi(const int iext, const int ist, const size_t i) const { return d_->denom(to_denom_.at(iext), ist, i); }

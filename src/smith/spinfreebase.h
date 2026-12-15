@@ -66,9 +66,9 @@ class SpinFreeMethod {
 
     std::shared_ptr<const MatType> coeff_;
     std::shared_ptr<const MatType> fockact_;
-    double e0_;
+    double e0_ = 0.0;
     std::vector<double> e0all_;
-    double core_energy_;
+    double core_energy_ = 0.0;
     std::vector<double> energy_;
     std::shared_ptr<MatType> eref_;
     std::shared_ptr<MatType> xmsmat_;

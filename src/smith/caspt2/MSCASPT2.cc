@@ -46,7 +46,7 @@ bool mscaspt2_batch_queues_enabled() {
 }
 
 
-MSCASPT2::MSCASPT2::MSCASPT2(const CASPT2::CASPT2& cas) {
+MSCASPT2::MSCASPT2::MSCASPT2(const CASPT2::CASPT2& cas, const bool alloc_den2) {
   info_    = cas.info_;
   virt_    = cas.virt_;
   active_  = cas.active_;
@@ -69,7 +69,8 @@ MSCASPT2::MSCASPT2::MSCASPT2(const CASPT2::CASPT2& cas) {
   v2_ = cas.v2_;
   den1 = cas.h1_->clone();
   den2 = cas.h1_->clone();
-  Den1 = cas.init_residual();
+  if (alloc_den2)
+    Den1 = cas.init_residual();
 
   rdm0all_ = cas.rdm0all_;
   rdm1all_ = cas.rdm1all_;
@@ -79,18 +80,22 @@ MSCASPT2::MSCASPT2::MSCASPT2(const CASPT2::CASPT2& cas) {
   rdm4all_ = cas.rdm4all_;
 
   if (info_->nact()) {
-    den0ci = cas.rdm0_->clone();
-    den1ci = cas.rdm1_->clone();
-    den2ci = cas.rdm2_->clone();
-    den3ci = cas.rdm3_->clone();
-    den4ci = cas.rdm3_->clone();
+    auto rdm0_tpl = (rdm0all_ && rdm0all_->at(0, 0)) ? rdm0all_->at(0, 0) : cas.rdm0_;
+    auto rdm1_tpl = (rdm1all_ && rdm1all_->at(0, 0)) ? rdm1all_->at(0, 0) : cas.rdm1_;
+    auto rdm2_tpl = (rdm2all_ && rdm2all_->at(0, 0)) ? rdm2all_->at(0, 0) : cas.rdm2_;
+    auto rdm3_tpl = (rdm3all_ && rdm3all_->at(0, 0)) ? rdm3all_->at(0, 0) : cas.rdm3_;
+    den0ci = rdm0_tpl->clone();
+    den1ci = rdm1_tpl->clone();
+    den2ci = rdm2_tpl->clone();
+    den3ci = rdm3_tpl->clone();
+    den4ci = rdm3_tpl->clone();
 
     // Total tensor (that is summed up)
-    den0cit = cas.rdm0_->clone();
-    den1cit = cas.rdm1_->clone();
-    den2cit = cas.rdm2_->clone();
-    den3cit = cas.rdm3_->clone();
-    den4cit = cas.rdm3_->clone();
+    den0cit = rdm0_tpl->clone();
+    den1cit = rdm1_tpl->clone();
+    den2cit = rdm2_tpl->clone();
+    den3cit = rdm3_tpl->clone();
+    den4cit = rdm3_tpl->clone();
   }
 
   den0ciall = make_shared<Vec<Tensor>>();
@@ -198,6 +203,8 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
 
   const bool batch_queues = mscaspt2_batch_queues_enabled() && info_->sssr() && info_->nact();
   const bool batch_density12 = batch_queues;
+  const bool prune_nocider = nocider && ::bagel::smith_opt::active_config().nocider_prune;
+  const bool need_den2 = !prune_nocider && static_cast<bool>(Den1);
 
   // first-order energy from the energy expression
   if (batch_density12) {
@@ -207,7 +214,8 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
     // When targetJ != targetI (NACME / transition dipole), accumulate the antisymmetric
     // vden1_ (ijvJI = 0 for jst == istate) with one batched off-diagonal density1q per state.
     den1->zero();
-    Den1->zero();
+    if (need_den2)
+      Den1->zero();
     shared_ptr<Tensor> resultv = den1->clone();
     for (int istate = 0; istate != nstates; ++istate) {
       auto mixed0 = rdm0all_->at(istate, istate)->clone();
@@ -257,9 +265,11 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         shared_ptr<Queue> queue = make_density1q(false, false);
         while (!queue->done())
           queue->next_compute();
-        shared_ptr<Queue> queue2 = make_density2q(false, false);
-        while (!queue2->done())
-          queue2->next_compute();
+        if (need_den2) {
+          shared_ptr<Queue> queue2 = make_density2q(false, false);
+          while (!queue2->done())
+            queue2->next_compute();
+        }
         swap(rdm0_, mixed0);
         swap(rdm1_, mixed1);
         swap(rdm2_, mixed2);
@@ -283,13 +293,14 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
     }
     den1_ = den1->matrix();
     vden1_ = resultv->matrix();
-    Den1_ = Den1->copy();
+    if (need_den2)
+      Den1_ = Den1->copy();
     cout << "MSCASPT2_BATCH_DENSITY12 states=" << nstates
          << (targetJ == targetI ? "" : " offdiag_vden1=1") << endl;
   } else {
     shared_ptr<Tensor> result = den1->clone();
     shared_ptr<Tensor> resultv = den1->clone();
-    shared_ptr<Tensor> result2 = Den1->clone();
+    shared_ptr<Tensor> result2 = need_den2 ? Den1->clone() : nullptr;
     for (int jst = 0; jst != nstates; ++jst) { // bra
       const double jheffJ = (*heff_)(jst, targetJ);
       const double jheffI = (*heff_)(jst, targetI);
@@ -312,10 +323,12 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
           if (targetJ != targetI)
             resultv->ax_plus_y(ijvJI, den1);
 
-          shared_ptr<Queue> queue2 = make_density2q(true, ist == jst);
-          while (!queue2->done())
-            queue2->next_compute();
-          result2->ax_plus_y(ijhJI, Den1);
+          if (need_den2) {
+            shared_ptr<Queue> queue2 = make_density2q(true, ist == jst);
+            while (!queue2->done())
+              queue2->next_compute();
+            result2->ax_plus_y(ijhJI, Den1);
+          }
         }
       }
     }
@@ -369,7 +382,8 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
   // first-order contribution from the lambda terms
   {
     den1->zero();
-    Den1->zero();
+    if (need_den2)
+      Den1->zero();
     for (int jst = 0; jst != nstates; ++jst) { // bra
       const double jheffJ = (*heff_)(jst, targetJ);
       const double jheffI = (*heff_)(jst, targetI);
@@ -394,18 +408,22 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         while (!queue->done())
           queue->next_compute();
 
-        shared_ptr<Queue> queue2 = make_density2q(false, ist == jst);
-        while (!queue2->done())
-          queue2->next_compute();
+        if (need_den2) {
+          shared_ptr<Queue> queue2 = make_density2q(false, ist == jst);
+          while (!queue2->done())
+            queue2->next_compute();
+        }
       }
     }
     den1_->ax_plus_y(1.0, den1->matrix());
-    Den1_->ax_plus_y(1.0, Den1);
+    if (need_den2)
+      Den1_->ax_plus_y(1.0, Den1);
   }
 
   // because of the convention...
   den1_->scale(0.5);
-  Den1_->scale(0.5);
+  if (need_den2)
+    Den1_->scale(0.5);
   timer.tick_print("Correlated density matrix evaluation");
 
   if (!nocider && info_->nact()) {
@@ -608,15 +626,10 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
     shared_ptr<Matrix> dshift;
     // smith_accel: smith_opt.dshift_mode = gen (default) | legacy | check
     const std::string& dshift_mode = ::bagel::smith_opt::active_config().dshift_mode;
-    struct ScopedLegacyReset {
-      bool prev;
-      explicit ScopedLegacyReset(bool p) : prev(p) {}
-      ~ScopedLegacyReset() { dshift_contract::legacy_flag() = prev; }
-    };
-    const bool prev_legacy = dshift_contract::legacy_flag();
-    ScopedLegacyReset legacy_guard(prev_legacy);
-    dshift_contract::legacy_flag() = (dshift_mode == "legacy");
-    tie(dshift, etensor1_, etensor2_, etensor3_, etensor4_, nimag_) = make_d2_imag(direct4 ? &four_weights : nullptr);
+    const bool dshift_legacy = (dshift_mode == "legacy");
+    const bool dshift_need_ci = !prune_nocider || dshift_legacy || (dshift_mode == "check") || !info_->sssr();
+    tie(dshift, etensor1_, etensor2_, etensor3_, etensor4_, nimag_) =
+        make_d2_imag(direct4 ? &four_weights : nullptr, dshift_legacy, dshift_need_ci);
     if (dshift_mode == "check") {
       timer.tick_print("dshift (generated)");
       shared_ptr<Matrix> dl;
@@ -624,11 +637,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
       shared_ptr<VecRDM<2>> l2;
       shared_ptr<VecRDM<3>> l3, l4;
       vector<double> nl;
-      {
-        dshift_contract::legacy_flag() = true;
-        ScopedLegacyReset inner_guard(false);
-        tie(dl, l1, l2, l3, l4, nl) = make_d2_imag();
-      }
+      tie(dl, l1, l2, l3, l4, nl) = make_d2_imag(nullptr, /*legacy=*/true, /*need_ci=*/true);
       timer.tick_print("dshift (legacy, check mode)");
       double d[5] = {0.0}, r[5] = {0.0};
       d[0] = dshift_contract::max_abs_diff(dshift->data(), dl->data(), dl->size());

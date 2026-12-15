@@ -99,6 +99,7 @@ class CASPT2 : public SpinFreeMethod<double> {
 
     std::vector<double> correlated_norm_;
     std::vector<double> correlated_norm_imag_;
+    std::vector<double> t1_self_norm_;
     std::shared_ptr<Tensor> deci;
     std::shared_ptr<Dvec> ci_deriv_;
     std::shared_ptr<const Matrix> dcheck_;

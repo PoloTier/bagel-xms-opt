@@ -112,16 +112,45 @@ void scatter_ci_derivative(const Determinants& det, size_t offset, size_t count,
   }
 }
 
+bool weights_three_is_diagonal_only(const PackedCIDensities& w, const int diag_state, const size_t norb2) {
+  const size_t states = w.zero.size();
+  if (diag_state < 0 || static_cast<size_t>(diag_state) >= states) return false;
+  const size_t panel_w = norb2 + 1;
+  const size_t pairs = w.three.ndim();
+  for (size_t st = 0; st < states; ++st) {
+    if (static_cast<int>(st) == diag_state) continue;
+    const double* p = w.three.element_ptr(0, st * panel_w);
+    const size_t n = pairs * panel_w;
+    for (size_t i = 0; i < n; ++i)
+      if (p[i] != 0.0) return false;
+  }
+  return true;
+}
+
 void contract_ci_chunk(size_t offset, size_t count, double factor, const Civec& ket,
                        const Dvec& d1, const Matrix& d2f, const Matrix& fock,
-                       const PackedCIDensities& weights, Dvec& ci_deriv, bool fold_fock) {
+                       const PackedCIDensities& weights, Dvec& ci_deriv, bool fold_fock,
+                       const int diagonal_state = -1) {
   const auto& det = *d1.det();
   auto packed = ci_deriv::packed_derivatives(d1, offset, count, d2f, fock, fold_fock);
   const int p = d1.ij(), states = weights.zero.size();
   const int pairs = weights.two.ndim();
   const size_t rhs = weights.two.mdim();
+  const size_t panel_w = static_cast<size_t>(p) + 1;
   Matrix product(count, rhs, true);
-  #include <src/smith/caspt2/ci_deriv_gemms.inc>
+  if (diagonal_state >= 0 && diagonal_state < states) {
+    for (size_t first = 0; first < rhs; ) {
+      const int width = std::min<size_t>(rhs - first, std::numeric_limits<int>::max());
+      dgemm_("N", "N", count, width, pairs, 1.0, packed.first->data(), count,
+             weights.two.element_ptr(0, first), pairs, 0.0, product.element_ptr(0, first), count);
+      first += width;
+    }
+    const size_t diag_col = static_cast<size_t>(diagonal_state) * panel_w;
+    dgemm_("N", "N", count, panel_w, pairs, 1.0, packed.second->data(), count,
+           weights.three.element_ptr(0, diag_col), pairs, 1.0, product.element_ptr(0, diag_col), count);
+  } else {
+    #include <src/smith/caspt2/ci_deriv_gemms.inc>
+  }
   // The first column in each target panel also receives its one-body projection.
   for (int m = 0; m < states; ++m)
     ci_deriv::project_columns(count, p, d1.data()+offset, det.size(), weights.one.element_ptr(0,m), true,
@@ -233,7 +262,9 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
       };
       for (int s=0; s<nstates; ++s) {
         auto weights=make_weights(s,true);
-        csf_ci::contract(*table,projected[s],*fockact_,*weights,slab,factor,sum.data(),gemm);
+        const int diag_state = (opt_cfg.ci_three_diagonal && info_->sssr()
+                                && weights_three_is_diagonal_only(*weights, s, norb2)) ? s : -1;
+        csf_ci::contract(*table,projected[s],*fockact_,*weights,slab,factor,sum.data(),gemm,diag_state);
       }
       if (native) {
         native->source=make_shared<Matrix>(rows,nstates,true);
@@ -255,11 +286,15 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
 
     std::shared_ptr<Dvec> d1;
     std::unique_ptr<PackedCIDensities> weights;
+    int diag_state = -1;
     if (mode == "packed") {
       // Dvec stores the complete CI columns consecutively, including across passes.
       d1 = info_->ref()->rdm1deriv(nst);
       rdm2fderiv_ = ci_deriv::fock_projection(*d1, *fockact_);
       weights=make_weights(nst,fold_fock);
+      if (opt_cfg.ci_three_diagonal && info_->sssr()
+          && weights_three_is_diagonal_only(*weights, nst, norb2))
+        diag_state = nst;
     } else {
       rdm2fderiv_ = SpinFreeMethod<double>::feed_rdm_2fderiv(info_, fockact_, nst);
     }
@@ -281,7 +316,7 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
         const size_t isize = std::min(nsize, ndet-ioffset);
         if (weights) {
           contract_ci_chunk(ioffset, isize, factor, *info_->ref()->civectors()->data(nst),
-                            *d1, *rdm2fderiv_, *fockact_, *weights, *ci_deriv_, fold_fock);
+                            *d1, *rdm2fderiv_, *fockact_, *weights, *ci_deriv_, fold_fock, diag_state);
         } else {
           tie(rdm0deriv_, rdm1deriv_, rdm2deriv_, rdm3fderiv_)
             = SpinFreeMethod<double>::feed_rdm_deriv(info_, fockact_, nst, ioffset, isize, rdm2fderiv_);

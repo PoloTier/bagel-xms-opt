@@ -49,7 +49,7 @@ class MSCASPT2 {
     std::vector<double> e0all_;
 
     // tensors used by SMITH internally
-    double e0_;
+    double e0_ = 0.0;
     std::shared_ptr<Tensor> t2;
     std::shared_ptr<Tensor> l2;
     std::shared_ptr<Tensor> h1_;
@@ -167,7 +167,9 @@ class MSCASPT2 {
 
     std::tuple<std::shared_ptr<RDM<1>>,std::shared_ptr<RDM<2>>,std::shared_ptr<RDM<3>>,std::shared_ptr<RDM<4>>> feed_rdm(const int ist, const int jst, const bool with_four = true) const;
     std::tuple<std::shared_ptr<Matrix>,std::shared_ptr<VecRDM<1>>,std::shared_ptr<VecRDM<2>>,std::shared_ptr<VecRDM<3>>,std::shared_ptr<VecRDM<3>>,std::vector<double>>
-      make_d2_imag(std::vector<std::shared_ptr<RDM<3>>>* direct4_weights = nullptr) const;
+      make_d2_imag(std::vector<std::shared_ptr<RDM<3>>>* direct4_weights = nullptr,
+                   const bool legacy = false,
+                   const bool need_ci = true) const;
 
     // same function as that implemented in SpinFreeMethod
     void set_rdm(const int ist, const int jst) {
@@ -183,7 +185,7 @@ class MSCASPT2 {
     }
 
   public:
-    MSCASPT2(const CASPT2::CASPT2& cas);
+    MSCASPT2(const CASPT2::CASPT2& cas, const bool alloc_den2 = true);
     ~MSCASPT2() {}
 
     void solve_gradient(const int targetJ, const int targetI, const bool nocider = false);

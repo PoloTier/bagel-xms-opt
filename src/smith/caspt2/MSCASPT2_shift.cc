@@ -685,8 +685,8 @@ tuple<shared_ptr<RDM<1>>,shared_ptr<RDM<2>>,shared_ptr<RDM<3>>,shared_ptr<RDM<4>
 
 
 tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<VecRDM<3>>,shared_ptr<VecRDM<3>>,vector<double>>
-  MSCASPT2::MSCASPT2::make_d2_imag(vector<shared_ptr<RDM<3>>>* direct4_weights) const {
-  const bool legacy = dshift_contract::legacy_flag();  // smith_accel
+  MSCASPT2::MSCASPT2::make_d2_imag(vector<shared_ptr<RDM<3>>>* direct4_weights, const bool legacy, const bool need_ci) const {
+  const bool use_ci = need_ci || legacy || !info_->sssr();
   const size_t nact = info_->nact();
   const int nstates = nact ? info_->ciwfn()->nstates() : 1;
   const size_t nclosed = info_->nclosed();
@@ -733,15 +733,12 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
     for (size_t is = 0; is != nstates; ++is)
       for (size_t js = 0; js != nstates; ++js)
         if (!info_->sssr() || is == js) {
-          auto e1temp = make_shared<RDM<1>>(nact);
-          auto e2temp = make_shared<RDM<2>>(nact);
-          auto e3temp = make_shared<RDM<3>>(nact);
-          auto e4temp = make_shared<RDM<3>>(nact);
-
-          e1->emplace(is, js, e1temp);
-          e2->emplace(is, js, e2temp);
-          e3->emplace(is, js, e3temp);
-          e4->emplace(is, js, e4temp);
+          if (use_ci) {
+            e1->emplace(is, js, make_shared<RDM<1>>(nact));
+            e2->emplace(is, js, make_shared<RDM<2>>(nact));
+            e3->emplace(is, js, make_shared<RDM<3>>(nact));
+          }
+          e4->emplace(is, js, make_shared<RDM<3>>(nact));
         }
   }
 
@@ -875,7 +872,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
               MatView VmatI = t_orthogonal_->shalf(iext, is);
               MatView VmatJ = t_orthogonal_->shalf(iext, js);
               auto Qmat = make_shared<Matrix>((*smallz) % VmatI);
-              auto Pmat = make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI);
+              shared_ptr<Matrix> Pmat = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI) : nullptr;
               auto Rmat = make_shared<RDM<2>>(nact);
               // (2) form R_{tv,uw} = Q^U_{tv} V^{U}_{uw}
               if (legacy) {
@@ -898,8 +895,10 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 // smith_accel: 2 delta-eliminated contractions replacing the loop nest above
                 // Rmat(j0,j1,j2,j3) += 1 Qmat(j0o,j0,j1) * VmatJ(j0o,j2,j3)
                 dshift_contract::contract(1.0, dshift_contract::matrix(Qmat->data(), Qmat->ndim(), {4}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {4}, {interm_size}, {2, 3}, {nact, nact}), dshift_contract::dense(Rmat->data(), {0, 1, 2, 3}, nact));
-                // e2[js,is](j0,j2,j1,j3) += 1 Pmat(j0o,j0,j1) * VmatJ(j0o,j2,j3)
-                dshift_contract::contract(1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {4}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {4}, {interm_size}, {2, 3}, {nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 2, 1, 3}, nact));
+                if (use_ci) {
+                  // e2[js,is](j0,j2,j1,j3) += 1 Pmat(j0o,j0,j1) * VmatJ(j0o,j2,j3)
+                  dshift_contract::contract(1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {4}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {4}, {interm_size}, {2, 3}, {nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 2, 1, 3}, nact));
+                }
               }
               Rmat->allreduce();
               // (3) form d^{(2)}_{rs} and e3
@@ -923,8 +922,10 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 // smith_accel: 2 delta-eliminated contractions replacing the loop nest above
                 // dshift(j4,j5) += 1 Rmat(j0,j1,j2,j3) * rdm3(j0,j2,j1,j3,j4,j5)
                 dshift_contract::contract(1.0, dshift_contract::dense(Rmat->data(), {0, 1, 2, 3}, nact), dshift_contract::dense(rdm3->data(), {0, 2, 1, 3, 4, 5}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {4}, {nact}, {5}, {nact}));
-                // e3[js,is](j0,j2,j1,j3,j4,j5) += 2 Rmat(j0,j1,j2,j3) * fockact_(j4,j5)
-                dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {0, 1, 2, 3}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {4}, {nact}, {5}, {nact}), dshift_contract::dense(e3->at(js, is)->data(), {0, 2, 1, 3, 4, 5}, nact));
+                if (use_ci) {
+                  // e3[js,is](j0,j2,j1,j3,j4,j5) += 2 Rmat(j0,j1,j2,j3) * fockact_(j4,j5)
+                  dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {0, 1, 2, 3}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {4}, {nact}, {5}, {nact}), dshift_contract::dense(e3->at(js, is)->data(), {0, 2, 1, 3, 4, 5}, nact));
+                }
               }
             }
           }
@@ -1054,7 +1055,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
               MatView VmatI = t_orthogonal_->shalf(iext, is);
               MatView VmatJ = t_orthogonal_->shalf(iext, js);
               auto Qmat = make_shared<Matrix>((*smallz) % VmatI);
-              auto Pmat = make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI);
+              shared_ptr<Matrix> Pmat = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI) : nullptr;
               auto Rmat = make_shared<RDM<1>>(nact);
               // (2) form R_{tv,uw} = Q^U_{tv} V^{U}_{uw}
               if (legacy) {
@@ -1073,8 +1074,10 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 // smith_accel: 2 delta-eliminated contractions replacing the loop nest above
                 // Rmat(j0,j1) += 1 Qmat(j0o,j0) * VmatJ(j0o,j1)
                 dshift_contract::contract(1.0, dshift_contract::matrix(Qmat->data(), Qmat->ndim(), {2}, {interm_size}, {0}, {nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {2}, {interm_size}, {1}, {nact}), dshift_contract::dense(Rmat->data(), {0, 1}, nact));
-                // e1[js,is](j0,j1) += 1 Pmat(j0o,j0) * VmatJ(j0o,j1)
-                dshift_contract::contract(1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {2}, {interm_size}, {0}, {nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {2}, {interm_size}, {1}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 1}, nact));
+                if (use_ci) {
+                  // e1[js,is](j0,j1) += 1 Pmat(j0o,j0) * VmatJ(j0o,j1)
+                  dshift_contract::contract(1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {2}, {interm_size}, {0}, {nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {2}, {interm_size}, {1}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 1}, nact));
+                }
               }
               Rmat->allreduce();
               // (3) form d^{(2)}_{rs} and e3
@@ -1096,8 +1099,10 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 // smith_accel: 2 delta-eliminated contractions replacing the loop nest above
                 // dshift(j2,j3) += 1 Rmat(j0,j1) * rdm2(j0,j1,j2,j3)
                 dshift_contract::contract(1.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::dense(rdm2->data(), {0, 1, 2, 3}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {2}, {nact}, {3}, {nact}));
-                // e2[js,is](j0,j1,j2,j3) += 2 Rmat(j0,j1) * fockact_(j2,j3)
-                dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {2}, {nact}, {3}, {nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 1, 2, 3}, nact));
+                if (use_ci) {
+                  // e2[js,is](j0,j1,j2,j3) += 2 Rmat(j0,j1) * fockact_(j2,j3)
+                  dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {2}, {nact}, {3}, {nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 1, 2, 3}, nact));
+                }
               }
             }
           }
@@ -1227,7 +1232,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
               MatView VmatI = t_orthogonal_->shalf(iext, is);
               MatView VmatJ = t_orthogonal_->shalf(iext, js);
               auto Qmat = make_shared<Matrix>((*smallz) % VmatI);
-              auto Pmat = make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI);
+              shared_ptr<Matrix> Pmat = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI) : nullptr;
               auto Rmat = make_shared<RDM<1>>(nact);
               // (2) form R_{tv,uw} = Q^U_{tv} V^{U}_{uw}
               if (legacy) {
@@ -1246,8 +1251,10 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 // smith_accel: 2 delta-eliminated contractions replacing the loop nest above
                 // Rmat(j0,j1) += 1 Qmat(j0o,j0) * VmatJ(j0o,j1)
                 dshift_contract::contract(1.0, dshift_contract::matrix(Qmat->data(), Qmat->ndim(), {2}, {interm_size}, {0}, {nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {2}, {interm_size}, {1}, {nact}), dshift_contract::dense(Rmat->data(), {0, 1}, nact));
-                // e1[js,is](j0,j1) += -1 Pmat(j0o,j0) * VmatJ(j0o,j1)
-                dshift_contract::contract(-1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {2}, {interm_size}, {0}, {nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {2}, {interm_size}, {1}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 1}, nact));
+                if (use_ci) {
+                  // e1[js,is](j0,j1) += -1 Pmat(j0o,j0) * VmatJ(j0o,j1)
+                  dshift_contract::contract(-1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {2}, {interm_size}, {0}, {nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {2}, {interm_size}, {1}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 1}, nact));
+                }
               }
               Rmat->allreduce();
               // (3) form d^{(2)}_{rs} and e3
@@ -1280,19 +1287,23 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 dshift_contract::contract(-1.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::dense(rdm1->data(), {0, 2}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {1}, {nact}, {2}, {nact}));
                 // dshift(j2,j0) += -1 Rmat(j0,j1) * rdm1(j1,j2)
                 dshift_contract::contract(-1.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::dense(rdm1->data(), {1, 2}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {2}, {nact}, {0}, {nact}));
-                // e2[js,is](j0,j1,j2,j3) += -2 Rmat(j0,j1) * fockact_(j2,j3)
-                dshift_contract::contract(-2.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {2}, {nact}, {3}, {nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 1, 2, 3}, nact));
-                // e1[js,is](j0,j3) += -2 Rmat(j0,j1) * fockact_(j1,j3)
-                dshift_contract::contract(-2.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {1}, {nact}, {2}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 2}, nact));
-                // e1[js,is](j1,j2) += -2 Rmat(j0,j1) * fockact_(j2,j0)
-                dshift_contract::contract(-2.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {2}, {nact}, {0}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {1, 2}, nact));
+                if (use_ci) {
+                  // e2[js,is](j0,j1,j2,j3) += -2 Rmat(j0,j1) * fockact_(j2,j3)
+                  dshift_contract::contract(-2.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {2}, {nact}, {3}, {nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 1, 2, 3}, nact));
+                  // e1[js,is](j0,j3) += -2 Rmat(j0,j1) * fockact_(j1,j3)
+                  dshift_contract::contract(-2.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {1}, {nact}, {2}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 2}, nact));
+                  // e1[js,is](j1,j2) += -2 Rmat(j0,j1) * fockact_(j2,j0)
+                  dshift_contract::contract(-2.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {2}, {nact}, {0}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {1, 2}, nact));
+                }
                 if (is == js) {
                   // dshift(j1,j0) += 2 Rmat(j0,j1)  if is==js
                   dshift_contract::contract1(2.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {1}, {nact}, {0}, {nact}));
                   // dshift(j2,j3) += 2 Rmat(j0,j0) * rdm1(j2,j3)  if is==js
                   dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {0, 0}, nact), dshift_contract::dense(rdm1->data(), {1, 2}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {1}, {nact}, {2}, {nact}));
-                  // e1[js,is](j2,j3) += 4 Rmat(j0,j0) * fockact_(j2,j3)  if is==js
-                  dshift_contract::contract(4.0, dshift_contract::dense(Rmat->data(), {0, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {1}, {nact}, {2}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {1, 2}, nact));
+                  if (use_ci) {
+                    // e1[js,is](j2,j3) += 4 Rmat(j0,j0) * fockact_(j2,j3)  if is==js
+                    dshift_contract::contract(4.0, dshift_contract::dense(Rmat->data(), {0, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {1}, {nact}, {2}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {1, 2}, nact));
+                  }
                 }
               }
             }
@@ -1407,7 +1418,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
               MatView VmatI = t_orthogonal_->shalf(iext, is);
               MatView VmatJ = t_orthogonal_->shalf(iext, js);
               auto Qmat = make_shared<Matrix>((*smallz) % VmatI);
-              auto Pmat = make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI);
+              shared_ptr<Matrix> Pmat = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI) : nullptr;
               auto Rmat = make_shared<RDM<2>>(nact);
               // (2) form R_{tv,uw} = Q^U_{tv} V^{U}_{uw}
               if (legacy) {
@@ -1434,16 +1445,18 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 // smith_accel: 6 delta-eliminated contractions replacing the loop nest above
                 // Rmat(j0,j2,j1,j3) += 1 Qmat(j0o,j0,j1) * VmatJ(j0o,j2,j3)
                 dshift_contract::contract(1.0, dshift_contract::matrix(Qmat->data(), Qmat->ndim(), {4}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {4}, {interm_size}, {2, 3}, {nact, nact}), dshift_contract::dense(Rmat->data(), {0, 2, 1, 3}, nact));
-                // e2[js,is](j0,j2,j1,j3) += 1 Pmat(j0o,j0,j1) * VmatJ(j0o,j2,j3)
-                dshift_contract::contract(1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {4}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {4}, {interm_size}, {2, 3}, {nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 2, 1, 3}, nact));
-                // e1[js,is](j0,j3) += 1 Pmat(j0o,j0,j1) * VmatJ(j0o,j1,j3)
-                dshift_contract::contract(1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {3}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {3}, {interm_size}, {1, 2}, {nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 2}, nact));
-                // e1[js,is](j0,j2) += -2 Pmat(j0o,j0,j1) * VmatJ(j0o,j2,j1)
-                dshift_contract::contract(-2.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {3}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {3}, {interm_size}, {2, 1}, {nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 2}, nact));
-                // e1[js,is](j1,j3) += -2 Pmat(j0o,j0,j1) * VmatJ(j0o,j0,j3)
-                dshift_contract::contract(-2.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {3}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {3}, {interm_size}, {0, 2}, {nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {1, 2}, nact));
-                // e1[js,is](j1,j2) += 1 Pmat(j0o,j0,j1) * VmatJ(j0o,j2,j0)
-                dshift_contract::contract(1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {3}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {3}, {interm_size}, {2, 0}, {nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {1, 2}, nact));
+                if (use_ci) {
+                  // e2[js,is](j0,j2,j1,j3) += 1 Pmat(j0o,j0,j1) * VmatJ(j0o,j2,j3)
+                  dshift_contract::contract(1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {4}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {4}, {interm_size}, {2, 3}, {nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 2, 1, 3}, nact));
+                  // e1[js,is](j0,j3) += 1 Pmat(j0o,j0,j1) * VmatJ(j0o,j1,j3)
+                  dshift_contract::contract(1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {3}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {3}, {interm_size}, {1, 2}, {nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 2}, nact));
+                  // e1[js,is](j0,j2) += -2 Pmat(j0o,j0,j1) * VmatJ(j0o,j2,j1)
+                  dshift_contract::contract(-2.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {3}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {3}, {interm_size}, {2, 1}, {nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 2}, nact));
+                  // e1[js,is](j1,j3) += -2 Pmat(j0o,j0,j1) * VmatJ(j0o,j0,j3)
+                  dshift_contract::contract(-2.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {3}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {3}, {interm_size}, {0, 2}, {nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {1, 2}, nact));
+                  // e1[js,is](j1,j2) += 1 Pmat(j0o,j0,j1) * VmatJ(j0o,j2,j0)
+                  dshift_contract::contract(1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {3}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {3}, {interm_size}, {2, 0}, {nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {1, 2}, nact));
+                }
               }
               Rmat->allreduce();
               // (3) form d^{(2)}_{rs} and e3
@@ -1560,6 +1573,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 dshift_contract::contract(4.0, dshift_contract::dense(Rmat->data(), {1, 1, 0, 0}, nact), dshift_contract::dense(rdm1->data(), {2, 3}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {2}, {nact}, {3}, {nact}));
                 // dshift(j2,j3) += -2 Rmat(j4,j1,j1,j4) * rdm1(j2,j3)
                 dshift_contract::contract(-2.0, dshift_contract::dense(Rmat->data(), {0, 1, 1, 0}, nact), dshift_contract::dense(rdm1->data(), {2, 3}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {2}, {nact}, {3}, {nact}));
+                if (use_ci) {
                 // e3[js,is](j0,j5,j1,j4,j2,j3) += 2 Rmat(j0,j5,j1,j4) * fockact_(j2,j3)
                 dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {3, 2, 1, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {4}, {nact}, {5}, {nact}), dshift_contract::dense(e3->at(js, is)->data(), {3, 2, 1, 0, 4, 5}, nact));
                 // e2[js,is](j1,j4,j0,j3) += 2 Rmat(j0,j5,j1,j4) * fockact_(j5,j3)
@@ -1606,6 +1620,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 dshift_contract::contract(8.0, dshift_contract::dense(Rmat->data(), {1, 1, 0, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {2}, {nact}, {3}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {2, 3}, nact));
                 // e1[js,is](j2,j3) += -4 Rmat(j4,j1,j1,j4) * fockact_(j2,j3)
                 dshift_contract::contract(-4.0, dshift_contract::dense(Rmat->data(), {0, 1, 1, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {2}, {nact}, {3}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {2, 3}, nact));
+                }
                 if (is == js) {
                   // dshift(j4,j1) += 4 Rmat(j5,j5,j1,j4)  if is==js
                   dshift_contract::contract1(4.0, dshift_contract::dense(Rmat->data(), {2, 2, 1, 0}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {0}, {nact}, {1}, {nact}));
@@ -1747,9 +1762,9 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 auto QmatA = make_shared<Matrix>(*smallz % (2.0 * (*VmatAI) - (*VmatBI)));
                 auto QmatB = make_shared<Matrix>(*smallz % (-1.0 * (*VmatAI)));
                 auto QmatC = make_shared<Matrix>(*smallz % (*VmatBI));
-                auto PmatA = make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % (2.0 * (*VmatAI) - (*VmatBI)));
-                auto PmatB = make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % (-1.0 * (*VmatAI)));
-                auto PmatC = make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % (*VmatBI));
+                shared_ptr<Matrix> PmatA = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % (2.0 * (*VmatAI) - (*VmatBI))) : nullptr;
+                shared_ptr<Matrix> PmatB = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % (-1.0 * (*VmatAI))) : nullptr;
+                shared_ptr<Matrix> PmatC = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % (*VmatBI)) : nullptr;
                 if (legacy) {
                 for (size_t j0 = 0; j0 != nact; ++j0) {
                   for (size_t j1 = 0; j1 != nact; ++j1) {
@@ -1779,18 +1794,20 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                   dshift_contract::contract(1.0, dshift_contract::matrix(QmatB->data(), QmatB->ndim(), {4}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatBJ->data(), VmatBJ->ndim(), {4}, {interm_size}, {2, 3}, {nact, nact}), dshift_contract::dense(RmatA->data(), {0, 1, 3, 2}, nact));
                   // RmatC(j0,j1,j3,j2) += 1 QmatC(j0o,j0,j1) * VmatBJ(j0o,j2,j3)
                   dshift_contract::contract(1.0, dshift_contract::matrix(QmatC->data(), QmatC->ndim(), {4}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatBJ->data(), VmatBJ->ndim(), {4}, {interm_size}, {2, 3}, {nact, nact}), dshift_contract::dense(RmatC->data(), {0, 1, 3, 2}, nact));
-                  // e2[js,is](j0,j1,j3,j2) += 1 PmatA(j0o,j0,j1) * VmatAJ(j0o,j2,j3)
-                  dshift_contract::contract(1.0, dshift_contract::matrix(PmatA->data(), PmatA->ndim(), {4}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatAJ->data(), VmatAJ->ndim(), {4}, {interm_size}, {2, 3}, {nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 1, 3, 2}, nact));
-                  // e2[js,is](j0,j1,j3,j2) += 1 PmatB(j0o,j0,j1) * VmatBJ(j0o,j2,j3)
-                  dshift_contract::contract(1.0, dshift_contract::matrix(PmatB->data(), PmatB->ndim(), {4}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatBJ->data(), VmatBJ->ndim(), {4}, {interm_size}, {2, 3}, {nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 1, 3, 2}, nact));
-                  // e1[js,is](j0,j2) += 1 PmatA(j0o,j0,j1) * VmatAJ(j0o,j2,j1)
-                  dshift_contract::contract(1.0, dshift_contract::matrix(PmatA->data(), PmatA->ndim(), {3}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatAJ->data(), VmatAJ->ndim(), {3}, {interm_size}, {2, 1}, {nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 2}, nact));
-                  // e1[js,is](j0,j2) += 1 PmatB(j0o,j0,j1) * VmatBJ(j0o,j2,j1)
-                  dshift_contract::contract(1.0, dshift_contract::matrix(PmatB->data(), PmatB->ndim(), {3}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatBJ->data(), VmatBJ->ndim(), {3}, {interm_size}, {2, 1}, {nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 2}, nact));
-                  // e2[is,js](j1,j3,j2,j0) += -1 PmatC(j0o,j0,j1) * VmatBJ(j0o,j2,j3)
-                  dshift_contract::contract(-1.0, dshift_contract::matrix(PmatC->data(), PmatC->ndim(), {4}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatBJ->data(), VmatBJ->ndim(), {4}, {interm_size}, {2, 3}, {nact, nact}), dshift_contract::dense(e2->at(is, js)->data(), {1, 3, 2, 0}, nact));
-                  // e1[is,js](j2,j0) += 2 PmatC(j0o,j0,j1) * VmatBJ(j0o,j2,j1)
-                  dshift_contract::contract(2.0, dshift_contract::matrix(PmatC->data(), PmatC->ndim(), {3}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatBJ->data(), VmatBJ->ndim(), {3}, {interm_size}, {2, 1}, {nact, nact}), dshift_contract::dense(e1->at(is, js)->data(), {2, 0}, nact));
+                  if (use_ci) {
+                    // e2[js,is](j0,j1,j3,j2) += 1 PmatA(j0o,j0,j1) * VmatAJ(j0o,j2,j3)
+                    dshift_contract::contract(1.0, dshift_contract::matrix(PmatA->data(), PmatA->ndim(), {4}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatAJ->data(), VmatAJ->ndim(), {4}, {interm_size}, {2, 3}, {nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 1, 3, 2}, nact));
+                    // e2[js,is](j0,j1,j3,j2) += 1 PmatB(j0o,j0,j1) * VmatBJ(j0o,j2,j3)
+                    dshift_contract::contract(1.0, dshift_contract::matrix(PmatB->data(), PmatB->ndim(), {4}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatBJ->data(), VmatBJ->ndim(), {4}, {interm_size}, {2, 3}, {nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 1, 3, 2}, nact));
+                    // e1[js,is](j0,j2) += 1 PmatA(j0o,j0,j1) * VmatAJ(j0o,j2,j1)
+                    dshift_contract::contract(1.0, dshift_contract::matrix(PmatA->data(), PmatA->ndim(), {3}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatAJ->data(), VmatAJ->ndim(), {3}, {interm_size}, {2, 1}, {nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 2}, nact));
+                    // e1[js,is](j0,j2) += 1 PmatB(j0o,j0,j1) * VmatBJ(j0o,j2,j1)
+                    dshift_contract::contract(1.0, dshift_contract::matrix(PmatB->data(), PmatB->ndim(), {3}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatBJ->data(), VmatBJ->ndim(), {3}, {interm_size}, {2, 1}, {nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 2}, nact));
+                    // e2[is,js](j1,j3,j2,j0) += -1 PmatC(j0o,j0,j1) * VmatBJ(j0o,j2,j3)
+                    dshift_contract::contract(-1.0, dshift_contract::matrix(PmatC->data(), PmatC->ndim(), {4}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatBJ->data(), VmatBJ->ndim(), {4}, {interm_size}, {2, 3}, {nact, nact}), dshift_contract::dense(e2->at(is, js)->data(), {1, 3, 2, 0}, nact));
+                    // e1[is,js](j2,j0) += 2 PmatC(j0o,j0,j1) * VmatBJ(j0o,j2,j1)
+                    dshift_contract::contract(2.0, dshift_contract::matrix(PmatC->data(), PmatC->ndim(), {3}, {interm_size}, {0, 1}, {nact, nact}), dshift_contract::matrix(VmatBJ->data(), VmatBJ->ndim(), {3}, {interm_size}, {2, 1}, {nact, nact}), dshift_contract::dense(e1->at(is, js)->data(), {2, 0}, nact));
+                  }
                 }
               } else {
                 // U=2A-B gives K_A=(U_I^T H U_J - B_I^T H B_J)/2, K_C=B_I^T H B_J.
@@ -1833,25 +1850,27 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                         RmatC->element(i,j,l,k) = bprod[index];
                       }
                   }
-                  const Matrix weight = -2.0 * (*largex) + (*largeq);
-                  project(weight.data());
-                  auto& e2ji = *e2->at(js,is);
-                  auto& e2ij = *e2->at(is,js);
-                  auto& e1ji = *e1->at(js,is);
-                  auto& e1ij = *e1->at(is,js);
-                  for (size_t q = 0; q != count; ++q) {
-                    const size_t k = (first+q) % nact, l = (first+q) / nact;
-                    for (size_t j = 0; j != nact; ++j)
-                      for (size_t i = 0; i != nact; ++i) {
-                        const size_t index = i + nact*j + pairs*q;
-                        const double c = bprod[index], a = 0.5 * (uprod[index] - c);
-                        e2ji.element(i,j,l,k) += a;
-                        e2ij.element(j,l,k,i) -= c;
-                        if (j == l) {
-                          e1ji.element(i,k) += a;
-                          e1ij.element(k,i) += 2.0 * c;
+                  if (use_ci) {
+                    const Matrix weight = -2.0 * (*largex) + (*largeq);
+                    project(weight.data());
+                    auto& e2ji = *e2->at(js,is);
+                    auto& e2ij = *e2->at(is,js);
+                    auto& e1ji = *e1->at(js,is);
+                    auto& e1ij = *e1->at(is,js);
+                    for (size_t q = 0; q != count; ++q) {
+                      const size_t k = (first+q) % nact, l = (first+q) / nact;
+                      for (size_t j = 0; j != nact; ++j)
+                        for (size_t i = 0; i != nact; ++i) {
+                          const size_t index = i + nact*j + pairs*q;
+                          const double c = bprod[index], a = 0.5 * (uprod[index] - c);
+                          e2ji.element(i,j,l,k) += a;
+                          e2ij.element(j,l,k,i) -= c;
+                          if (j == l) {
+                            e1ji.element(i,k) += a;
+                            e1ij.element(k,i) += 2.0 * c;
+                          }
                         }
-                      }
+                    }
                   }
                 }
               }
@@ -1914,6 +1933,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 dshift_contract::contract(2.0, dshift_contract::dense(RmatC->data(), {3, 1, 0, 2}, nact), dshift_contract::dense(rdm1c->data(), {2, 3}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {0}, {nact}, {1}, {nact}));
                 // dshift(j2,j3) += 2 RmatC(j0,j4,j4,j5) * rdm2c(j2,j3,j5,j0)
                 dshift_contract::contract(2.0, dshift_contract::dense(RmatC->data(), {2, 0, 0, 1}, nact), dshift_contract::dense(rdm2c->data(), {3, 4, 1, 2}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {3}, {nact}, {4}, {nact}));
+                if (use_ci) {
                 // e3[js,is](j0,j1,j4,j5,j2,j3) += 2 RmatA(j0,j1,j4,j5) * fockact_(j2,j3)
                 dshift_contract::contract(2.0, dshift_contract::dense(RmatA->data(), {3, 1, 0, 2}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {4}, {nact}, {5}, {nact}), dshift_contract::dense(e3->at(js, is)->data(), {3, 1, 0, 2, 4, 5}, nact));
                 // e2[js,is](j0,j1,j2,j5) += 2 RmatA(j0,j1,j4,j5) * fockact_(j2,j4)
@@ -1934,6 +1954,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 dshift_contract::contract(4.0, dshift_contract::dense(RmatC->data(), {3, 1, 0, 2}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {0}, {nact}, {1}, {nact}), dshift_contract::dense(e1->at(is, js)->data(), {2, 3}, nact));
                 // e2[is,js](j2,j3,j5,j0) += 4 RmatC(j0,j4,j4,j5) * fockact_(j2,j3)
                 dshift_contract::contract(4.0, dshift_contract::dense(RmatC->data(), {2, 0, 0, 1}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {3}, {nact}, {4}, {nact}), dshift_contract::dense(e2->at(is, js)->data(), {3, 4, 1, 2}, nact));
+                }
               }
             }
           }
@@ -2040,7 +2061,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
               MatView VmatI = t_orthogonal_->shalf(iext, is);
               MatView VmatJ = t_orthogonal_->shalf(iext, js);
               auto Qmat = make_shared<Matrix>((*smallz) % VmatI);
-              auto Pmat = make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI);
+              shared_ptr<Matrix> Pmat = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI) : nullptr;
               auto Rmat = make_shared<RDM<3>>(nact);
               if (legacy) {
               for (size_t j0 = 0; j0 != nact; ++j0) {
@@ -2071,8 +2092,8 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                   const double one = 1.0, zero = 0.0;
                   std::vector<double> product(static_cast<size_t>(rows) * cols);
                   double* const out_Rmat = Rmat->data();
-                  double* const out_e3_js_is = e3->at(js, is)->data();
-                  double* const out_e2_js_is = e2->at(js, is)->data();
+                  double* const out_e3_js_is = use_ci ? e3->at(js, is)->data() : nullptr;
+                  double* const out_e2_js_is = use_ci ? e2->at(js, is)->data() : nullptr;
                   for (size_t panel = mpi__->rank(); panel < nact; panel += mpi__->size()) {
                     {
                       const int lda = Qmat->ndim(), ldb = VmatJ.ndim();
@@ -2090,7 +2111,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                                 }
                       }
                     }
-                    {
+                    if (use_ci) {
                       const int lda = Pmat->ndim(), ldb = VmatJ.ndim();
                       dgemm_("T", "N", &rows, &cols, &k, &one, Pmat->data(), &lda,
                              VmatJ.data() + panel * cols * ldb, &ldb, &zero, product.data(), &rows);
@@ -2119,10 +2140,12 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 // smith_accel: 3 delta-eliminated contractions replacing the loop nest above
                 // Rmat(j1,j2,j5,j4,j0,j3) += 1 Qmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j4,j5)
                 dshift_contract::contract(1.0, dshift_contract::matrix(Qmat->data(), Qmat->ndim(), {6}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {6}, {interm_size}, {3, 4, 5}, {nact, nact, nact}), dshift_contract::dense(Rmat->data(), {1, 2, 5, 4, 0, 3}, nact));
-                // e3[js,is](j0,j1,j5,j4,j2,j3) += 1 Pmat(j0o,j2,j0,j1) * VmatJ(j0o,j3,j4,j5)
-                dshift_contract::contract(1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {6}, {interm_size}, {2, 0, 1}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {6}, {interm_size}, {3, 4, 5}, {nact, nact, nact}), dshift_contract::dense(e3->at(js, is)->data(), {0, 1, 5, 4, 2, 3}, nact));
-                // e2[js,is](j0,j4,j2,j3) += 1 Pmat(j0o,j2,j0,j1) * VmatJ(j0o,j3,j4,j1)
-                dshift_contract::contract(1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {5}, {interm_size}, {2, 0, 1}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {5}, {interm_size}, {3, 4, 1}, {nact, nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 4, 2, 3}, nact));
+                if (use_ci) {
+                  // e3[js,is](j0,j1,j5,j4,j2,j3) += 1 Pmat(j0o,j2,j0,j1) * VmatJ(j0o,j3,j4,j5)
+                  dshift_contract::contract(1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {6}, {interm_size}, {2, 0, 1}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {6}, {interm_size}, {3, 4, 5}, {nact, nact, nact}), dshift_contract::dense(e3->at(js, is)->data(), {0, 1, 5, 4, 2, 3}, nact));
+                  // e2[js,is](j0,j4,j2,j3) += 1 Pmat(j0o,j2,j0,j1) * VmatJ(j0o,j3,j4,j1)
+                  dshift_contract::contract(1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {5}, {interm_size}, {2, 0, 1}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {5}, {interm_size}, {3, 4, 1}, {nact, nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 4, 2, 3}, nact));
+                }
               }
               Rmat->allreduce();
               if (legacy) {
@@ -2167,14 +2190,16 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 dshift_contract::contract(1.0, dshift_contract::dense(Rmat->data(), {5, 4, 3, 2, 1, 0}, nact), dshift_contract::dense(rdm2->data(), {5, 2, 1, 0}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {4}, {nact}, {3}, {nact}));
                 // dshift(j3,j4) += 1 Rmat(j1,j5,j5,j6,j0,j7) * rdm3(j3,j4,j1,j6,j0,j7)
                 dshift_contract::contract(1.0, dshift_contract::dense(Rmat->data(), {4, 3, 3, 2, 1, 0}, nact), dshift_contract::dense(rdm3->data(), {6, 5, 4, 2, 1, 0}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {6}, {nact}, {5}, {nact}));
-                // e3[js,is](j1,j2,j3,j6,j0,j7) += 2 Rmat(j1,j2,j5,j6,j0,j7) * fockact_(j3,j5)
-                dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {5, 4, 3, 2, 1, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {6}, {nact}, {3}, {nact}), dshift_contract::dense(e3->at(js, is)->data(), {5, 4, 6, 2, 1, 0}, nact));
-                // e3[js,is](j1,j4,j5,j6,j0,j7) += 2 Rmat(j1,j2,j5,j6,j0,j7) * fockact_(j2,j4)
-                dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {5, 4, 3, 2, 1, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {4}, {nact}, {6}, {nact}), dshift_contract::dense(e3->at(js, is)->data(), {5, 6, 3, 2, 1, 0}, nact));
-                // e2[js,is](j1,j6,j0,j7) += 2 Rmat(j1,j2,j5,j6,j0,j7) * fockact_(j2,j5)
-                dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {5, 4, 3, 2, 1, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {4}, {nact}, {3}, {nact}), dshift_contract::dense(e2->at(js, is)->data(), {5, 2, 1, 0}, nact));
-                // e3[js,is](j3,j4,j1,j6,j0,j7) += 2 Rmat(j1,j5,j5,j6,j0,j7) * fockact_(j3,j4)
-                dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {4, 3, 3, 2, 1, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {6}, {nact}, {5}, {nact}), dshift_contract::dense(e3->at(js, is)->data(), {6, 5, 4, 2, 1, 0}, nact));
+                if (use_ci) {
+                  // e3[js,is](j1,j2,j3,j6,j0,j7) += 2 Rmat(j1,j2,j5,j6,j0,j7) * fockact_(j3,j5)
+                  dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {5, 4, 3, 2, 1, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {6}, {nact}, {3}, {nact}), dshift_contract::dense(e3->at(js, is)->data(), {5, 4, 6, 2, 1, 0}, nact));
+                  // e3[js,is](j1,j4,j5,j6,j0,j7) += 2 Rmat(j1,j2,j5,j6,j0,j7) * fockact_(j2,j4)
+                  dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {5, 4, 3, 2, 1, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {4}, {nact}, {6}, {nact}), dshift_contract::dense(e3->at(js, is)->data(), {5, 6, 3, 2, 1, 0}, nact));
+                  // e2[js,is](j1,j6,j0,j7) += 2 Rmat(j1,j2,j5,j6,j0,j7) * fockact_(j2,j5)
+                  dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {5, 4, 3, 2, 1, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {4}, {nact}, {3}, {nact}), dshift_contract::dense(e2->at(js, is)->data(), {5, 2, 1, 0}, nact));
+                  // e3[js,is](j3,j4,j1,j6,j0,j7) += 2 Rmat(j1,j5,j5,j6,j0,j7) * fockact_(j3,j4)
+                  dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {4, 3, 3, 2, 1, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {6}, {nact}, {5}, {nact}), dshift_contract::dense(e3->at(js, is)->data(), {6, 5, 4, 2, 1, 0}, nact));
+                }
               }
             }
           }
@@ -2281,7 +2306,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
               MatView VmatI = t_orthogonal_->shalf(iext, is);
               MatView VmatJ = t_orthogonal_->shalf(iext, js);
               auto Qmat = make_shared<Matrix>((*smallz) % VmatI);
-              auto Pmat = make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI);
+              shared_ptr<Matrix> Pmat = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI) : nullptr;
               auto Rmat = make_shared<RDM<3>>(nact);
               if (legacy) {
               for (size_t j0 = 0; j0 != nact; ++j0) {
@@ -2317,9 +2342,9 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                   const double one = 1.0, zero = 0.0;
                   std::vector<double> product(static_cast<size_t>(rows) * cols);
                   double* const out_Rmat = Rmat->data();
-                  double* const out_e3_js_is = e3->at(js, is)->data();
-                  double* const out_e2_js_is = e2->at(js, is)->data();
-                  double* const out_e1_js_is = e1->at(js, is)->data();
+                  double* const out_e3_js_is = use_ci ? e3->at(js, is)->data() : nullptr;
+                  double* const out_e2_js_is = use_ci ? e2->at(js, is)->data() : nullptr;
+                  double* const out_e1_js_is = use_ci ? e1->at(js, is)->data() : nullptr;
                   for (size_t panel = mpi__->rank(); panel < nact; panel += mpi__->size()) {
                     {
                       const int lda = Qmat->ndim(), ldb = VmatJ.ndim();
@@ -2337,7 +2362,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                                 }
                       }
                     }
-                    {
+                    if (use_ci) {
                       const int lda = Pmat->ndim(), ldb = VmatJ.ndim();
                       dgemm_("T", "N", &rows, &cols, &k, &one, Pmat->data(), &lda,
                              VmatJ.data() + panel * cols * ldb, &ldb, &zero, product.data(), &rows);
@@ -2407,20 +2432,22 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 // smith_accel: 8 delta-eliminated contractions replacing the loop nest above
                 // Rmat(j0,j1,j5,j2,j4,j3) += 1 Qmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j4,j5)
                 dshift_contract::contract(1.0, dshift_contract::matrix(Qmat->data(), Qmat->ndim(), {6}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {6}, {interm_size}, {3, 4, 5}, {nact, nact, nact}), dshift_contract::dense(Rmat->data(), {0, 1, 5, 2, 4, 3}, nact));
-                // e3[js,is](j0,j1,j5,j2,j4,j3) += -1 Pmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j4,j5)
-                dshift_contract::contract(-1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {6}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {6}, {interm_size}, {3, 4, 5}, {nact, nact, nact}), dshift_contract::dense(e3->at(js, is)->data(), {0, 1, 5, 2, 4, 3}, nact));
-                // e2[js,is](j0,j1,j5,j3) += -1 Pmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j2,j5)
-                dshift_contract::contract(-1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {5}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {5}, {interm_size}, {3, 2, 4}, {nact, nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 1, 4, 3}, nact));
-                // e2[js,is](j0,j1,j4,j3) += 2 Pmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j4,j2)
-                dshift_contract::contract(2.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {5}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {5}, {interm_size}, {3, 4, 2}, {nact, nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 1, 4, 3}, nact));
-                // e2[js,is](j5,j2,j0,j3) += -1 Pmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j1,j5)
-                dshift_contract::contract(-1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {5}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {5}, {interm_size}, {3, 1, 4}, {nact, nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {4, 2, 0, 3}, nact));
-                // e1[js,is](j0,j3) += 2 Pmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j1,j2)
-                dshift_contract::contract(2.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {4}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {4}, {interm_size}, {3, 1, 2}, {nact, nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 3}, nact));
-                // e2[js,is](j0,j2,j4,j3) += -1 Pmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j4,j1)
-                dshift_contract::contract(-1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {5}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {5}, {interm_size}, {3, 4, 1}, {nact, nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 2, 4, 3}, nact));
-                // e1[js,is](j0,j3) += -1 Pmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j2,j1)
-                dshift_contract::contract(-1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {4}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {4}, {interm_size}, {3, 2, 1}, {nact, nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 3}, nact));
+                if (use_ci) {
+                  // e3[js,is](j0,j1,j5,j2,j4,j3) += -1 Pmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j4,j5)
+                  dshift_contract::contract(-1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {6}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {6}, {interm_size}, {3, 4, 5}, {nact, nact, nact}), dshift_contract::dense(e3->at(js, is)->data(), {0, 1, 5, 2, 4, 3}, nact));
+                  // e2[js,is](j0,j1,j5,j3) += -1 Pmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j2,j5)
+                  dshift_contract::contract(-1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {5}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {5}, {interm_size}, {3, 2, 4}, {nact, nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 1, 4, 3}, nact));
+                  // e2[js,is](j0,j1,j4,j3) += 2 Pmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j4,j2)
+                  dshift_contract::contract(2.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {5}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {5}, {interm_size}, {3, 4, 2}, {nact, nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 1, 4, 3}, nact));
+                  // e2[js,is](j5,j2,j0,j3) += -1 Pmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j1,j5)
+                  dshift_contract::contract(-1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {5}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {5}, {interm_size}, {3, 1, 4}, {nact, nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {4, 2, 0, 3}, nact));
+                  // e1[js,is](j0,j3) += 2 Pmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j1,j2)
+                  dshift_contract::contract(2.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {4}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {4}, {interm_size}, {3, 1, 2}, {nact, nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 3}, nact));
+                  // e2[js,is](j0,j2,j4,j3) += -1 Pmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j4,j1)
+                  dshift_contract::contract(-1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {5}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {5}, {interm_size}, {3, 4, 1}, {nact, nact, nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 2, 4, 3}, nact));
+                  // e1[js,is](j0,j3) += -1 Pmat(j0o,j0,j1,j2) * VmatJ(j0o,j3,j2,j1)
+                  dshift_contract::contract(-1.0, dshift_contract::matrix(Pmat->data(), Pmat->ndim(), {4}, {interm_size}, {0, 1, 2}, {nact, nact, nact}), dshift_contract::matrix(VmatJ.data(), VmatJ.ndim(), {4}, {interm_size}, {3, 2, 1}, {nact, nact, nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 3}, nact));
+                }
               }
               Rmat->allreduce();
               if (legacy) {
@@ -2553,6 +2580,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 dshift_contract::contract(2.0, dshift_contract::dense(Rmat->data(), {1, 2, 3, 3, 2, 0}, nact), dshift_contract::dense(rdm2->data(), {5, 4, 1, 0}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {5}, {nact}, {4}, {nact}));
                 // dshift(j3,j4) += -1 Rmat(j0,j5,j5,j6,j6,j7) * rdm2(j3,j4,j0,j7)
                 dshift_contract::contract(-1.0, dshift_contract::dense(Rmat->data(), {1, 3, 3, 2, 2, 0}, nact), dshift_contract::dense(rdm2->data(), {5, 4, 1, 0}, nact), dshift_contract::matrix(dshift->element_ptr(nclo, nclo), dshift->ndim(), {5}, {nact}, {4}, {nact}));
+                if (use_ci) {
                 // e3[js,is](j0,j1,j5,j2,j3,j7) += -2 Rmat(j0,j1,j5,j2,j6,j7) * fockact_(j3,j6)
                 dshift_contract::contract(-2.0, dshift_contract::dense(Rmat->data(), {1, 5, 3, 4, 2, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {6}, {nact}, {2}, {nact}), dshift_contract::dense(e3->at(js, is)->data(), {1, 5, 3, 4, 6, 0}, nact));
                 // e3[js,is](j0,j1,j3,j2,j6,j7) += -2 Rmat(j0,j1,j5,j2,j6,j7) * fockact_(j3,j5)
@@ -2605,6 +2633,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 dshift_contract::contract(4.0, dshift_contract::dense(Rmat->data(), {1, 2, 3, 3, 2, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {5}, {nact}, {4}, {nact}), dshift_contract::dense(e2->at(js, is)->data(), {5, 4, 1, 0}, nact));
                 // e2[js,is](j3,j4,j0,j7) += -2 Rmat(j0,j5,j5,j6,j6,j7) * fockact_(j3,j4)
                 dshift_contract::contract(-2.0, dshift_contract::dense(Rmat->data(), {1, 3, 3, 2, 2, 0}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {5}, {nact}, {4}, {nact}), dshift_contract::dense(e2->at(js, is)->data(), {5, 4, 1, 0}, nact));
+                }
               }
             }
           }
@@ -2667,9 +2696,11 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
   for (size_t is = 0; is != nstates; ++is)
     for (size_t js = 0; js != nstates; ++js)
       if (!info_->sssr() || is == js) {
-        e1->at(is,js)->allreduce();
-        e2->at(is,js)->allreduce();
-        e3->at(is,js)->allreduce();
+        if (use_ci) {
+          e1->at(is,js)->allreduce();
+          e2->at(is,js)->allreduce();
+          e3->at(is,js)->allreduce();
+        }
         e4->at(is,js)->allreduce();
         // e4_ss = 2*(R_arst - R_rist). Each rank receives the same summed weight.
         if (direct4_weights)

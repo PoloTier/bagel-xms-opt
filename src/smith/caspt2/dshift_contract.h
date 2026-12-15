@@ -42,14 +42,6 @@ namespace SMITH {
 namespace dshift_contract {
 
 constexpr int MaxRank = 8;
-
-// Selects the legacy loop nests (true) or the generated contractions (false) inside
-// make_d2_imag.  An inline function's static is shared by all translation units, so the
-// switch needs no change to MSCASPT2.h (and no rebuild of the SMITH task files).
-inline bool& legacy_flag() {
-  static bool flag = false;
-  return flag;
-}
 constexpr long ParallelThreshold = 1L << 14;
 
 struct TView {

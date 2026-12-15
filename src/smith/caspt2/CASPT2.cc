@@ -194,6 +194,7 @@ CASPT2::CASPT2::CASPT2(const CASPT2& cas) : SpinFreeMethod(cas) {
   xmsmat_  = cas.xmsmat_;
   energy_  = cas.energy_;
   pt2energy_ = cas.pt2energy_;
+  t1_self_norm_ = cas.t1_self_norm_;
 
   // sall is changed in gradient and nacme codes while the others are not
   t2all_ = cas.t2all_;
@@ -284,28 +285,53 @@ void CASPT2::CASPT2::solve() {
   // here avoids rebuilding the full residual DAG once more for every state.
   // An imaginary shift does not have this simple linear form and retains the
   // explicit unshifted residual evaluation.
+  t1_self_norm_.assign(nstates_, 0.0);
+  const std::string& ortho_norm_mode = ::bagel::smith_opt::active_config().orthogonal_norm;
+  const bool can_ortho_norm =
+      (ortho_norm_mode != "off") && info_->sssr() && info_->orthogonal_basis() && t_orthogonal_ && mpi__->size() == 1;
   for (int istate = 0; istate != nstates_; ++istate) {
-    n = init_residual();
     double norm = 0.0;
-    for (int jst = 0; jst != nstates_; ++jst) { // bra
-      for (int ist = 0; ist != nstates_; ++ist) { // ket
-        if (info_->sssr() && (jst != istate || ist != istate))
-          continue;
-        set_rdm(jst, ist);
-        t2 = t2all_[istate]->at(ist);
-        shared_ptr<Queue> normq = make_normq(true, jst == ist);
+    if (can_ortho_norm) {
+      norm = t_orthogonal_->metric_dot(*t_orthogonal_, istate, 2);
+      if (ortho_norm_mode == "check") {
+        n = init_residual();
+        set_rdm(istate, istate);
+        t2 = t2all_[istate]->at(istate);
+        shared_ptr<Queue> normq = make_normq(true, true);
         while (!normq->done())
           normq->next_compute();
-        norm += dot_product_transpose(n, t2all_[istate]->at(jst));
+        const double ref_norm = dot_product_transpose(n, t2all_[istate]->at(istate));
+        const double diff = std::abs(norm - ref_norm);
+        cout << "ORTHO_NORM_CHECK stage=energy state=" << istate
+             << " fast=" << setprecision(12) << norm
+             << " ref=" << ref_norm << " diff=" << scientific << setprecision(3) << diff << defaultfloat << endl;
+        if (!(diff <= 1.0e-10 * std::max(1.0, std::abs(ref_norm))))
+          throw std::runtime_error("ORTHO_NORM_CHECK failed in energy stage");
+      }
+    } else {
+      n = init_residual();
+      for (int jst = 0; jst != nstates_; ++jst) { // bra
+        for (int ist = 0; ist != nstates_; ++ist) { // ket
+          if (info_->sssr() && (jst != istate || ist != istate))
+            continue;
+          set_rdm(jst, ist);
+          t2 = t2all_[istate]->at(ist);
+          shared_ptr<Queue> normq = make_normq(true, jst == ist);
+          while (!normq->done())
+            normq->next_compute();
+          norm += dot_product_transpose(n, t2all_[istate]->at(jst));
+        }
       }
     }
+    t1_self_norm_[istate] = norm;
 
     const double shifted_energy = energy_[istate] + (*eref_)(istate,istate);
     if (info_->shift_imag() && info_->shift() != 0.0) {
       if (projected_residual_enabled(*info_) && t_orthogonal_ && is_state_converged(t_orthogonal_.get(), istate)) {
-        auto tcovar = t_orthogonal_->get_contravariant(istate, true);
         const double shift2 = info_->shift() * info_->shift();
-        const double cx = detail::real(tcovar->dot_product(*t_orthogonal_->data(istate)));
+        const double cx = (info_->sssr() && mpi__->size() == 1)
+            ? t_orthogonal_->metric_dot(*t_orthogonal_, istate, 1)
+            : detail::real(t_orthogonal_->get_contravariant(istate, true)->dot_product(*t_orthogonal_->data(istate)));
         pt2energy_[istate] = shifted_energy - shift2 * cx;
         if (istate + 1 == nstates_)
           cout << "PROJECTED_RESIDUAL_REUSE states=" << nstates_
@@ -1500,14 +1526,18 @@ void CASPT2::CASPT2::solve_gradient(const int targetJ, const int targetI, shared
     cout << endl;
   } else {
     // in case when CASPT2 is not variational...
-    MSCASPT2::MSCASPT2 ms(*this);
+    const bool skip_den2 = nocider && ::bagel::smith_opt::active_config().nocider_prune;
+    MSCASPT2::MSCASPT2 ms(*this, !skip_den2);
     ms.solve_gradient(targetJ, targetI, nocider);
     den1_ = ms.rdm11();
     den2_ = ms.rdm12();
     if (info_->shift_imag()) {
       correlated_norm_imag_ = ms.nimag();
     }
-    Den1_ = ms.rdm21();
+    if (!skip_den2)
+      Den1_ = ms.rdm21();
+    else
+      Den1_.reset();
     if (!nocider)
       ci_deriv_ = ms.ci_deriv();
     dcheck_ = ms.dcheck();
@@ -1524,21 +1554,50 @@ void CASPT2::CASPT2::solve_gradient(const int targetJ, const int targetI, shared
       normq->next_compute();
     correlated_norm_[0] = dot_product_transpose(n, t2);
   } else {
-    n = init_residual();
+    const std::string& ortho_norm_mode = ::bagel::smith_opt::active_config().orthogonal_norm;
+    const bool can_ortho_norm =
+        (ortho_norm_mode != "off") && info_->sssr() && info_->orthogonal_basis()
+        && t_orthogonal_ && l_orthogonal_ && mpi__->size() == 1;
+    if (!can_ortho_norm || ortho_norm_mode == "check")
+      n = init_residual();
     for (int istate = 0; istate != nstates_; ++istate) {
       double tmp = 0.0;
       double tmp2 = 0.0;
-      for (int jst = 0; jst != nstates_; ++jst) { // bra
-        for (int ist = 0; ist != nstates_; ++ist) { // ket
-          if (info_->sssr() && (jst != istate || ist != istate))
-            continue;
-          set_rdm(jst, ist);
-          t2 = t2all_[istate]->at(ist);
-          shared_ptr<Queue> normq = make_normq(true, jst == ist);
+      if (can_ortho_norm) {
+        tmp = t_orthogonal_->metric_dot(*l_orthogonal_, istate, 2);
+        tmp2 = (static_cast<int>(t1_self_norm_.size()) == nstates_)
+            ? t1_self_norm_[istate]
+            : t_orthogonal_->metric_dot(*t_orthogonal_, istate, 2);
+        if (ortho_norm_mode == "check") {
+          set_rdm(istate, istate);
+          t2 = t2all_[istate]->at(istate);
+          shared_ptr<Queue> normq = make_normq(true, true);
           while (!normq->done())
             normq->next_compute();
-          tmp += dot_product_transpose(n, lall_[istate]->at(jst));
-          tmp2 += dot_product_transpose(n, t2all_[istate]->at(jst));
+          const double ref_tl = dot_product_transpose(n, lall_[istate]->at(istate));
+          const double ref_tt = dot_product_transpose(n, t2all_[istate]->at(istate));
+          const double diff_tl = std::abs(tmp - ref_tl);
+          const double diff_tt = std::abs(tmp2 - ref_tt);
+          cout << "ORTHO_NORM_CHECK stage=grad state=" << istate
+               << " diff_tl=" << scientific << setprecision(3) << diff_tl
+               << " diff_tt=" << diff_tt << defaultfloat << endl;
+          if (!(diff_tl <= 1.0e-10 * std::max(1.0, std::abs(ref_tl)))
+              || !(diff_tt <= 1.0e-10 * std::max(1.0, std::abs(ref_tt))))
+            throw std::runtime_error("ORTHO_NORM_CHECK failed in gradient stage");
+        }
+      } else {
+        for (int jst = 0; jst != nstates_; ++jst) { // bra
+          for (int ist = 0; ist != nstates_; ++ist) { // ket
+            if (info_->sssr() && (jst != istate || ist != istate))
+              continue;
+            set_rdm(jst, ist);
+            t2 = t2all_[istate]->at(ist);
+            shared_ptr<Queue> normq = make_normq(true, jst == ist);
+            while (!normq->done())
+              normq->next_compute();
+            tmp += dot_product_transpose(n, lall_[istate]->at(jst));
+            tmp2 += dot_product_transpose(n, t2all_[istate]->at(jst));
+          }
         }
       }
       correlated_norm_[istate] = tmp;

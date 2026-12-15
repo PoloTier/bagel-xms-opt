@@ -113,6 +113,17 @@ struct SmithOptConfig {
   bool rma_scratch_pool = true;
   size_t rma_scratch_pool_max_mb = 2048;
   bool rma_scratch_stats_detail = false;
+
+  // General multi-module optimizations (pure-JSON controls)
+  bool local_rma = false;
+  bool ci_three_diagonal = false;
+  bool nocider_prune = false;
+  std::string orthogonal_norm = "off";  // "off" | "check" | "auto"
+  std::string state_parallel = "off";   // "off" | "check" | "auto"
+  int state_teams = 0;                  // 0 = auto
+  int state_inner_threads = 0;          // 0 = auto
+  size_t state_memory_mb = 4096;        // extra worker scratch budget (MiB)
+  bool state_check = false;
 };
 
 namespace detail {
@@ -263,6 +274,14 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
     throw std::invalid_argument("smith_opt.rdm4_slab_rows must be >= 0");
   cfg.rdm4_dispatch_log = sub->get<std::string>("rdm4_dispatch_log", "");
   cfg.rdm4_csf_table = sub->get<std::string>("rdm4_csf_table", "");
+  if (cfg.rdm4_csf_table.empty()) {
+    std::string ci_basis = smith_or_method_idata->get<std::string>("ci_basis", "");
+    std::transform(ci_basis.begin(), ci_basis.end(), ci_basis.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ci_basis == "csf") {
+      cfg.rdm4_csf_table = smith_or_method_idata->get<std::string>("csf_table", "");
+    }
+  }
   cfg.ci_derivative = sub->get<std::string>("ci_derivative", "packed");
   if (cfg.ci_derivative != "packed" && cfg.ci_derivative != "legacy")
     throw std::invalid_argument("smith_opt.ci_derivative must be packed or legacy");
@@ -325,6 +344,27 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
     cfg.rma_scratch_pool_max_mb = 2048;
     cfg.rma_scratch_stats_detail = false;
   }
+
+  cfg.local_rma = sub->get<bool>("local_rma", true);
+  cfg.ci_three_diagonal = sub->get<bool>("ci_three_diagonal", true);
+  cfg.nocider_prune = sub->get<bool>("nocider_prune", true);
+  cfg.orthogonal_norm = sub->get<std::string>("orthogonal_norm", "auto");
+  if (cfg.orthogonal_norm != "off" && cfg.orthogonal_norm != "check" && cfg.orthogonal_norm != "auto")
+    throw std::invalid_argument("smith_opt.orthogonal_norm must be off, check, or auto");
+  cfg.state_parallel = sub->get<std::string>("state_parallel", "auto");
+  if (cfg.state_parallel != "off" && cfg.state_parallel != "check" && cfg.state_parallel != "auto")
+    throw std::invalid_argument("smith_opt.state_parallel must be off, check, or auto");
+  cfg.state_teams = sub->get<int>("state_teams", 0);
+  if (cfg.state_teams < 0)
+    throw std::invalid_argument("smith_opt.state_teams must be >= 0");
+  cfg.state_inner_threads = sub->get<int>("state_inner_threads", 0);
+  if (cfg.state_inner_threads < 0)
+    throw std::invalid_argument("smith_opt.state_inner_threads must be >= 0");
+  const long long st_mb = sub->get<long long>("state_memory_mb", 4096LL);
+  if (st_mb < 0)
+    throw std::invalid_argument("smith_opt.state_memory_mb must be >= 0");
+  cfg.state_memory_mb = static_cast<size_t>(st_mb);
+  cfg.state_check = sub->get<bool>("state_check", cfg.state_parallel == "check");
 
   return cfg;
 }
