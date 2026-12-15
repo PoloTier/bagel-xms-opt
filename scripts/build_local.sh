@@ -40,9 +40,14 @@ CONFIGURE_ARGS=(
   "--prefix=$PREFIX"
 )
 
+# Prevent dual OpenMP runtime loading (libgomp + libiomp5) on GCC/RHEL toolchains:
+# libiomp5 implements the full GOMP_* ABI, so --as-needed drops redundant libgomp.so.1.
+LDFLAGS_EFFECTIVE="-Wl,--as-needed ${LDFLAGS:-}"
+
 "$REPO_ROOT/configure" "${CONFIGURE_ARGS[@]}" \
   CXXFLAGS="${CXXFLAGS:--O2 -g0 -DNDEBUG}" \
-  CFLAGS="${CFLAGS:--O2 -g0 -DNDEBUG}"
+  CFLAGS="${CFLAGS:--O2 -g0 -DNDEBUG}" \
+  LDFLAGS="$LDFLAGS_EFFECTIVE"
 
 make -j"$JOBS"
 make install
