@@ -11,6 +11,7 @@
 .libs/
 .deps/
 Makefile
+!/tools/rma_scratch_pool/Makefile
 config.status
 config.log
 libtool
