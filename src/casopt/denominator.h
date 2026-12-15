@@ -443,6 +443,12 @@ inline std::shared_ptr<RotFile> compute_denom_exact_batched(
       }
     }
 
+    // Parallel MO-diagonal projections across columns in S_chunk.
+    // kind==1 (+2 ca) and kind==2 (+4 ca) can share the same active index pi.idx in one chunk,
+    // so stage their ca contributions into disjoint buffers and reduce deterministically after the parallel region.
+    const size_t ca_size = static_cast<size_t>(nact) * static_cast<size_t>(nclosed);
+    std::vector<double> ca_gamma2(ca_size, 0.0);
+    std::vector<double> ca_gamma1(ca_size, 0.0);
     const int nt = std::min(nthr_proj, std::max(1, static_cast<int>(items.size())));
 #ifdef _OPENMP
     #pragma omp parallel num_threads(nt) if (nt > 1 && !omp_in_parallel())
@@ -468,14 +474,20 @@ inline std::shared_ptr<RotFile> compute_denom_exact_batched(
           daxpy_(nvirt, +2.0, d_buf.data(), 1, denom->ptr_va() + static_cast<size_t>(pi.idx) * nvirt, 1);
           if (nclosed > 0) {
             symmetric_mo_diagonal(Sj, nao, C_ptr, ldC, nclosed, tmp_SX.data(), d_buf.data());
-            daxpy_(nclosed, +2.0, d_buf.data(), 1, denom->ptr_ca() + static_cast<size_t>(pi.idx) * nclosed, 1);
+            std::copy_n(d_buf.data(), nclosed, ca_gamma2.data() + static_cast<size_t>(pi.idx) * nclosed);
           }
         } else {
           // kind == 2: +4.0 to ca
-          symmetric_mo_diagonal(Sj, nao, C_ptr, ldC, nclosed, tmp_SX.data(), d_buf.data());
-          daxpy_(nclosed, +4.0, d_buf.data(), 1, denom->ptr_ca() + static_cast<size_t>(pi.idx) * nclosed, 1);
+          if (nclosed > 0) {
+            symmetric_mo_diagonal(Sj, nao, C_ptr, ldC, nclosed, tmp_SX.data(), d_buf.data());
+            std::copy_n(d_buf.data(), nclosed, ca_gamma1.data() + static_cast<size_t>(pi.idx) * nclosed);
+          }
         }
       }
+    }
+    if (ca_size > 0) {
+      daxpy_(ca_size, +2.0, ca_gamma2.data(), 1, denom->ptr_ca(), 1);
+      daxpy_(ca_size, +4.0, ca_gamma1.data(), 1, denom->ptr_ca(), 1);
     }
   }
 

@@ -234,6 +234,8 @@ void CASSecond::compute() {
     // Milestone 3: Trust-region ratio check for adaptive_micro / relaxed_ah / thc
     if (!want_sosci_lbfgs && casopt_cfg.enabled &&
         (casopt_cfg.adaptive_micro || want_relaxed_ah || thc_k.ready) && tr_has_prev) {
+      // Consume previous step record once so transitioning off trust-region cannot read stale history.
+      tr_has_prev = false;
       const double dE = energy_av() - tr_prev_energy;
       const double rho = (tr_prev_dm < -1.0e-14) ? (dE / tr_prev_dm) : (dE <= 1.0e-12 ? 1.0 : -1.0);
       if (dE > 1.0e-8 && rho < casopt_cfg.trust_accept && tr_prev_step_norm > 1.0e-3) {

@@ -22,13 +22,15 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
     throw std::invalid_argument("invalid native CSF Davidson parameters");
   if (previous && (previous->ndim()!=rows || previous->mdim()!=states))
     throw std::invalid_argument("incompatible CSF reference guess dimensions");
-  csf_sigma::Operator op(table);
+  auto op = csf_sigma::cached_operator(table);
+  const bool use_batch = casopt::active_config().csf_sigma_batch;
   std::vector<double> c(rows), pairs, work, image;
+  csf_sigma::BatchScratch batch_scratch;
   const auto diagonal=hamiltonian_diagonal(*table,jop);
   auto apply=[&](const double* trial) {
     std::copy_n(trial,rows,c.data());
-    op.prepare(c,pairs);
-    op.apply(pairs,jop,work,image);
+    op->prepare(c,pairs);
+    op->apply(pairs,jop,work,image);
   };
   std::vector<std::shared_ptr<const Matrix>> trials(states),images(states);
   if (previous) {
@@ -43,12 +45,28 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
       return diagonal[a]==diagonal[b] ? a<b : diagonal[a]<diagonal[b];
     });
     Matrix model(m,m,true);
-    std::vector<double> unit(rows,0.);
-    for (size_t j=0; j<m; ++j) {
-      unit[order[j]]=1.;
-      apply(unit.data());
-      for (size_t i=0; i<m; ++i) model.element(i,j)=image[order[i]];
-      unit[order[j]]=0.;
+    if (use_batch && m > 1) {
+      std::vector<std::vector<double>> unit_vecs(m, std::vector<double>(rows, 0.0));
+      std::vector<std::vector<double>> unit_imgs(m, std::vector<double>(rows, 0.0));
+      std::vector<const double*> t_ptrs(m);
+      std::vector<double*> s_ptrs(m);
+      for (size_t j = 0; j < m; ++j) {
+        unit_vecs[j][order[j]] = 1.0;
+        t_ptrs[j] = unit_vecs[j].data();
+        s_ptrs[j] = unit_imgs[j].data();
+      }
+      op->apply_batch(jop, t_ptrs, s_ptrs, batch_scratch);
+      for (size_t j = 0; j < m; ++j)
+        for (size_t i = 0; i < m; ++i)
+          model.element(i, j) = unit_imgs[j][order[i]];
+    } else {
+      std::vector<double> unit(rows,0.);
+      for (size_t j=0; j<m; ++j) {
+        unit[order[j]]=1.;
+        apply(unit.data());
+        for (size_t i=0; i<m; ++i) model.element(i,j)=image[order[i]];
+        unit[order[j]]=0.;
+      }
     }
     VectorB eigenvalues(m);
     model.diagonalize(eigenvalues);
@@ -71,13 +89,29 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
   std::cout<<"  === FCI iteration ==="<<std::endl<<std::endl;
   for (int iter=0; iter<maxiter; ++iter) {
     const auto start=std::chrono::steady_clock::now();
-    for (int s=0; s<states; ++s) {
-      images[s].reset();
-      if (!trials[s]) continue;
-      apply(trials[s]->data());
-      auto sigma=std::make_shared<Matrix>(rows,1,true);
-      std::copy_n(image.data(),rows,sigma->data());
-      images[s]=sigma;
+    if (use_batch) {
+      std::vector<const double*> active_trials;
+      std::vector<double*> active_sigmas;
+      active_trials.reserve(states);
+      active_sigmas.reserve(states);
+      for (int s = 0; s < states; ++s) {
+        images[s].reset();
+        if (!trials[s]) continue;
+        auto sigma = std::make_shared<Matrix>(rows, 1, true);
+        active_trials.push_back(trials[s]->data());
+        active_sigmas.push_back(sigma->data());
+        images[s] = sigma;
+      }
+      op->apply_batch(jop, active_trials, active_sigmas, batch_scratch);
+    } else {
+      for (int s=0; s<states; ++s) {
+        images[s].reset();
+        if (!trials[s]) continue;
+        apply(trials[s]->data());
+        auto sigma=std::make_shared<Matrix>(rows,1,true);
+        std::copy_n(image.data(),rows,sigma->data());
+        images[s]=sigma;
+      }
     }
     auto energies=davidson.compute(trials,images);
     auto residuals=davidson.residual();
@@ -106,19 +140,44 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
     // Reapply H after the final subspace rotation. This independent audit is
     // also valid for a one-step solve when the model spans the singlet space.
     double max_rms=0.;
-    for (int s=0;s<states;++s) {
-      const double* vec=roots[s]->data();
-      apply(vec);
-      double square=0.;
-      for (size_t i=0;i<rows;++i) {
-        const double residual=image[i]-energies[s]*vec[i];
-        square+=residual*residual;
+    if (use_batch && states > 1) {
+      std::vector<const double*> root_ptrs(states);
+      std::vector<std::vector<double>> root_imgs(states, std::vector<double>(rows, 0.0));
+      std::vector<double*> img_ptrs(states);
+      for (int s = 0; s < states; ++s) {
+        root_ptrs[s] = roots[s]->data();
+        img_ptrs[s] = root_imgs[s].data();
       }
-      const double rms=std::sqrt(square/table->ndet());
-      if (!std::isfinite(rms) || rms>=tolerance) throw std::runtime_error("native CSF FCI failed independent residual audit");
-      max_rms=std::max(max_rms,rms);
-      std::copy_n(vec,rows,out->element_ptr(0,s));
-      energies[s]+=core;
+      op->apply_batch(jop, root_ptrs, img_ptrs, batch_scratch);
+      for (int s = 0; s < states; ++s) {
+        const double* vec = roots[s]->data();
+        double square = 0.0;
+        for (size_t i = 0; i < rows; ++i) {
+          const double residual = root_imgs[s][i] - energies[s] * vec[i];
+          square += residual * residual;
+        }
+        const double rms = std::sqrt(square / table->ndet());
+        if (!std::isfinite(rms) || rms >= tolerance)
+          throw std::runtime_error("native CSF FCI failed independent residual audit");
+        max_rms = std::max(max_rms, rms);
+        std::copy_n(vec, rows, out->element_ptr(0, s));
+        energies[s] += core;
+      }
+    } else {
+      for (int s=0;s<states;++s) {
+        const double* vec=roots[s]->data();
+        apply(vec);
+        double square=0.;
+        for (size_t i=0;i<rows;++i) {
+          const double residual=image[i]-energies[s]*vec[i];
+          square+=residual*residual;
+        }
+        const double rms=std::sqrt(square/table->ndet());
+        if (!std::isfinite(rms) || rms>=tolerance) throw std::runtime_error("native CSF FCI failed independent residual audit");
+        max_rms=std::max(max_rms,rms);
+        std::copy_n(vec,rows,out->element_ptr(0,s));
+        energies[s]+=core;
+      }
     }
     std::printf("NATIVE_CSF_FCI_DONE roots=%d iterations=%d true_max_rms=%.16e threshold=%.16e\n",states,iter+1,max_rms,tolerance);
     return {energies,out};

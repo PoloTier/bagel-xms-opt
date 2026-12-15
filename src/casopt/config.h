@@ -73,6 +73,7 @@ struct CasOptConfig {
   bool z_response_cache = false;
   bool z_kh_cache = false;
   bool z_allow_unconverged = false;
+  bool csf_sigma_batch = true;
 };
 
 inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idata) {
@@ -85,14 +86,14 @@ inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idat
   if (!cfg.enabled) return cfg;
 
   cfg.profile = sub->get<bool>("profile", false);
-  cfg.df_store = sub->get<std::string>("df_store", "native");
+  cfg.df_store = sub->get<std::string>("df_store", "packed_whitened");
   cfg.df_aux_tile = std::max(1, sub->get<int>("df_aux_tile", 32));
   cfg.df_pair_tile = std::max(64, sub->get<int>("df_pair_tile", 2048));
   cfg.memory_mib = std::max(512, sub->get<int>("memory_mib", 8192));
-  cfg.active_cache = sub->get<bool>("active_cache", false);
+  cfg.active_cache = sub->get<bool>("active_cache", true);
 
   cfg.denominator = sub->get<std::string>("denominator", "exact_batched");
-  cfg.hessian = sub->get<std::string>("hessian", "native");
+  cfg.hessian = sub->get<std::string>("hessian", "df_projected");
   cfg.optimizer_model = sub->get<std::string>("optimizer_model", "orbital_ah");
   cfg.adaptive_micro = sub->get<bool>("adaptive_micro", false);
   cfg.micro_eta_min = sub->get<double>("micro_eta_min", 0.05);
@@ -135,9 +136,10 @@ inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idat
   cfg.z_det_audit = sub->get<bool>("z_det_audit", false);
   cfg.z_refine = sub->get<bool>("z_refine", false);
   cfg.z_csf_krylov = sub->get<bool>("z_csf_krylov", false);
-  cfg.z_response_cache = sub->get<bool>("z_response_cache", false);
-  cfg.z_kh_cache = sub->get<bool>("z_kh_cache", false);
+  cfg.z_response_cache = sub->get<bool>("z_response_cache", true);
+  cfg.z_kh_cache = sub->get<bool>("z_kh_cache", true);
   cfg.z_allow_unconverged = sub->get<bool>("z_allow_unconverged", false);
+  cfg.csf_sigma_batch = sub->get<bool>("csf_sigma_batch", true);
 
   // Strict enum validation
   if (cfg.df_store != "native" && cfg.df_store != "packed_whitened")
