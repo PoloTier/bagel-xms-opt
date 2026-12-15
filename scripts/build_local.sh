@@ -51,6 +51,9 @@ LDFLAGS_EFFECTIVE="-Wl,--as-needed ${LDFLAGS:-}"
 
 make -j"$JOBS"
 make install
+if [[ -d "$REPO_ROOT/src/basis" && -d "$PREFIX/share" ]]; then
+  cp -n "$REPO_ROOT/src/basis/"*.json "$PREFIX/share/" 2>/dev/null || true
+fi
 
 echo "=== Build complete ==="
 echo "  BAGEL    : $PREFIX/bin/BAGEL"

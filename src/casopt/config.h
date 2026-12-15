@@ -73,7 +73,9 @@ struct CasOptConfig {
   bool z_response_cache = false;
   bool z_kh_cache = false;
   bool z_allow_unconverged = false;
-  bool csf_sigma_batch = true;
+  // Opt-in multi-root batched CSF sigma; default false keeps per-root working
+  // sets L3-resident while reusing csf_sigma::cached_operator(table).
+  bool csf_sigma_batch = false;
 };
 
 inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idata) {
@@ -139,7 +141,7 @@ inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idat
   cfg.z_response_cache = sub->get<bool>("z_response_cache", true);
   cfg.z_kh_cache = sub->get<bool>("z_kh_cache", true);
   cfg.z_allow_unconverged = sub->get<bool>("z_allow_unconverged", false);
-  cfg.csf_sigma_batch = sub->get<bool>("csf_sigma_batch", true);
+  cfg.csf_sigma_batch = sub->get<bool>("csf_sigma_batch", false);
 
   // Strict enum validation
   if (cfg.df_store != "native" && cfg.df_store != "packed_whitened")
