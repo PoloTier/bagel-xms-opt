@@ -1,5 +1,7 @@
 // Real singlet Z-response vectors in orbital and spin-adapted CI coordinates.
+// Strictly JSON-controlled via casopt::active_config() (zero getenv()).
 #pragma once
+#include <src/casopt/context.h>
 #include <src/ci/fci/csf_rdm4.h>
 #include <src/ci/fci/mofile.h>
 #include <src/util/f77.h>
@@ -28,10 +30,6 @@ inline void project(Matrix& ci, const Matrix& references, bool project_all) {
   }
 }
 
-// Diag(H) in the CSF basis. Write g_A[J]=<I|S_A|J>, where S_A is the
-// symmetric, packed spin-free excitation operator. H_II=sum_A h_A g_A[I]
-// + (1/2) sum_{J,A,B} g_A[J] V_AB g_B[J]. Group sparse links by J.
-// This visits only the pairs present for a fixed I,J and never constructs H.
 inline std::vector<double> hamiltonian_diagonal(const csf_rdm4::Table& table, const MOFile& jop) {
   const size_t n=table.norb(), rows=table.ncsf(), pairs=n*(n+1)/2;
   if (jop.hz() || jop.sizeij()!=static_cast<int>(pairs))
@@ -90,7 +88,6 @@ inline std::shared_ptr<Matrix> ci_denominator(const csf_rdm4::Table& table, cons
     double* column=out->element_ptr(0,s);
     for (size_t i=0; i<diagonal.size(); ++i) {
       const double d=diagonal[i]-active_energies[s];
-      // Only the iterative preconditioner is regularised at zero, in unscaled Eh.
       column[i]=std::copysign(std::max(std::abs(d),1.e-8),d)/(lambda*lambda);
     }
   }
@@ -104,10 +101,6 @@ inline void precondition(Vector& v, const Matrix& orb_denom, const Matrix& ci_de
   project(*v.second(),references,project_all);
 }
 
-// The action and source are the constrained CSF equations. In each cycle
-// reapply the operator to the accumulated solution to audit b+A*z. The RMS
-// denominator is the determinant dimension of the existing physical metric:
-// an orthonormal CSF expansion preserves the squared norm but changes row count.
 template<class Apply,class Precondition>
 std::shared_ptr<Vector> solve(const std::shared_ptr<Vector>& source, int budget, double tolerance,
                               double lambda, size_t ndet, Apply apply, Precondition precond) {
@@ -131,6 +124,7 @@ std::shared_ptr<Vector> solve(const std::shared_ptr<Vector>& source, int budget,
   auto solution=source->clone();
   solution->zero();
   auto defect=source->copy();
+  const double cycle_drop = casopt::active_config().z_cycle_drop;
   int steps=0, cycles=0;
   double audits_s=0;
   while (measure(*defect)>=tolerance && budget-steps-cycles>=2) {
@@ -153,7 +147,7 @@ std::shared_ptr<Vector> solve(const std::shared_ptr<Vector>& source, int budget,
       residual->scale(scale);
       inner=measure(*residual);
       if (inner<0.99*best) {best=inner; stale=0;} else ++stale;
-      if (inner<std::max(tolerance,start*1.e-3) || stale>=12 || local>=available) break;
+      if (inner<std::max(tolerance,start*cycle_drop) || stale>=12 || local>=available) break;
       trial=residual;
       precond(trial);
       normalise(*trial);

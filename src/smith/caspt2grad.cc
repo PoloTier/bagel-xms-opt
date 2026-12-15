@@ -23,9 +23,12 @@
 //
 
 #include <bagel_config.h>
+#include <src/ci/fci/native_csf/native_context.h>
+
 
 #include <src/scf/hf/fock.h>
 #include <src/grad/cpcasscf.h>
+#include <src/casopt/context.h>
 #include <src/grad/gradeval.h>
 #include <src/multi/casscf/cassecond.h>
 #include <src/multi/casscf/casnoopt.h>
@@ -45,6 +48,17 @@ CASPT2Grad::CASPT2Grad(shared_ptr<const PTree> inp, shared_ptr<const Geometry> g
 #ifdef COMPILE_SMITH
   Timer timer;
 
+  native_csf::Context reference_context;
+  const bool use_csf=native_csf::requested(inp);
+  native_csf::TargetScope ref_scope(use_csf ? &reference_context : nullptr);
+  if (use_csf) {
+    reference_context.table_path=inp->get<string>("csf_table");
+    if (mpi__->size()!=1 || inp->get<int>("nspin",0)!=0 || inp->get<bool>("hyperfine",false))
+      throw invalid_argument("ci_basis=csf requires a real singlet gradient on one MPI rank");
+    auto options=inp->get_child("smith");
+    if (!options->get<bool>("xms",false) || inp->get<int>("nstate",1)<2 || !options->get<bool>("ms",true))
+      throw invalid_argument("ci_basis=csf gradient requires a multistate XMS-CASPT2 reference");
+  }
   // compute CASSCF first
   if (inp->get<string>("algorithm", "") != "noopt") {
     auto cas = make_shared<CASSecond>(inp, geom, ref);
@@ -60,6 +74,11 @@ CASPT2Grad::CASPT2Grad(shared_ptr<const PTree> inp, shared_ptr<const Geometry> g
       fci_ = cas->fci();
     thresh_ = cas->thresh();
   }
+
+  // The response solve can be tightened independently of the CASSCF and PT2 amplitudes.
+  thresh_ = inp->get<double>("zthresh", thresh_);
+  if (!(thresh_ > 0.0) || !std::isfinite(thresh_))
+    throw std::invalid_argument("CASPT2 gradient zthresh must be finite and positive");
 
   // gradient/property calculation
   do_hyperfine_ = inp->get<bool>("hyperfine", false);
@@ -80,10 +99,18 @@ void CASPT2Grad::compute() {
   // construct SMITH here
   shared_ptr<PTree> smithinput = idata_->get_child("smith");
 
+  if (native_csf::requested(idata_)) {
+    smithinput->put("ci_basis","csf");
+    smithinput->put("csf_table",idata_->get<string>("csf_table"));
+  }
   smithinput->put("_grad", true);
   smithinput->put("_hyperfine", do_hyperfine_);
 
   smith_ = make_shared<Smith>(smithinput, ref_->geom(), ref_);
+  // CPCASSCF uses the reference's full virtual count for the zcore
+  // block. A truncated MO coefficient matrix has fewer columns.
+  if (smithinput->get<int>("nfrozenvirt",0)>0)
+    throw invalid_argument("Analytic XMS-CASPT2 gradients/NACME require nfrozenvirt=0 for CPCASSCF");
   smith_->compute();
 #endif
 }
@@ -174,7 +201,7 @@ void CASPT2Grad::compute_gradient(const int istate, const int jstate, shared_ptr
 
   coeff_ = smith_->coeff();
 
-  if (nact && !nocider)
+  if (nact && !nocider && !native_csf::current())
     cideriv_ = smith_->cideriv()->copy();
   ncore_   = smith_->algo()->info()->ncore();
   wf1norm_ = smith_->wf1norm();
@@ -251,7 +278,15 @@ void CASPT2Grad::compute_gradient(const int istate, const int jstate, shared_ptr
 
     const double energy1 = smith_->algo()->energy(istate);
     const double energy2 = smith_->algo()->energy(jstate);
-    cout << "    * Energy gap is:       " << setprecision(10) << (energy1 - energy2) * au2eV__ << " eV" << endl << endl;
+    cout << "    * Energy gap is:       " << setprecision(10) << (energy1 - energy2) * au2eV__ << " eV" << endl;
+    // Unchanged numerics (full NACME scaled by 1/(E_j - E_i) -> <i|d/dR j>); marker printed so that
+    // drivers can verify the convention, which multi/casscf/casgrad.cc now shares. Only for
+    // nacmtype full: interstate/etf/noweight are not the full derivative coupling (and this
+    // function is also called with "interstate" for transition dipoles). Printed after the gap
+    // line: parsers expect "Target states" and "Energy gap" adjacent.
+    if (nacmtype->is_full())
+      cout << "    * NACME convention: <target|d/dR target2> (nacmtype full)" << endl;
+    cout << endl;
   } else {
     energy_ = smith_->algo()->energy(istate);
     cout << "    * CASPT2 energy:  " << setprecision(12) << setw(15) << energy_ << endl;
@@ -289,6 +324,13 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
   const int istate = gradinfo->target_state();
   const int jstate = (jobtitle == "nacme") ? gradinfo->target_state2() : istate;
 
+  native_csf::Context ctx;
+  const bool native=native_csf::requested(task_->idata()) && gradinfo->cider_eval();
+  if (native) {
+    ctx.table_path=task_->idata()->get<string>("csf_table");
+    ctx.audit=task_->idata()->get<bool>("csf_audit",false);
+  }
+  native_csf::TargetScope scope(native ? &ctx : nullptr);
   task_->compute_gradient(istate, jstate, gradinfo->nacmtype(), !gradinfo->cider_eval());
 
   Timer timer;
@@ -358,10 +400,27 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
 
   // solve CPCASSCF
   shared_ptr<Matrix> g0 = yrs;
-  shared_ptr<Dvec> g1 = nact ? cider->copy() : make_shared<Dvec>(make_shared<Determinants>(), 1);
+  shared_ptr<Dvec> g1 = native ? nullptr : nact ? cider->copy() : make_shared<Dvec>(make_shared<Determinants>(), 1);
 
-  if (jobtitle == "nacme" && (gradinfo->nacmtype()->is_full() || gradinfo->nacmtype()->is_etf()))
-    task_->augment_Y(d0ms, g0, g1, halfj, istate, jstate, egap);
+  if (jobtitle == "nacme" && (gradinfo->nacmtype()->is_full() || gradinfo->nacmtype()->is_etf())) {
+    if (native) {
+      g0->add_block(egap, 0, 0, nmobasis, nmobasis, *task_->vd1());
+      if (nact) {
+        if (!ctx.source) throw logic_error("missing native CSF derivative before NACME augment_Y");
+        const auto refs = ctx.reference(*ref->ciwfn()->civectors());
+        const int nst = ref->nstate();
+        for (int ist = 0; ist != nst; ++ist)
+          for (int jst = 0; jst != nst; ++jst)
+            if (ist != jst) {
+              const double fac = 0.5 * (task_->msrot(ist, istate) * task_->msrot(jst, jstate)
+                                      - task_->msrot(ist, jstate) * task_->msrot(jst, istate)) * egap;
+              daxpy_(ctx.source->ndim(), fac, refs->element_ptr(0, ist), 1, ctx.source->element_ptr(0, jst), 1);
+            }
+      }
+    } else {
+      task_->augment_Y(d0ms, g0, g1, halfj, istate, jstate, egap);
+    }
+  }
 
   timer.tick_print("Yrs non-Lagrangian terms");
 
@@ -376,6 +435,7 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
     civector = civec;
   }
   Timer ztimer;
+  casopt::ScopedConfigGuard casopt_guard(task_->idata());
   auto cp = make_shared<CPCASSCF>(grad, civector, halfj, ref, fci, ncore, task_->smith()->algo()->info()->shift_imag(), coeff);
   ztimer.tick_print("Z-CASSCF object construction");
   shared_ptr<const Matrix> zmat, xmat, smallz;
@@ -397,8 +457,13 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
   shared_ptr<const RDM<1>> zrdm1;
   shared_ptr<const RDM<2>> zrdm2;
   if (nact) {
-    auto detex = make_shared<Determinants>(nact, fci->nelea(), fci->neleb(), false, /*mute=*/true);
-    tie(zrdm1, zrdm2) = fci->compute_rdm12_av_from_dvec(ref->ciwfn()->civectors(), zvec, detex);
+    if (native) {
+      zrdm1=ctx.zrdm1;
+      zrdm2=ctx.zrdm2;
+    } else {
+      auto detex=make_shared<Determinants>(nact,fci->nelea(),fci->neleb(),false,true);
+      tie(zrdm1,zrdm2)=fci->compute_rdm12_av_from_dvec(ref->ciwfn()->civectors(),zvec,detex);
+    }
 
     shared_ptr<Matrix> zrdm1_mat = zrdm1->rdm1_mat(nclosed, false)->resize(nmobasis, nmobasis);
     zrdm1_mat->symmetrize();

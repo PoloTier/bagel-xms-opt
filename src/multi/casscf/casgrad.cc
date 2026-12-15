@@ -29,6 +29,7 @@
 #include <src/grad/gradeval.h>
 #include <src/grad/finite.h>
 #include <src/grad/cpcasscf.h>
+#include <src/casopt/context.h>
 #include <src/prop/multipole.h>
 #include <src/prop/moprint.h>
 
@@ -170,7 +171,14 @@ shared_ptr<GradFile> GradEval<CASSCF>::compute(const string jobtitle, shared_ptr
     if (jobtitle != "force") {
       cout << "  === " << to_upper(jobtitle) << " evaluation === " << endl << endl;
       cout << "    * " << to_upper(jobtitle) << " Target states: " << istate << " - " << jstate << endl;
-      cout << "    * Energy gap is:       " << setprecision(10) << egap * au2eV__ << " eV" << endl << endl;
+      cout << "    * Energy gap is:       " << setprecision(10) << egap * au2eV__ << " eV" << endl;
+      // Machine-readable marker: lets drivers distinguish this convention from upstream builds.
+      // Only for nacmtype full, the only variant that is exactly <target|d/dR target2> (see the
+      // note at the final scaling). Printed after the gap line: parsers expect "Target states"
+      // and "Energy gap" adjacent.
+      if (jobtitle == "nacme" && gradinfo->nacmtype()->is_full())
+        cout << "    * NACME convention: <target|d/dR target2> (nacmtype full)" << endl;
+      cout << endl;
     }
 
     // density matrices
@@ -263,11 +271,13 @@ shared_ptr<GradFile> GradEval<CASSCF>::compute(const string jobtitle, shared_ptr
       dipole.compute();
     }
 
-    // solve CP-CASSCF
+    // solve CP-CASSCF (propagate JSON casscf_opt config via RAII guard, zero ABI change)
+    casopt::ScopedConfigGuard casopt_guard(task_->idata());
+    const double zthresh = task_->idata() ? task_->idata()->get<double>("zthresh", task_->thresh()) : task_->thresh();
     auto cp = make_shared<CPCASSCF>(grad, civ, half, ref_, task_->fci());
     shared_ptr<const Matrix> zmat, xmat, dummy;
     shared_ptr<const Dvec> zvec;
-    tie(zmat, zvec, xmat, dummy) = cp->solve(task_->thresh(), gradinfo->maxziter(), nullptr, true);
+    tie(zmat, zvec, xmat, dummy) = cp->solve(zthresh, gradinfo->maxziter(), nullptr, true);
 
     // form Zd + dZ^+
     shared_ptr<const RDM<1>> rdm1_av = task_->fci()->rdm1_av();
@@ -350,8 +360,30 @@ shared_ptr<GradFile> GradEval<CASSCF>::compute(const string jobtitle, shared_ptr
     shared_ptr<const DFDist> qrs = qri->back_transform(ocoeff);
 
     gradient = contract_gradient(dtotao, xmatao, qrs, qq, qxmatao);
+    // NACME sign convention (smith-accel branch, 2026-11): NACME_i_j = <i|d/dR j> (i = target,
+    // j = target2), the same as CASPT2Grad (smith/caspt2grad.cc divides by E_j - E_i) and the
+    // finite-difference NACME (grad/finite.cc: <target1|d target2>). Upstream divided by
+    // egap = E_i - E_j here and returned <j|d/dR i> = -<i|d/dR j>, i.e. the transpose of the
+    // CASPT2 result. Negate the final vector, not egap: egap also enters the determinant/CSF
+    // terms above (g0 and qxmat), and flipping it everywhere would give C - F instead of C + F
+    // (C = CI/interstate part, F = antisymmetric moving-AO part of <i|d j>).
+    //   full:       now exactly <i|d/dR j> (= C + F); verified by FD overlaps and native finite.
+    //   interstate: now C (the interstate part with the same orientation).
+    //   etf:        only negated. It still contains the symmetric AO-metric term M (C + M), so
+    //               it is NOT antisymmetric under target exchange; this pre-existing ETF defect
+    //               is not repaired here (independent review 2026-11-17, etf_01 + etf_10 != 0).
+    //   noweight:   unchanged; it is (E_j - E_i) x interstate, symmetric in i, j by design.
+    // Why it matters: dynamics needs one convention for all pairs. For three mutually coupled
+    // states the loop product d01*d12*d20 is invariant under state phases, so a transposed
+    // (globally negated) NAC set changes populations and hopping rates; a pairwise sign
+    // tracker preserves, not repairs, the initial loop sign. This affects legacy all-analytic
+    // multistate CASSCF dynamics as well as mixed analytic/overlap couplings.
+    // Verified by finite-difference wavefunction overlaps without sign fitting
+    // (xms_overlap/validation/sign_convention/sign_check.py, ratio +1 after this change).
+    // BAGEL's own MECI/MDCI use the projector x2 x2^T and tests compare |.|, so they are
+    // insensitive to the sign; exported NACME files and their downstream consumers are not.
     if (jobtitle == "nacme" && !(gradinfo->nacmtype()->is_noweight()))
-      gradient->scale(1.0/egap);
+      gradient->scale(-1.0/egap);
   }
   gradient->print();
 

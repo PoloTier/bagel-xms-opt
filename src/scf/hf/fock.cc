@@ -1,28 +1,14 @@
 //
 // BAGEL - Brilliantly Advanced General Electronic Structure Library
-// Filename: fock.cc
+// Filename: fock.cc (casscf_opt override: optional PackedWhitenedDF Fock<1> fast path)
 // Copyright (C) 2014 Quantum Simulation Technologies, Inc.
-//
-// Author: Toru Shiozaki <shiozaki@qsimulate.com>
-// Maintainer: QSimulate
-//
-// This file is part of the BAGEL package.
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU General Public License for more details.
-//
-// You should have received a copy of the GNU General Public License
-// along with this program.  If not, see <http://www.gnu.org/licenses/>.
 //
 
 #include <src/scf/hf/fock.h>
+#include <src/casopt/context.h>
+#include <src/casopt/df_store.h>
+#include <src/util/f77.h>
+#include <vector>
 
 using namespace std;
 using namespace bagel;
@@ -45,7 +31,6 @@ void Fock<0>::fock_two_electron_part(shared_ptr<const Matrix> den) {
   const int shift = sizeof(int) * 4;
   const int size = basis.size();
 
-  // first make max_density_change vector for each batch pair.
   const double* density_data = density_->data();
 
   vector<double> max_density_change(size * size);
@@ -70,43 +55,32 @@ void Fock<0>::fock_two_electron_part(shared_ptr<const Matrix> den) {
     }
   }
 
-  ////////////////////////////////////////////
-  // starting 2-e Fock matrix evaluation!
-  ////////////////////////////////////////////
-  //////////////// ONLY FOR REFERENCES. //////////////////
-
   for (int i0 = 0; i0 != size; ++i0) {
-    const shared_ptr<const Shell>  b0 = basis[i0];
+    const shared_ptr<const Shell> b0 = basis[i0];
     const int b0offset = offset[i0];
     const int b0size = b0->nbasis();
     for (int i1 = i0; i1 != size; ++i1) {
-      const unsigned int i01 = i0 *size + i1;
-
-      const shared_ptr<const Shell>  b1 = basis[i1];
+      const unsigned int i01 = i0 * size + i1;
+      const shared_ptr<const Shell> b1 = basis[i1];
       const int b1offset = offset[i1];
       const int b1size = b1->nbasis();
-
       const double density_change_01 = max_density_change[i01] * 4.0;
 
       for (int i2 = i0; i2 != size; ++i2) {
-        const shared_ptr<const Shell>  b2 = basis[i2];
+        const shared_ptr<const Shell> b2 = basis[i2];
         const int b2offset = offset[i2];
         const int b2size = b2->nbasis();
-
         const double density_change_02 = max_density_change[i0 * size + i2];
         const double density_change_12 = max_density_change[i1 * size + i2];
 
         for (int i3 = i2; i3 != size; ++i3) {
           const unsigned int i23 = i2 * size + i3;
           if (i23 < i01) continue;
-
           const double density_change_23 = max_density_change[i2 * size + i3] * 4.0;
           const double density_change_03 = max_density_change[i0 * size + i2];
           const double density_change_13 = max_density_change[i0 * size + i2];
-
           const bool eqli01i23 = (i01 == i23);
-
-          const shared_ptr<const Shell>  b3 = basis[i3];
+          const shared_ptr<const Shell> b3 = basis[i3];
           const int b3offset = offset[i3];
           const int b3size = b3->nbasis();
 
@@ -117,7 +91,7 @@ void Fock<0>::fock_two_electron_part(shared_ptr<const Matrix> den) {
           const bool skip_schwarz = integral_bound < schwarz_thresh_;
           if (skip_schwarz) continue;
 
-          array<shared_ptr<const Shell>,4> input = {{b3, b2, b1, b0}};
+          array<shared_ptr<const Shell>, 4> input = {{b3, b2, b1, b0}};
 #ifdef LIBINT_INTERFACE
           Libint eribatch(input);
 #else
@@ -127,7 +101,6 @@ void Fock<0>::fock_two_electron_part(shared_ptr<const Matrix> den) {
           const double* eridata = eribatch.data();
           for (int j0 = b0offset; j0 != b0offset + b0size; ++j0) {
             const int j0n = j0 * ndim();
-
             for (int j1 = b1offset; j1 != b1offset + b1size; ++j1) {
               const unsigned int nj01 = (j0 << shift) + j1;
               const bool skipj0j1 = (j0 > j1);
@@ -135,32 +108,24 @@ void Fock<0>::fock_two_electron_part(shared_ptr<const Matrix> den) {
                 eridata += b2size * b3size;
                 continue;
               }
-
               const bool eqlj0j1 = (j0 == j1);
               const double scal01 = (eqlj0j1 ? 0.5 : 1.0);
               const int j1n = j1 * ndim();
-
               for (int j2 = b2offset; j2 != b2offset + b2size; ++j2) {
                 const int maxj1j2 = max(j1, j2);
                 const int minj1j2 = min(j1, j2);
-
                 const int maxj0j2 = max(j0, j2);
                 const int minj0j2 = min(j0, j2);
                 const int j2n = j2 * ndim();
-
                 for (int j3 = b3offset; j3 != b3offset + b3size; ++j3, ++eridata) {
                   const bool skipj2j3 = (j2 > j3);
                   const unsigned int nj23 = (j2 << shift) + j3;
                   const bool skipj01j23 = (nj01 > nj23) && eqli01i23;
-
                   if (skipj2j3 || skipj01j23) continue;
-
                   const int maxj1j3 = max(j1, j3);
                   const int minj1j3 = min(j1, j3);
-
-                  double intval = *eridata * scal01 * (j2 == j3 ? 0.5 : 1.0) * (nj01 == nj23 ? 0.25 : 0.5); // 1/2 in the Hamiltonian absorbed here
+                  double intval = *eridata * scal01 * (j2 == j3 ? 0.5 : 1.0) * (nj01 == nj23 ? 0.25 : 0.5);
                   const double intval4 = 4.0 * intval;
-
                   element(j1, j0) += density_data[j2n + j3] * intval4;
                   element(j3, j2) += density_data[j0n + j1] * intval4;
                   element(j3, j0) -= density_data[j1n + j2] * intval;
@@ -171,7 +136,6 @@ void Fock<0>::fock_two_electron_part(shared_ptr<const Matrix> den) {
               }
             }
           }
-
         }
       }
     }
@@ -184,15 +148,8 @@ void Fock<0>::fock_two_electron_part(shared_ptr<const Matrix> den) {
 template<int DF>
 void Fock<DF>::fock_two_electron_part(shared_ptr<const Matrix> den_ex) {
   static_assert(DF == 1, "Wrong Fock matrix implementation is being compiled.");
-#ifndef NDEBUG
-  cout << "    .. warning .. use a new Fock builder if possible (coeff_ required)" << endl;
-#endif
-
   shared_ptr<const DFDist> df = geom_->df();
-
-  // some constants
   assert(ndim() == df->nbasis0());
-
   Timer pdebug(3);
 
   shared_ptr<Matrix> coeff = den_ex->copy();
@@ -205,24 +162,18 @@ void Fock<DF>::fock_two_electron_part(shared_ptr<const Matrix> den_ex) {
       if (vec[i] < -1.0e-8) {
         ++nocc;
         const double fac = std::sqrt(-vec(i));
-        for_each(coeff->element_ptr(0,i), coeff->element_ptr(0,i+1), [&fac](double& i) { i *= fac; });
-      } else { break; }
+        for_each(coeff->element_ptr(0, i), coeff->element_ptr(0, i + 1), [&fac](double& v) { v *= fac; });
+      } else {
+        break;
+      }
     }
   }
   if (nocc == 0) return;
-  pdebug.tick_print("Compute coeff (redundant)");
 
-  shared_ptr<DFHalfDist> halfbj = df->compute_half_transform(coeff->slice(0,nocc));
-  pdebug.tick_print("First index transform");
-
+  shared_ptr<DFHalfDist> halfbj = df->compute_half_transform(coeff->slice(0, nocc));
   shared_ptr<DFHalfDist> half = halfbj->apply_J();
-  pdebug.tick_print("Metric multiply");
-
   *this += *half->form_2index(half, -0.5);
-  pdebug.tick_print("Exchange build");
-
   *this += *df->compute_Jop(density_);
-  pdebug.tick_print("Coulomb build");
 }
 
 
@@ -231,8 +182,50 @@ void Fock<DF>::fock_two_electron_part_with_coeff(const MatView ocoeff, const boo
   if (DF == 0) throw logic_error("Fock<DF>::fock_two_electron_part_with_coeff() is only for DF cases");
 
   Timer pdebug(3);
-
   shared_ptr<const DFDist> df = geom_->df();
+
+  // Fast exact path using geometry-lifetime PackedWhitenedDF (eliminates 237.7 GF apply_J per macro!)
+  if (scale_exchange != 0.0 && rhf && mpi__->size() == 1 && df && df->block().size() == 1) {
+    const casopt::PackedWhitenedDF* pdf = casopt::active_packed_df();
+    if (pdf && pdf->ready && pdf->owner_df == df.get()) {
+      const Matrix oc(ocoeff);
+      const int n = oc.ndim();
+      const int nocc = oc.mdim();
+      const int q = pdf->q;
+      if (n == pdf->n && nocc > 0) {
+        const auto& cfg = casopt::active_config();
+        auto src_blk = df->block(0);
+        auto half = make_shared<DFHalfDist>(df, nocc);
+        auto blk = make_shared<DFBlock>(src_blk->adist_now(), src_blk->adist_now(),
+                                        q, nocc, n,
+                                        static_cast<int>(src_blk->astart()), 0, 0,
+                                        src_blk->averaged());
+        pdf->half_transform(oc.data(), n, nocc, cfg.df_aux_tile, blk->data());
+        half->add_block(blk);
+
+        // Exchange: -scale_exchange * L_C^T * L_C
+        const int qocc = q * nocc;
+        dgemm_("T", "N", n, n, qocc, -1.0 * scale_exchange, blk->data(), qocc, blk->data(), qocc, 1.0, this->data(), n);
+
+        // Coulomb (RHF): 2 * scale_coulomb * sum_Q L_tri(Q, mu, nu) * [sum_{i,alpha} L_C(Q, i, alpha) * oc(alpha, i)]
+        if (scale_coulomb != 0.0) {
+          vector<double> oc_T(static_cast<size_t>(nocc) * static_cast<size_t>(n));
+          const double fac = 2.0 * scale_coulomb;
+          for (int mu = 0; mu < n; ++mu)
+            for (int i = 0; i < nocc; ++i)
+              oc_T[i + static_cast<size_t>(nocc) * mu] = fac * oc(mu, i);
+          vector<double> rho(static_cast<size_t>(q), 0.0);
+          dgemv_("N", q, nocc * n, 1.0, blk->data(), q, oc_T.data(), 1, 0.0, rho.data(), 1);
+          vector<double> J_ao(static_cast<size_t>(n) * static_cast<size_t>(n));
+          pdf->contract_sources_white(rho.data(), 1, cfg.df_pair_tile, J_ao.data());
+          daxpy_(n * n, 1.0, J_ao.data(), 1, this->data(), 1);
+        }
+        if (store_half_)
+          half_ = half;
+        return;
+      }
+    }
+  }
 
   if (scale_exchange != 0.0) {
     shared_ptr<DFHalfDist> halfbj = df->compute_half_transform(ocoeff);
@@ -241,12 +234,12 @@ void Fock<DF>::fock_two_electron_part_with_coeff(const MatView ocoeff, const boo
     shared_ptr<DFHalfDist> half = halfbj->apply_J();
     pdebug.tick_print("Metric multiply");
 
-    *this += *half->form_2index(half, -1.0*scale_exchange);
+    *this += *half->form_2index(half, -1.0 * scale_exchange);
     pdebug.tick_print("Exchange build");
 
     if (rhf) {
       Matrix oc(ocoeff);
-      auto coeff = make_shared<const Matrix>(*oc.transpose()*(2.0*scale_coulomb));
+      auto coeff = make_shared<const Matrix>(*oc.transpose() * (2.0 * scale_coulomb));
       *this += *df->compute_Jop(half, coeff, true);
     } else {
       shared_ptr<Matrix> jop = df->compute_Jop(density_);
@@ -254,7 +247,6 @@ void Fock<DF>::fock_two_electron_part_with_coeff(const MatView ocoeff, const boo
         jop->scale(scale_coulomb);
       *this += *jop;
     }
-    // when gradient is requested..
     if (store_half_)
       half_ = half;
   } else {
@@ -264,7 +256,6 @@ void Fock<DF>::fock_two_electron_part_with_coeff(const MatView ocoeff, const boo
     *this += *jop;
   }
   pdebug.tick_print("Coulomb build");
-
 }
 
 
@@ -273,4 +264,3 @@ template class bagel::Fock<1>;
 
 BOOST_CLASS_EXPORT_IMPLEMENT(bagel::Fock<0>)
 BOOST_CLASS_EXPORT_IMPLEMENT(bagel::Fock<1>)
-

@@ -23,9 +23,19 @@
 //
 
 #include <src/util/math/aughess.h>
+#include <src/util/math/step_restrict_bfgs.h>
 #include <src/scf/hf/fock.h>
 #include <src/multi/casscf/qvec.h>
 #include <src/multi/casscf/cassecond.h>
+#include <src/casopt/config.h>
+#include <src/casopt/context.h>
+#include <src/casopt/denominator.h>
+#include <src/casopt/df_projected.h>
+#include <src/casopt/df_store.h>
+#include <src/casopt/profile.h>
+#include <src/casopt/relaxed_hessian.h>
+#include <src/casopt/thc_exchange.h>
+#include <src/casopt/trust_region.h>
 #include <src/prop/hyperfine.h>
 #include <src/prop/multipole.h>
 
@@ -36,12 +46,139 @@ void CASSecond::compute() {
   assert(nvirt_ && nact_);
   Timer timer;
 
+  // Kreplin-inspired reduced-space quasi-Newton option.  The CI problem is fully solved at
+  // every macro iteration, and the reduced orbital gradient is updated with
+  // a trust-region limited BFGS inverse Hessian.  This retains the orbital-CI
+  // coupling in the reduced energy surface while avoiding repeated explicit
+  // Hessian-vector contractions.
+  const string optimizer = idata_->get<string>("optimizer", "trah");
+  const bool use_bfgs = optimizer == "bfgs" || optimizer == "kreplin";
+  if (optimizer != "trah" && !use_bfgs)
+    throw runtime_error("unknown CASSCF optimizer: " + optimizer + ". Available: trah, kreplin, bfgs");
+  shared_ptr<SRBFGS<RotFile>> bfgs;
+  shared_ptr<Matrix> bfgs_x;
+  shared_ptr<RotFile> bfgs_coord;
+  shared_ptr<Coeff> bfgs_previous_coeff;
+  vector<double> bfgs_energy;
+  const int bfgs_memory = idata_->get<int>("bfgs_memory", 8);
+  const double bfgs_radius = idata_->get<double>("bfgs_trust_radius", 0.4);
+  const double bfgs_fallback_thresh = idata_->get<double>("bfgs_fallback_thresh", 1.0e-4);
+  bool bfgs_active = use_bfgs;
+  double bfgs_previous_energy = 0.0;
+
+  const casopt::CasOptConfig casopt_cfg = casopt::parse_config(idata_);
+  casopt::ScopedConfigGuard casopt_cfg_guard(casopt_cfg);
+  casopt::CasMacroProfile casopt_prof;
+  const double t_cas_all0 = casopt_cfg.profile ? casopt::now_sec() : 0.0;
+  const bool single_rank_df = (mpi__->size() == 1 && geom_->df() && geom_->df()->block().size() == 1);
+
+  // Milestone 2: Geometry-lifetime packed upper-triangle whitened DF store (freed before CASPT2/grad!)
+  casopt::PackedWhitenedDF packed_df;
+  if (casopt_cfg.enabled && casopt_cfg.df_store == "packed_whitened" && single_rank_df) {
+    const int q_df = static_cast<int>(geom_->df()->block(0)->asize());
+    const int n_df = static_cast<int>(geom_->df()->block(0)->b1size());
+    const size_t need_bytes = casopt::PackedWhitenedDF::packed_bytes(q_df, n_df);
+    const size_t budget_bytes = static_cast<size_t>(casopt_cfg.memory_mib) * 1024ULL * 1024ULL / 2ULL;
+    if (need_bytes <= budget_bytes) {
+      const double ts0 = casopt::now_sec();
+      packed_df.build(*geom_->df(), casopt_cfg.df_pair_tile);
+      const double ts1 = casopt::now_sec();
+      casopt_prof.setup_total += ts1 - ts0;
+      if (mpi__->rank() == 0) {
+        cout << "    * CASOPT PackedWhitenedDF built: " << fixed << setprecision(1)
+             << (static_cast<double>(need_bytes) / (1024.0 * 1024.0)) << " MiB in "
+             << setprecision(3) << (ts1 - ts0) << " s" << endl;
+      }
+    } else if (mpi__->rank() == 0) {
+      cout << "    * CASOPT PackedWhitenedDF skipped (needs "
+           << (need_bytes / (1024ULL * 1024ULL)) << " MiB > budget "
+           << (budget_bytes / (1024ULL * 1024ULL)) << " MiB); using raw DF fallback" << endl;
+    }
+  }
+  casopt::ScopedPackedDFGuard packed_df_guard(packed_df.ready ? &packed_df : nullptr);
+
+  // Milestone 4: Geometry-lifetime Symmetric AO-THC-K micro-Hessian (freed before CASPT2/grad!)
+  casopt::SymmetricAOTHCK thc_k;
+  bool thc_sym_checked = false;
+  int thc_consec_rejects = 0;
+  int thc_total_rejects = 0;
+  bool thc_latched_exact = false;
+  if (casopt_cfg.enabled && casopt_cfg.hessian == "thc" && single_rank_df) {
+    const double tthc0 = casopt::now_sec();
+    if (thc_k.build(geom_, casopt_cfg, packed_df.ready ? &packed_df : nullptr, /*keep_D=*/false)) {
+      const double tthc1 = casopt::now_sec();
+      casopt_prof.setup_total += tthc1 - tthc0;
+      if (mpi__->rank() == 0) {
+        cout << "    * CASOPT SymmetricAOTHCK built: P=" << thc_k.P
+             << " (rank=" << thc_k.rank << ") in " << fixed << setprecision(3)
+             << (tthc1 - tthc0) << " s (grid=" << thc_k.build_grid_s
+             << "s, fit=" << thc_k.build_fit_s << "s)" << endl;
+      }
+    }
+  }
+
+  if (casopt_cfg.enabled && mpi__->rank() == 0) {
+    cout << "    * CASOPT enabled: denom=" << casopt_cfg.denominator
+         << " df_store=" << (packed_df.ready ? "packed_whitened" : casopt_cfg.df_store)
+         << " active_cache=" << (casopt_cfg.active_cache ? "on" : "off")
+         << " hessian=" << casopt_cfg.hessian
+         << " optimizer_model=" << casopt_cfg.optimizer_model
+         << " adaptive_micro=" << (casopt_cfg.adaptive_micro ? "on" : "off")
+         << " z_operator=" << casopt_cfg.z_operator << endl;
+  }
+
+  // Milestone 3 persistent optimizer state
+  const bool want_sosci_lbfgs = casopt_cfg.enabled && single_rank_df && (casopt_cfg.optimizer_model == "so_sci_lbfgs");
+  const bool want_relaxed_ah = casopt_cfg.enabled && single_rank_df && (casopt_cfg.optimizer_model == "relaxed_ah");
+  casopt::SoSciLbfgsState sosci_state(casopt_cfg.trust_radius);
+  casopt::AdaptiveMicroControl adapt_ctrl;
+  double tr_radius = (casopt_cfg.enabled && (casopt_cfg.adaptive_micro || want_relaxed_ah || thc_k.ready))
+      ? casopt_cfg.trust_radius : 1.0;
+  shared_ptr<Coeff> tr_prev_coeff;
+  vector<double> tr_prev_energies;
+  double tr_prev_energy = 0.0;
+  double tr_prev_dm = 0.0;
+  double tr_prev_step_norm = 0.0;
+  bool tr_has_prev = false;
+  bool tr_shrunk_recently = false;
+  bool ci_sym_checked = false;
+  bool converged = false;
+
+  auto run_trans_natorb = [&]() -> Matrix {
+    auto trans = make_shared<Matrix>(nact_, nact_);
+    trans->add_diag(2.0);
+    blas::ax_plus_y_n(-1.0, fci_->rdm1_av()->data(), nact_ * nact_, trans->data());
+    VectorB occup(nact_);
+    trans->diagonalize(occup);
+    if (natocc_) {
+      cout << " " << endl;
+      cout << "  ========       state-averaged       ======== " << endl;
+      cout << "  ======== natural occupation numbers ======== " << endl;
+      int cnt = 0;
+      for (auto& i : occup)
+        cout << setprecision(4) << "   Orbital " << cnt++ << " : " << (i < 2.0 ? 2.0 - i : 0.0) << endl;
+      cout << "  ============================================ " << endl;
+    }
+    fci_->rotate_rdms(trans);
+    auto cnew = make_shared<Coeff>(*coeff_);
+    cnew->copy_block(0, nclosed_, cnew->ndim(), nact_, coeff_->slice(nclosed_, nocc_) * *trans);
+    coeff_ = cnew;
+    return *trans;
+  };
+
   muffle_->mute();
   for (int iter = 0; iter != max_iter_; ++iter) {
+    const bool do_prof = casopt_cfg.enabled && casopt_cfg.profile;
+    if (do_prof) ++casopt_prof.n_macro;
 
+    Matrix u_nat(nact_, nact_);
+    u_nat.unit();
     // first perform CASCI to obtain RDMs
     {
+      const double tx0 = do_prof ? casopt::now_sec() : 0.0;
       if (iter) fci_->update(coeff_);
+      const double tx1 = do_prof ? casopt::now_sec() : 0.0;
+      if (do_prof) casopt_prof.fci_transform += tx1 - tx0;
       Timer fci_time(0);
       if (external_rdm_.empty()) {
         fci_->compute();
@@ -51,47 +188,471 @@ void CASSecond::compute() {
           throw runtime_error("\"external_rdm\" should be used with maxiter == 1");
         fci_->read_external_rdm12_av(external_rdm_);
       }
-      trans_natorb();
+      u_nat = run_trans_natorb();
       fci_time.tick_print("FCI and RDMs");
       energy_ = fci_->energy();
+      if (do_prof) casopt_prof.fci_solve_rdm += casopt::now_sec() - tx1;
     }
 
+    // Milestone 3: Monotone / trust-region acceptance check for SO-SCI L-BFGS
+    bool force_exact_ah_this_step = false;
+    if (want_sosci_lbfgs && sosci_state.has_prev) {
+      const double cur_e = energy_av();
+      if (cur_e > sosci_state.prev_energy + 1.0e-10) {
+        // Reject energy-increasing step, shrink trust radius, clear L-BFGS memory, and retry!
+        coeff_ = sosci_state.prev_coeff;
+        if (!sosci_state.prev_energies.empty()) energy_ = sosci_state.prev_energies;
+        const double prev_sn = sosci_state.last_step ? sosci_state.last_step->norm() : sosci_state.trust_radius;
+        sosci_state.trust_radius = max(1.0e-4, 0.5 * min(sosci_state.trust_radius, prev_sn));
+        ++sosci_state.consecutive_rejects;
+        sosci_state.clear_history();
+        sosci_state.has_prev = false;
+        muffle_->unmute();
+        if (mpi__->rank() == 0) {
+          cout << "    * CASOPT SO-SCI L-BFGS rejected energy-increasing step (dE="
+               << scientific << setprecision(2) << (cur_e - sosci_state.prev_energy)
+               << "); shrinking trust_radius=" << fixed << setprecision(4) << sosci_state.trust_radius << endl;
+        }
+        muffle_->mute();
+        continue;
+      } else {
+        const double prev_sn = sosci_state.last_step ? sosci_state.last_step->norm() : 0.0;
+        if (prev_sn >= 0.90 * sosci_state.trust_radius && cur_e < sosci_state.prev_energy - 1.0e-12) {
+          sosci_state.trust_radius = min(casopt_cfg.trust_radius_max, 1.5 * sosci_state.trust_radius);
+        }
+        sosci_state.consecutive_rejects = 0;
+        // Exact active natural-orbital isometry transport!
+        sosci_state.transport_natorb(nclosed_, nact_, nvirt_, u_nat);
+      }
+    }
+    if (want_sosci_lbfgs && sosci_state.consecutive_rejects >= 2) {
+      force_exact_ah_this_step = true;
+      sosci_state.consecutive_rejects = 0;
+      sosci_state.trust_radius = casopt_cfg.trust_radius;
+    }
+
+    // Milestone 3: Trust-region ratio check for adaptive_micro / relaxed_ah / thc
+    if (!want_sosci_lbfgs && casopt_cfg.enabled &&
+        (casopt_cfg.adaptive_micro || want_relaxed_ah || thc_k.ready) && tr_has_prev) {
+      const double dE = energy_av() - tr_prev_energy;
+      const double rho = (tr_prev_dm < -1.0e-14) ? (dE / tr_prev_dm) : (dE <= 1.0e-12 ? 1.0 : -1.0);
+      if (dE > 1.0e-8 && rho < casopt_cfg.trust_accept && tr_prev_step_norm > 1.0e-3) {
+        coeff_ = tr_prev_coeff;
+        if (!tr_prev_energies.empty()) energy_ = tr_prev_energies;
+        tr_radius = max(0.05, 0.5 * min(tr_radius, tr_prev_step_norm));
+        tr_has_prev = false;
+        tr_shrunk_recently = true;
+        if (thc_k.ready && !thc_latched_exact) {
+          ++thc_consec_rejects;
+          ++thc_total_rejects;
+        }
+        muffle_->unmute();
+        if (mpi__->rank() == 0) {
+          cout << "    * CASOPT trust-region rejected step (dE=" << scientific << setprecision(2) << dE
+               << ", rho=" << fixed << setprecision(2) << rho
+               << "); shrinking trust_radius=" << setprecision(3) << tr_radius << endl;
+        }
+        muffle_->mute();
+        continue;
+      } else if (rho > 0.75 && tr_prev_step_norm >= 0.90 * tr_radius) {
+        tr_radius = min(casopt_cfg.trust_radius_max, 1.5 * tr_radius);
+        tr_shrunk_recently = false;
+        thc_consec_rejects = 0;
+      } else if (rho < 0.25 && tr_prev_dm < -1.0e-12) {
+        tr_radius = max(0.10, 0.5 * tr_radius);
+        tr_shrunk_recently = true;
+        thc_consec_rejects = 0;
+      } else {
+        tr_shrunk_recently = false;
+        thc_consec_rejects = 0;
+      }
+    }
+
+    // A reduced-space quasi-Newton step is accepted only when it lowers the
+    // fully optimized CI energy.  If the model fails, restore the preceding
+    // orbitals and finish with the robust augmented-Hessian optimizer.
+    if (bfgs_active && bfgs_previous_coeff && energy_av() > bfgs_previous_energy + 1.0e-8) {
+      coeff_ = bfgs_previous_coeff;
+      bfgs_active = false;
+      bfgs.reset();
+      bfgs_x.reset();
+      bfgs_coord.reset();
+      bfgs_energy.clear();
+      cout << "    * BFGS model rejected an energy-increasing step; restoring orbitals and switching to augmented-Hessian optimization" << endl;
+      continue;
+    }
+
+    const double tfq0 = do_prof ? casopt::now_sec() : 0.0;
     shared_ptr<const Matrix> cfockao = fci_->jop()->core_fock();
-    shared_ptr<const Matrix> afockao = compute_active_fock(coeff_->slice(nclosed_, nocc_), fci_->rdm1_av());
+    shared_ptr<const DFHalfDist> half_1j = nclosed_ ? dynamic_pointer_cast<const Fock<1>>(cfockao)->half() : nullptr;
+
+    const bool use_macro_cache = casopt_cfg.enabled && single_rank_df &&
+        (casopt_cfg.active_cache || casopt_cfg.hessian != "native" || casopt_cfg.optimizer_model != "orbital_ah");
+    casopt::MacroDFCache macro_cache;
+    shared_ptr<const Matrix> afockao;
+    shared_ptr<const Matrix> qxr_mat;
+    if (use_macro_cache) {
+      macro_cache.build(*geom_, *coeff_, nclosed_, nact_, nvirt_,
+                        half_1j, fci_->jop()->mo2e_1ext(),
+                        fci_->rdm1_av(), fci_->rdm2_av(),
+                        casopt_cfg, packed_df.ready ? &packed_df : nullptr,
+                        /*need_pair_caches=*/false, /*need_s_qpp=*/false);
+    }
+    if (use_macro_cache && casopt_cfg.active_cache) {
+      afockao = macro_cache.afockao;
+      qxr_mat = macro_cache.qxr;
+    } else {
+      afockao = compute_active_fock(coeff_->slice(nclosed_, nocc_), fci_->rdm1_av());
+      qxr_mat = make_shared<Qvec>(coeff_->mdim(), nact_, coeff_, nclosed_, fci_, fci_->rdm2_av());
+    }
     shared_ptr<const Matrix> cfock = make_shared<Matrix>(*coeff_ % *cfockao * *coeff_);
     shared_ptr<const Matrix> afock = make_shared<Matrix>(*coeff_ % *afockao * *coeff_);
-    shared_ptr<const Qvec> qxr = make_shared<Qvec>(coeff_->mdim(), nact_, coeff_, nclosed_, fci_, fci_->rdm2_av());
 
-    shared_ptr<const RotFile> grad = compute_gradient(cfock, afock, qxr);
+    shared_ptr<const RotFile> grad = compute_gradient(cfock, afock, qxr_mat);
+    if (do_prof) casopt_prof.fock_core_act_qvec += casopt::now_sec() - tfq0;
 
     // check gradient and break if converged
     const double gradient = grad->rms();
     print_iteration(iter, energy_, gradient, timer.tick());
     if (gradient < thresh_) {
+      converged = true;
       muffle_->unmute();
       cout << endl << "    * Second-order optimization converged. *   " << endl << endl;
       break;
     }
 
-    // half-transformed integrals (with JJ)
-    shared_ptr<const DFHalfDist> half_1j = nclosed_ ? dynamic_pointer_cast<const Fock<1>>(cfockao)->half() : nullptr;
-    shared_ptr<const DFHalfDist> half = nclosed_ ? half_1j->apply_J() : nullptr;
-    shared_ptr<const DFHalfDist> halfa = fci_->jop()->mo2e_1ext()->apply_JJ();
+    // half-transformed integrals & denominator (Milestone 1 + Milestone 2 fused denom/S_Qpp!)
+    const double tm0 = do_prof ? casopt::now_sec() : 0.0;
+    shared_ptr<const DFHalfDist> half;
+    shared_ptr<const DFHalfDist> halfa;
+    shared_ptr<const RotFile> denom;
+    const bool use_fast_hess = use_macro_cache && casopt_cfg.hessian == "df_projected";
+    const bool want_s_qpp = use_macro_cache && (casopt_cfg.hessian != "native" || casopt_cfg.optimizer_model != "orbital_ah");
 
-    // compute denominator...
-    shared_ptr<const RotFile> denom = compute_denom(half, half_1j, halfa, cfock, afock);
+    vector<double> diag_iivv;
+    if (casopt_cfg.enabled && casopt_cfg.denominator == "fock_diagonal") {
+      const double td0 = do_prof ? casopt::now_sec() : 0.0;
+      denom = casopt::compute_denom_fock_diagonal(nclosed_, nact_, nvirt_, cfock, afock, fci_->rdm1_av());
+      if (do_prof) casopt_prof.denom_total += casopt::now_sec() - td0;
+    } else if (casopt_cfg.enabled && casopt_cfg.denominator == "exact_batched" && single_rank_df) {
+      shared_ptr<const DFHalfDist> half_a_1j = use_macro_cache ? nullptr : fci_->jop()->mo2e_1ext()->apply_J();
+      if (do_prof) casopt_prof.metric_prep += casopt::now_sec() - tm0;
+      denom = casopt::compute_denom_exact_batched(
+          geom_, coeff_, nclosed_, nact_, nvirt_, half_1j, half_a_1j, cfock, afock,
+          fci_->rdm1_av(), fci_->rdm2_av(), casopt_cfg, do_prof ? &casopt_prof : nullptr,
+          want_s_qpp ? &macro_cache.S_Qpp : nullptr,
+          use_macro_cache ? macro_cache.LA.data() : nullptr,
+          packed_df.ready ? packed_df.L_tri.data() : nullptr,
+          want_sosci_lbfgs ? &diag_iivv : nullptr);
+    } else {
+      half = nclosed_ ? half_1j->apply_J() : nullptr;
+      halfa = fci_->jop()->mo2e_1ext()->apply_JJ();
+      if (do_prof) casopt_prof.metric_prep += casopt::now_sec() - tm0;
+      const double td0 = do_prof ? casopt::now_sec() : 0.0;
+      denom = compute_denom(half, half_1j, halfa, cfock, afock);
+      if (do_prof) casopt_prof.denom_total += casopt::now_sec() - td0;
+    }
 
-    AugHess<RotFile> solver(max_micro_iter_, grad);
+    if (bfgs_active && gradient < bfgs_fallback_thresh) {
+      bfgs_active = false;
+      cout << "    * Switching from trust-region BFGS to augmented-Hessian tail optimization" << endl;
+    }
+
+    if (bfgs_active) {
+      if (!bfgs) {
+        auto initial_denom = denom->copy();
+        for (int i = 0; i != initial_denom->size(); ++i) {
+          const double d = initial_denom->data(i);
+          if (fabs(d) < 1.0e-5)
+            initial_denom->data(i) = d < 0.0 ? -1.0e-5 : 1.0e-5;
+        }
+        bfgs = make_shared<SRBFGS<RotFile>>(initial_denom, bfgs_radius);
+        bfgs_x = make_shared<Matrix>(coeff_->mdim(), coeff_->mdim());
+        bfgs_x->unit();
+        bfgs_coord = make_shared<RotFile>(nclosed_, nact_, nvirt_);
+        bfgs_coord->zero();
+        cout << "    * Using trust-region BFGS orbital optimizer" << endl;
+      }
+      bfgs_previous_coeff = make_shared<Coeff>(*coeff_);
+      bfgs_previous_energy = energy_av();
+
+      bfgs_coord = make_shared<RotFile>(bfgs_x->log(8), nclosed_, nact_, nvirt_);
+      bfgs_energy.push_back(energy_av());
+      const bool reset_bfgs = bfgs->check_step(bfgs_energy, const_pointer_cast<RotFile>(grad), bfgs_coord,
+                                                false, bfgs_memory);
+      if (reset_bfgs) {
+        bfgs = make_shared<SRBFGS<RotFile>>(denom->copy(), bfgs_radius);
+        bfgs_energy.clear();
+        bfgs_energy.push_back(energy_av());
+        bfgs_coord = make_shared<RotFile>(bfgs_x->log(8), nclosed_, nact_, nvirt_);
+      }
+      auto step = bfgs->more_sorensen_extrapolate(grad, bfgs_coord);
+
+      shared_ptr<const Matrix> a = step->unpack();
+      Matrix w(*a * *a);
+      VectorB eig(a->ndim());
+      w.diagonalize(eig);
+      Matrix wc(w);
+      Matrix ws(w);
+      for (int i = 0; i != a->ndim(); ++i) {
+        const double tau = sqrt(fabs(eig(i)));
+        blas::scale_n(cos(tau), wc.element_ptr(0, i), wc.ndim());
+        blas::scale_n(tau > 1.0e-15 ? sin(tau)/tau : 1.0, ws.element_ptr(0, i), ws.ndim());
+      }
+      const Matrix R = (wc ^ w) + (ws ^ w) * *a;
+      coeff_ = make_shared<Coeff>(*coeff_ * R);
+      *bfgs_x = *bfgs_x * R;
+
+      if (iter == max_iter_-1) {
+        if (external_rdm_.empty() && !conv_ignore_)
+          throw runtime_error("Max iteration reached during the BFGS optimization.");
+        cout << endl << "    * Max iteration reached during the BFGS optimization.  Convergence not reached! *   " << endl << endl;
+      }
+      continue;
+    }
+
+    // Milestone 3A: Kreplin-Knowles-Werner (2020) SO-SCI + Two-Loop L-BFGS!
+    if (want_sosci_lbfgs && !force_exact_ah_this_step) {
+      if (sosci_state.has_prev) {
+        sosci_state.push_pair(*grad, casopt_cfg.lbfgs_memory);
+      }
+      const double tm1 = do_prof ? casopt::now_sec() : 0.0;
+      macro_cache.ensure_s_qpp(*geom_, casopt_cfg, packed_df.ready ? &packed_df : nullptr);
+      if (do_prof) casopt_prof.metric_prep += casopt::now_sec() - tm1;
+
+      const int max_sosci_micro = min(max_micro_iter_, 24);
+      auto solve_sosci_H0_inv = [&](shared_ptr<RotFile> rhs) -> shared_ptr<RotFile> {
+        const double rhs_nrm = rhs->norm();
+        if (rhs_nrm < 1.0e-30) return rhs->clone();
+        const double inner_rad = max(2.0 * casopt_cfg.trust_radius_max, 2.0);
+        casopt::TrustRegionAugHess inner_ah(max_sosci_micro, rhs, inner_rad);
+        shared_ptr<RotFile> tvec = apply_denom(rhs, denom, 0.001, 1.0);
+        if (tvec->norm() < 1.0e-30) tvec = rhs->copy();
+        tvec->normalize();
+        const double inner_tol = max(1.0e-13, 0.01 * rhs_nrm);
+        for (int miter = 0; miter != max_sosci_micro; ++miter) {
+          const double tmic0 = do_prof ? casopt::now_sec() : 0.0;
+          if (do_prof) ++casopt_prof.n_micro;
+          // Exact active 2e Q'+Q'' + Qvec + 1e Fock + exact projected RI-J + exact K_term1 (ZERO AO DF read!)
+          shared_ptr<RotFile> sigma = macro_cache.eval_hess_trial_common(
+              tvec, *coeff_, cfock, afock, qxr_mat,
+              /*include_G_terms=*/true,
+              [&](const Matrix& Tc, const Matrix& Ta_g, Matrix& Yc, Matrix& Ya) {
+                macro_cache.add_projected_K_term1(Tc, Ta_g, Yc, Ya, do_prof ? &casopt_prof : nullptr);
+              },
+              do_prof ? &casopt_prof : nullptr);
+          // Add exact diagonal of exchange Term 2 on vc (-4 * (ii|vv) * vc) so H_sosci diagonal matches exact DF!
+          if (!diag_iivv.empty() && nclosed_ > 0) {
+            double* svc = sigma->ptr_vc();
+            const double* tvc = tvec->ptr_vc();
+            const size_t nvc = static_cast<size_t>(nvirt_) * static_cast<size_t>(nclosed_);
+            for (size_t idx = 0; idx < nvc; ++idx) {
+              svc[idx] -= 4.0 * diag_iivv[idx] * tvc[idx];
+            }
+          }
+          const double tmic1 = do_prof ? casopt::now_sec() : 0.0;
+          shared_ptr<RotFile> residual;
+          double lambda, epsilon, stepsize;
+          tie(residual, lambda, epsilon, stepsize) = inner_ah.compute_residual(tvec, sigma);
+          if (do_prof) {
+            const double tmic2 = casopt::now_sec();
+            casopt_prof.micro_aughess += tmic2 - tmic1;
+            casopt_prof.micro_total += tmic2 - tmic0;
+          }
+          if (residual->norm() / lambda < inner_tol) break;
+          tvec = apply_denom(residual, denom, -epsilon, 1.0 / lambda);
+          double nrm = 0.0;
+          for (int i = 0; i != 10; ++i) {
+            nrm = inner_ah.orthog(tvec);
+            if (nrm > 0.25) break;
+          }
+          if (nrm < 1.0e-12) break;
+        }
+        shared_ptr<RotFile> x = inner_ah.civec();
+        x->scale(-1.0); // inner_ah solves H_eff * x = -rhs => r = -x = +H_eff^{-1} * rhs
+        return x;
+      };
+
+      const double tupd0 = do_prof ? casopt::now_sec() : 0.0;
+      shared_ptr<RotFile> step = sosci_state.compute_step(*grad, solve_sosci_H0_inv);
+      sosci_state.prev_coeff = make_shared<Coeff>(*coeff_);
+      sosci_state.prev_energies = energy_;
+      sosci_state.prev_energy = energy_av();
+      sosci_state.last_step = step->copy();
+      sosci_state.last_grad = grad->copy();
+      sosci_state.has_prev = true;
+
+      const Matrix R = casopt::rotfile_exp_matrix(*step);
+      coeff_ = make_shared<Coeff>(*coeff_ * R);
+      if (do_prof) casopt_prof.orbital_update += casopt::now_sec() - tupd0;
+
+      continue;
+    }
+
+    // Milestone 3B: Optional small-CAS Explicit CI Schur Complement (relaxed_ah)
+    casopt::RelaxedCISchur ci_schur;
+    bool use_ci_schur = false;
+    if (want_relaxed_ah) {
+      const double tci0 = do_prof ? casopt::now_sec() : 0.0;
+      if (ci_schur.build(fci_, geom_, nstate_, casopt_cfg)) {
+        macro_cache.build_pair_caches(*geom_, *coeff_, packed_df.ready ? &packed_df : nullptr);
+        macro_cache.build_ci_coupling_factors();
+        use_ci_schur = true;
+      }
+      if (do_prof) casopt_prof.metric_prep += casopt::now_sec() - tci0;
+    }
+
+    const double grad_norm = grad->norm();
+    if (!thc_latched_exact && thc_k.ready) {
+      const bool tail_hit = casopt_cfg.exact_final && (grad_norm < 2.0e-3 || gradient < max(50.0 * thresh_, 1.0e-5));
+      const bool reject_hit = (thc_consec_rejects >= 2) || (thc_total_rejects >= 4 && grad_norm < 5.0e-2);
+      if (tail_hit || reject_hit) {
+        thc_latched_exact = true;
+        if (mpi__->rank() == 0 && do_prof) {
+          muffle_->unmute();
+          cout << "    * CASOPT switching permanently from AO-THC-K to exact df_projected for quadratic endgame"
+               << " (grad_rms=" << scientific << setprecision(2) << gradient
+               << ", grad_norm=" << grad_norm << ", rejects=" << thc_total_rejects << ")" << endl;
+          muffle_->mute();
+        }
+      }
+    }
+    const bool use_thc_hess_eff = use_macro_cache && thc_k.ready && !force_exact_ah_this_step && !thc_latched_exact;
+    const bool use_fast_hess_eff = use_thc_hess_eff || use_fast_hess ||
+        (use_macro_cache && (force_exact_ah_this_step || (thc_k.ready && !use_thc_hess_eff)));
+    if (use_thc_hess_eff) {
+      const double tm1 = do_prof ? casopt::now_sec() : 0.0;
+      thc_k.prepare_macro(*coeff_, nclosed_, nact_);
+      macro_cache.ensure_s_qpp(*geom_, casopt_cfg, packed_df.ready ? &packed_df : nullptr);
+      if (do_prof) casopt_prof.metric_prep += casopt::now_sec() - tm1;
+    } else if (use_fast_hess_eff) {
+      const double tm1 = do_prof ? casopt::now_sec() : 0.0;
+      macro_cache.build_pair_caches(*geom_, *coeff_, packed_df.ready ? &packed_df : nullptr);
+      macro_cache.ensure_s_qpp(*geom_, casopt_cfg, packed_df.ready ? &packed_df : nullptr);
+      if (do_prof) casopt_prof.metric_prep += casopt::now_sec() - tm1;
+    } else {
+      if (!half && nclosed_) {
+        const double tm1 = do_prof ? casopt::now_sec() : 0.0;
+        half = half_1j->apply_J();
+        if (do_prof) casopt_prof.metric_prep += casopt::now_sec() - tm1;
+      }
+      if (!halfa) {
+        const double tm1 = do_prof ? casopt::now_sec() : 0.0;
+        halfa = fci_->jop()->mo2e_1ext()->apply_JJ();
+        if (do_prof) casopt_prof.metric_prep += casopt::now_sec() - tm1;
+      }
+    }
+
+    // Online symmetry check for SymmetricAOTHCK on macro 0
+    if (use_thc_hess_eff && casopt_cfg.thc_check_symmetry && !thc_sym_checked) {
+      thc_sym_checked = true;
+      auto k1 = grad->copy();
+      k1->normalize();
+      auto k2 = apply_denom(grad, denom, 0.05, 1.0);
+      k2->normalize();
+      auto eval_thc = [&](const shared_ptr<const RotFile>& tv) {
+        return macro_cache.eval_hess_trial_common(
+            tv, *coeff_, cfock, afock, qxr_mat, true,
+            [&](const Matrix& Tc, const Matrix& Ta_g, Matrix& Yc, Matrix& Ya) {
+              thc_k.add_thc_projected_K(Tc, Ta_g, Yc, Ya, nullptr);
+            }, nullptr);
+      };
+      auto s1 = eval_thc(k1);
+      auto s2 = eval_thc(k2);
+      const double d12 = k1->dot_product(*s2);
+      const double d21 = k2->dot_product(*s1);
+      const double rel = fabs(d12 - d21) / max(1.0, max(fabs(d12), fabs(d21)));
+      if (mpi__->rank() == 0 && (do_prof || rel > casopt_cfg.thc_symmetry_tol)) {
+        muffle_->unmute();
+        cout << "    * CASOPT SymmetricAOTHCK symmetry check: k1^T H k2=" << scientific << setprecision(6)
+             << d12 << ", rel_err=" << setprecision(2) << rel << endl;
+        muffle_->mute();
+      }
+      if (rel > casopt_cfg.thc_symmetry_tol) {
+        throw runtime_error("CASOPT SymmetricAOTHCK failed symmetry check!");
+      }
+    }
+
+    // Optional bilinear symmetry audit for RelaxedCISchur on first macro iteration when profiling
+    if (use_ci_schur && do_prof && !ci_sym_checked) {
+      ci_sym_checked = true;
+      auto k1 = grad->copy();
+      k1->normalize();
+      auto k2 = apply_denom(grad, denom, 0.05, 1.0);
+      k2->normalize();
+      auto s1 = k1->clone();
+      auto s2 = k2->clone();
+      ci_schur.add_ci_schur_to_sigma(*k1, *coeff_, *cfock, macro_cache, u_nat, *s1);
+      ci_schur.add_ci_schur_to_sigma(*k2, *coeff_, *cfock, macro_cache, u_nat, *s2);
+      const double d12 = k1->dot_product(*s2);
+      const double d21 = k2->dot_product(*s1);
+      const double rel = fabs(d12 - d21) / max(1.0, max(fabs(d12), fabs(d21)));
+      muffle_->unmute();
+      if (mpi__->rank() == 0) {
+        cout << "    * CASOPT RelaxedCISchur active (ndet=" << ci_schur.ndet
+             << ", nvalid=" << ci_schur.nvalid
+             << ", k1^T dH k2=" << scientific << setprecision(6) << d12
+             << ", sym_rel_err=" << setprecision(2) << rel << ")" << endl;
+      }
+      muffle_->mute();
+    }
+
+    const bool use_tr_ah = casopt_cfg.enabled &&
+        (casopt_cfg.adaptive_micro || use_ci_schur || use_thc_hess_eff || force_exact_ah_this_step);
+    const int eff_micro_budget = use_tr_ah
+        ? adapt_ctrl.compute_budget(casopt_cfg, gradient, max_micro_iter_, tr_shrunk_recently)
+        : max_micro_iter_;
+    unique_ptr<casopt::TrustRegionAugHess> tr_solver;
+    unique_ptr<AugHess<RotFile>> native_solver;
+    if (use_tr_ah)
+      tr_solver.reset(new casopt::TrustRegionAugHess(max_micro_iter_, grad, tr_radius));
+    else
+      native_solver.reset(new AugHess<RotFile>(max_micro_iter_, grad));
     // initial trial vector
     shared_ptr<RotFile> trot = apply_denom(grad, denom, 0.001, 1.0);
     trot->normalize();
 
-    for (int miter = 0; miter != max_micro_iter_; ++miter) {
+    for (int miter = 0; miter != eff_micro_budget; ++miter) {
       Timer mtimer;
-      shared_ptr<const RotFile> sigma = compute_hess_trial(trot, half, halfa, cfock, afock, qxr);
-      shared_ptr<const RotFile> residual;
+      const double tmic0 = do_prof ? casopt::now_sec() : 0.0;
+      if (do_prof) ++casopt_prof.n_micro;
+      shared_ptr<RotFile> sigma;
+      if (use_thc_hess_eff) {
+        sigma = macro_cache.eval_hess_trial_common(
+            trot, *coeff_, cfock, afock, qxr_mat,
+            /*include_G_terms=*/true,
+            [&](const Matrix& Tc, const Matrix& Ta_g, Matrix& Yc, Matrix& Ya) {
+              thc_k.add_thc_projected_K(Tc, Ta_g, Yc, Ya, do_prof ? &casopt_prof : nullptr);
+            },
+            do_prof ? &casopt_prof : nullptr);
+      } else if (use_fast_hess_eff) {
+        sigma = macro_cache.eval_hess_trial_common(
+            trot, *coeff_, cfock, afock, qxr_mat,
+            /*include_G_terms=*/true,
+            [&](const Matrix& Tc, const Matrix& Ta_g, Matrix& Yc, Matrix& Ya) {
+              macro_cache.add_exact_projected_K(*geom_->df(), casopt_cfg,
+                                                packed_df.ready ? &packed_df : nullptr,
+                                                Tc, Ta_g, Yc, Ya,
+                                                do_prof ? &casopt_prof : nullptr);
+            },
+            do_prof ? &casopt_prof : nullptr);
+      } else {
+        sigma = compute_hess_trial(trot, half, halfa, cfock, afock, qxr_mat);
+      }
+      if (use_ci_schur) {
+        ci_schur.add_ci_schur_to_sigma(*trot, *coeff_, *cfock, macro_cache, u_nat, *sigma);
+      }
+      const double tmic1 = do_prof ? casopt::now_sec() : 0.0;
+      shared_ptr<RotFile> residual;
       double lambda, epsilon, stepsize;
-      tie(residual, lambda, epsilon, stepsize) = solver.compute_residual(trot, sigma);
+      tie(residual, lambda, epsilon, stepsize) = use_tr_ah
+          ? tr_solver->compute_residual(trot, sigma)
+          : native_solver->compute_residual(trot, sigma);
+      if (do_prof) {
+        const double tmic2 = casopt::now_sec();
+        casopt_prof.micro_aughess += tmic2 - tmic1;
+        casopt_prof.micro_total += tmic2 - tmic0;
+      }
       const double err = residual->norm() / lambda;
       muffle_->unmute();
       if (!miter) cout << endl;
@@ -101,40 +662,37 @@ void CASSecond::compute() {
            <<       "   step: " << setw(8) << setprecision(2) << scientific << stepsize
            << setw(8) << fixed << setprecision(2) << mtimer.tick() << endl;
       muffle_->mute();
-      if (err < max(thresh_micro_, stepsize*thresh_microstep_))
+      const double stop_tol = use_tr_ah
+          ? adapt_ctrl.compute_tol(casopt_cfg, grad_norm, gradient, thresh_micro_, thresh_microstep_, stepsize)
+          : max(thresh_micro_, stepsize * thresh_microstep_);
+      if (err < stop_tol)
         break;
 
-      trot = apply_denom(residual, denom, -epsilon, 1.0/lambda);
+      trot = apply_denom(residual, denom, -epsilon, 1.0 / lambda);
+      double nrm = 0.0;
       for (int i = 0; i != 10; ++i) {
-        const double norm = solver.orthog(trot);
-        if (norm > 0.25) break;
+        nrm = use_tr_ah ? tr_solver->orthog(trot) : native_solver->orthog(trot);
+        if (nrm > 0.25) break;
       }
+      if (nrm < 1.0e-12) break;
     }
 
-    shared_ptr<const RotFile> sol = solver.civec();
-    shared_ptr<const Matrix> a = sol->unpack();
-    Matrix w(*a * *a);
-    VectorB eig(a->ndim());
-    w.diagonalize(eig);
-    Matrix wc(w);
-    Matrix ws(w);
-    for (int i = 0; i != a->ndim(); ++i) {
-      const double tau = sqrt(fabs(eig(i)));
-      blas::scale_n(cos(tau), wc.element_ptr(0,i), wc.ndim());
-      blas::scale_n(tau > 1.0e-15 ? sin(tau)/tau : 1.0, ws.element_ptr(0,i), ws.ndim());
+    const double tupd0 = do_prof ? casopt::now_sec() : 0.0;
+    shared_ptr<const RotFile> sol = use_tr_ah ? tr_solver->civec() : native_solver->civec();
+    if (use_tr_ah) {
+      tr_prev_coeff = make_shared<Coeff>(*coeff_);
+      tr_prev_energies = energy_;
+      tr_prev_energy = energy_av();
+      tr_prev_dm = tr_solver->model_reduction();
+      tr_prev_step_norm = sol->norm();
+      tr_has_prev = true;
+      adapt_ctrl.record(grad_norm);
     }
-    const Matrix R = (wc ^ w) + (ws ^ w) * *a;
+    const Matrix R = casopt::rotfile_exp_matrix(*sol);
 
     coeff_ = make_shared<Coeff>(*coeff_ * R);
+    if (do_prof) casopt_prof.orbital_update += casopt::now_sec() - tupd0;
 
-    if (iter == max_iter_-1) {
-      if (external_rdm_.empty() && !conv_ignore_) {
-        throw runtime_error("Max iteration reached during the second-order optimization.");
-      } else {
-        muffle_->unmute();
-        cout << endl << "    * Max iteration reached during the second-order optimization.  Convergence not reached! *   " << endl << endl;
-      }
-    }
 #ifndef DISABLE_SERIALIZATION
     if (restart_cas_) {
       stringstream ss; ss << "casscf_" << iter;
@@ -144,7 +702,19 @@ void CASSecond::compute() {
     }
 #endif
   }
+  if (max_iter_ > 0 && !converged) {
+    if (external_rdm_.empty() && !conv_ignore_) {
+      throw runtime_error("Max iteration reached during the second-order optimization.");
+    } else {
+      muffle_->unmute();
+      cout << endl << "    * Max iteration reached during the second-order optimization.  Convergence not reached! *   " << endl << endl;
+    }
+  }
   muffle_->unmute();
+  if (casopt_cfg.enabled && casopt_cfg.profile && mpi__->rank() == 0) {
+    casopt_prof.macro_total = casopt::now_sec() - t_cas_all0;
+    casopt_prof.print(cout);
+  }
 
   // block diagonalize coeff_ in nclosed and nvirt
   if (max_iter_ > 0) {
@@ -161,6 +731,10 @@ void CASSecond::compute() {
     fci_->compute();
     fci_->compute_rdm12();
   }
+
+  // Explicitly release PackedWhitenedDF & SymmetricAOTHCK before returning to CASPT2 / Z-CASSCF!
+  packed_df.release();
+  thc_k.release();
 
   if (nstate_ == 1) {
     const MatView ocoeff = coeff_->slice(0, nocc_);
