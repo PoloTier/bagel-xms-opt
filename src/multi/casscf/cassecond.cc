@@ -199,7 +199,10 @@ void CASSecond::compute() {
     return *trans;
   };
 
+  const bool print_ci_all_iters = idata_->get<bool>("print_ci_all_iters", casopt_cfg.print_ci_all_iters);
   muffle_->mute();
+  {
+  FCI_base::ScopedSuppressCIPrint ci_print_guard(fci_.get(), !print_ci_all_iters);
   for (int iter = 0; iter != max_iter_; ++iter) {
     const double t_macro_wall0 = casopt::now_sec();
     const bool do_prof = casopt_cfg.enabled && casopt_cfg.profile;
@@ -368,6 +371,7 @@ void CASSecond::compute() {
     print_iteration(iter, energy_, gradient, timer.tick());
     if (gradient < thresh_) {
       converged = true;
+      if (!print_ci_all_iters && fci_ && external_rdm_.empty()) fci_->print_ci();
       muffle_->unmute();
       cout << endl << "    * Second-order optimization converged. *   " << endl << endl;
       break;
@@ -920,11 +924,13 @@ void CASSecond::compute() {
     }
 #endif
   }
+  }
   if (fci_) fci_->set_thresh(base_fci_thresh);
   if (max_iter_ > 0 && !converged) {
     if (external_rdm_.empty() && !conv_ignore_) {
       throw runtime_error("Max iteration reached during the second-order optimization.");
     } else {
+      if (!print_ci_all_iters && fci_ && external_rdm_.empty()) fci_->print_ci();
       muffle_->unmute();
       cout << endl << "    * Max iteration reached during the second-order optimization.  Convergence not reached! *   " << endl << endl;
     }

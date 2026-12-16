@@ -105,6 +105,7 @@ class FCI : public FCI_base {
       next_guess_ = guess ? guess->copy() : nullptr;
     }
     std::shared_ptr<const Matrix> csf_roots() const override { return csf_roots_; }
+    void print_ci() const override { if (cc_) cc_->print(print_thresh_); }
 
     virtual void update(std::shared_ptr<const Matrix>) = 0;
 

@@ -80,6 +80,9 @@ class FCI_base : public Method {
     // integral reuse
     bool store_half_ints_;
 
+    // optional suppression of intermediate CI vector printing during CASSCF macro loops
+    bool suppress_ci_print_ = false;
+
     // functions related to natural orbitals
     void update_rdms(std::shared_ptr<const Matrix> coeff);
 
@@ -104,6 +107,21 @@ class FCI_base : public Method {
     double weight(const int i) const { return weight_.at(i); }
     double thresh() const { return thresh_; }
     void set_thresh(const double t) { thresh_ = t; }
+    bool suppress_ci_print() const { return suppress_ci_print_; }
+    void set_suppress_ci_print(const bool s) { suppress_ci_print_ = s; }
+    virtual void print_ci() const {}
+
+    struct ScopedSuppressCIPrint {
+      FCI_base* fci;
+      bool prev;
+      ScopedSuppressCIPrint(FCI_base* f, const bool suppress)
+        : fci(f), prev(f ? f->suppress_ci_print() : false) {
+        if (fci) fci->set_suppress_ci_print(suppress);
+      }
+      ~ScopedSuppressCIPrint() {
+        if (fci) fci->set_suppress_ci_print(prev);
+      }
+    };
 
     virtual void update(std::shared_ptr<const Matrix>) = 0;
 

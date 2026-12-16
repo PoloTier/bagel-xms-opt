@@ -461,6 +461,11 @@ void DistFCI::compute() {
 
   // TODO RDM etc is not properly done yet
   cc_ = make_shared<DistDvec>(davidson.civec());
+  if (!suppress_ci_print_) print_ci();
+}
+
+void DistFCI::print_ci() const {
+  if (!cc_) return;
   for (int ist = 0; ist < nstate_; ++ist) {
     const double s2 = cc_->data(ist)->spin_expectation();
     if (mpi__->rank() == 0)

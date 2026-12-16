@@ -83,6 +83,8 @@ struct CasOptConfig {
   bool csf_sigma_batch = false;
   // L3-resident team-parallel multi-root NativeCSF sigma (active when csf_sigma_batch=false).
   bool csf_sigma_team = true;
+  // Print CI vectors into casscf.log on every intermediate CASSCF macro-iteration (default false: converged step only).
+  bool print_ci_all_iters = false;
 };
 
 inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idata) {
@@ -155,6 +157,7 @@ inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idat
   cfg.z_allow_unconverged = sub->get<bool>("z_allow_unconverged", false);
   cfg.csf_sigma_batch = sub->get<bool>("csf_sigma_batch", false);
   cfg.csf_sigma_team = sub->get<bool>("csf_sigma_team", true);
+  cfg.print_ci_all_iters = sub->get<bool>("print_ci_all_iters", false);
 
   // Strict enum validation
   if (cfg.df_store != "native" && cfg.df_store != "packed_whitened")

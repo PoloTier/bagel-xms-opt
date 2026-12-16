@@ -92,6 +92,7 @@ class DistFCI : public FCI_base {
 
     // FCI compute function using DistCivec
     void compute() override;
+    void print_ci() const override;
     std::shared_ptr<const Civec> denom() const override;
     std::shared_ptr<const Dvec> civectors() const override;
 

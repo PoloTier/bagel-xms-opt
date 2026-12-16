@@ -514,7 +514,7 @@ void FCI::compute() {
   auto cc = make_shared<CASDvec>(davidson_->civec());
   cc_ = make_shared<Dvec>(*cc);
   }
-  cc_->print(print_thresh_);
+  if (!suppress_ci_print_) cc_->print(print_thresh_);
 
   if (dipoles_) {
     compute_rdm12();
