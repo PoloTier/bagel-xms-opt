@@ -1136,7 +1136,7 @@ struct bagel::CPCASSCFSharedContext {
     fci_native_key = fci_native;
     civector_key = civector;
     fci.reset();
-    civector.reset();
+    this->civector.reset();
     qvec.reset();
     detex.reset();
     fullb.reset();
