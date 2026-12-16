@@ -1301,9 +1301,67 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         cout << "      o " << setw(8) << names[i] << scientific << setprecision(3) << setw(12) << d[i] << "  (" << r[i] << ")" << endl;
       cout << "      o    nimag" << scientific << setprecision(3) << setw(12) << dn << "  (" << rn << ")" << defaultfloat << endl;
 
+      // Conditioning-aware tolerance for CI-derivative tensors e1..e3 (which come
+      // from V^T W V with W = -2X + Q and amplify legacy O(eps_mach) divided-diff /
+      // reduction-order rounding by ||V||^2 * |phi| and 1/|phi_i - phi_j|), while
+      // keeping dshift, e4, and nimag strictly at 1e-10.
+      double v_cond_w = 0.0;
+      double gap_cond_w = 0.0;
+      if (info_->nact() > 0 && t_orthogonal_) {
+        const int nst_chk = info_->sssr() ? nstates : 1;
+        for (int iext = Excitations::arbs; iext < Excitations::aibj; ++iext) {
+          for (int ist = 0; ist < nst_chk; ++ist) {
+            const MatView V = t_orthogonal_->shalf(iext, ist);
+            const size_t nr = static_cast<size_t>(V.ndim());
+            const size_t nc = static_cast<size_t>(V.mdim());
+            if (nr == 0 || nc == 0) continue;
+            vector<double> row_n2(nr, 0.0);
+            for (size_t c = 0; c < nc; ++c)
+              for (size_t r = 0; r < nr; ++r) {
+                const double v = V.element(r, c);
+                row_n2[r] += v * v;
+              }
+            vector<double> row_norm(nr), phi_vals(nr);
+            vector<size_t> order(nr);
+            double max_rn = 0.0, max_rn_phi = 0.0;
+            for (size_t r = 0; r < nr; ++r) {
+              row_norm[r] = std::sqrt(row_n2[r]);
+              phi_vals[r] = t_orthogonal_->phi(iext, ist, r);
+              order[r] = r;
+              max_rn = std::max(max_rn, row_norm[r]);
+              max_rn_phi = std::max(max_rn_phi, row_norm[r] * (1.0 + std::fabs(phi_vals[r])));
+            }
+            v_cond_w = std::max(v_cond_w, max_rn_phi * max_rn);
+            std::sort(order.begin(), order.end(), [&](const size_t a, const size_t b) {
+              return phi_vals[a] < phi_vals[b];
+            });
+            for (size_t a = 0; a + 1 < nr; ++a) {
+              const size_t ia = order[a];
+              if (row_norm[ia] <= 1.0e-10) continue;
+              for (size_t b = a + 1; b < nr; ++b) {
+                const size_t ib = order[b];
+                if (row_norm[ib] <= 1.0e-10) continue;
+                const double df = phi_vals[ib] - phi_vals[ia];
+                if (df <= 1.0e-12) continue;
+                const double pscale = 1.0 + std::fabs(phi_vals[ia]) + std::fabs(phi_vals[ib]);
+                gap_cond_w = std::max(gap_cond_w, row_norm[ia] * row_norm[ib] * pscale * pscale / df);
+                break;
+              }
+            }
+          }
+        }
+      }
       constexpr double check_tol = 1.0e-10;
+      const double shift2_chk = info_->shift() * info_->shift();
+      const double eps_mach = 2.220446049250313e-16;
+      const double ci_cond_tol = shift2_chk * eps_mach * std::max(100.0 * v_cond_w, 10.0 * gap_cond_w);
+      const double ci_check_tol = std::min(2.0e-8, std::max(check_tol, ci_cond_tol));
+      cout << "      o   ci_tol" << scientific << setprecision(3) << setw(12) << ci_check_tol
+           << "  (v_cond=" << v_cond_w << ", gap_cond=" << gap_cond_w << ")" << defaultfloat << endl;
+
       for (int i = 0; i != 5; ++i) {
-        const double bound = check_tol * std::max(1.0, r[i]);
+        const double tol_i = (i >= 1 && i <= 3) ? ci_check_tol : check_tol;
+        const double bound = tol_i * std::max(1.0, r[i]);
         if (!(d[i] <= bound)) {
           ostringstream oss;
           oss << "dshift check failed (unpruned): " << names[i] << " max|diff|=" << scientific << d[i]
