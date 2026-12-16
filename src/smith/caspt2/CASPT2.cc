@@ -408,14 +408,16 @@ void mt_project_rhs(const std::vector<RecycledBasisPair>& pairs,
   }
 }
 
-void mt_linear_combine_uw(const std::vector<RecycledBasisPair>& pairs,
-                          const std::vector<double>& y,
-                          MultiTensor_<double>& x_out,
-                          MultiTensor_<double>& s_out) {
+double mt_linear_combine_uw_and_add_rhs(const std::vector<RecycledBasisPair>& pairs,
+                                        const std::vector<double>& y,
+                                        const MultiTensor_<double>& rhs,
+                                        MultiTensor_<double>& x_out,
+                                        MultiTensor_<double>& r_out) {
   const size_t m = pairs.size();
-  if (m == 0) return;
+  if (m == 0) return mt_norm_parallel(rhs);
   const int nth = ::bagel::thread_budget::worker_threads();
   constexpr size_t panel_rows = 4096;
+  double r_norm2 = 0.0;
   for (size_t sec = 0; sec < x_out.nref(); ++sec) {
     double fx = 0.0, fs = 0.0;
     for (size_t k = 0; k < m; ++k) {
@@ -423,25 +425,30 @@ void mt_linear_combine_uw(const std::vector<RecycledBasisPair>& pairs,
       fs += y[k] * pairs[k].w->fac(sec);
     }
     x_out.fac(sec) = fx;
-    s_out.fac(sec) = fs;
+    const double fr = rhs.fac(sec) + fs;
+    r_out.fac(sec) = fr;
+    r_norm2 += fr * fr;
     if (!x_out.at(sec)) continue;
     std::vector<const RMAWindow<double>*> inputs;
-    inputs.reserve(2 * m);
+    inputs.reserve(2 * m + 1);
     for (size_t k = 0; k < m; ++k) {
       inputs.push_back(&pairs[k].u->at(sec)->storage_window());
       inputs.push_back(&pairs[k].w->at(sec)->storage_window());
     }
+    inputs.push_back(&rhs.at(sec)->storage_window());
     std::vector<RMAWindow<double>*> outputs = {
         &x_out.at(sec)->storage_window(),
-        &s_out.at(sec)->storage_window()
+        &r_out.at(sec)->storage_window()
     };
     RMAWindow<double>::visit_local(
         inputs, outputs,
         [&](size_t n, const std::vector<const double*>& view, const std::vector<double*>& write) {
           if (!n) return;
           const size_t panels = 1 + (n - 1) / panel_rows;
+          std::vector<double> partial(panels, 0.0);
           double* xp = write[0];
-          double* sp = write[1];
+          double* rp = write[1];
+          const double* gv = view[2 * m];
 #ifdef _OPENMP
           #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(panels >= 4 && nth > 1)
 #endif
@@ -451,14 +458,15 @@ void mt_linear_combine_uw(const std::vector<RecycledBasisPair>& pairs,
             const double y0 = y[0];
             const double* u0 = view[0] + beg;
             const double* w0 = view[1] + beg;
+            const double* gp = gv + beg;
             double* xo = xp + beg;
-            double* so = sp + beg;
+            double* ro = rp + beg;
 #ifdef _OPENMP
             #pragma omp simd
 #endif
             for (size_t j = 0; j < len; ++j) {
               xo[j] = y0 * u0[j];
-              so[j] = y0 * w0[j];
+              ro[j] = gp[j] + y0 * w0[j];
             }
             for (size_t k = 1; k < m; ++k) {
               const double yk = y[k];
@@ -469,12 +477,22 @@ void mt_linear_combine_uw(const std::vector<RecycledBasisPair>& pairs,
 #endif
               for (size_t j = 0; j < len; ++j) {
                 xo[j] += yk * uk[j];
-                so[j] += yk * wk[j];
+                ro[j] += yk * wk[j];
               }
             }
+            double loc = 0.0;
+#ifdef _OPENMP
+            #pragma omp simd reduction(+:loc)
+#endif
+            for (size_t j = 0; j < len; ++j)
+              loc += ro[j] * ro[j];
+            partial[p] = loc;
           }
+          for (size_t p = 0; p < panels; ++p)
+            r_norm2 += partial[p];
         });
   }
+  return std::sqrt(r_norm2);
 }
 
 bool append_orthonormal_pair(StateKrylovCache& cache,
@@ -504,8 +522,9 @@ bool append_orthonormal_pair(StateKrylovCache& cache,
   }
   const double wn = mt_norm_parallel(*w);
   const double un = mt_norm_parallel(*u);
+  // Keep condition number bounded <= 1e4 so ||A*x0 - W*y|| <= ~1e-11 * ||g||.
   if (!std::isfinite(wn) || !std::isfinite(un) ||
-      wn <= 1.0e-6 * w_orig_norm || wn <= 1.0e-14 || un <= 1.0e-14)
+      wn <= 1.0e-4 * w_orig_norm || wn <= 1.0e-14 || un <= 1.0e-14)
     return false;
   const double inv_wn = 1.0 / wn;
   mt_scale_parallel(inv_wn, *u);
@@ -515,17 +534,17 @@ bool append_orthonormal_pair(StateKrylovCache& cache,
   return true;
 }
 
-double apply_dview_update_7sec(const ::bagel::SMITH::CASPT2::DenominatorView& dview,
-                               const int istate,
-                               const double shift2,
-                               const MultiTensor_<double>& rhs,
-                               MultiTensor_<double>& amp) {
+double apply_dview_update_mt(const ::bagel::SMITH::CASPT2::DenominatorView& dview,
+                             const int istate,
+                             const double shift2,
+                             const MultiTensor_<double>& rhs,
+                             MultiTensor_<double>& amp) {
   const int nth = ::bagel::thread_budget::worker_threads();
   constexpr size_t panel = 4096;
   double sum2 = 0.0;
   for (size_t s = 0; s < amp.nref(); ++s)
     amp.fac(s) = 0.0;
-  for (int iext = Excitations::arbs; iext < Excitations::aibj; ++iext) {
+  for (int iext = Excitations::arbs; iext < Excitations::total; ++iext) {
     const auto rtensor = rhs.at(iext);
     const auto dst = amp.at(iext);
     if (!rtensor || !dst) continue;
@@ -1299,6 +1318,10 @@ CASPT2::CASPT2::CASPT2(const CASPT2& parent, StateWorkerTag) : SpinFreeMethod(pa
 
 
 void CASPT2::CASPT2::solve() {
+  if (info_->orthogonal_basis() && (info_->nact() == 0 || !info_->ciwfn() || !denom_))
+    throw runtime_error("Orthogonal basis / imaginary shift CASPT2 is not supported when nact == 0 "
+                        "(missing active-space CI wavefunction or denominator). "
+                        "Use orthogonal_basis = false (redundant basis) for zero-active-space references.");
   if (info_->orthogonal_basis())
     cout << "    * CASPT2 iteration is performed using orthogonal basis" << endl << endl;
   else {
@@ -2258,43 +2281,12 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
     }
 
     shared_ptr<MultiTensor_<double>> rhs_mt = state_use_schur ? schur_source : source->data(i);
-    auto solver = make_shared<RecyclingCASPT2LinearRM>(info_->davidson_subspace(), rhs_mt);
-    const bool fuse_upd_b08 =
-        fuse_upd_all && fused_rm && solver->is_fused_batch();
-    shared_ptr<const bagel::SMITH::CASPT2::DenominatorView> dview_b08 =
-        (fuse_upd_b08 && auto_rt::pt2_denom_mode() >= 2) ? dv_all : nullptr;
-    const MultiTensor_<double>* dmt_b08 =
-        (fuse_upd_b08 && !dview_b08 && !state_use_schur) ? source->denom(i).get() : nullptr;
-
-    auto capture_recycle_from_solver = [&](const bool is_zero_iter_exit) {
-      if (effective_max_recycle <= 0 || is_zero_iter_exit) return;
-      StateKrylovCache* target_cache = nullptr;
-      if (capture_energy_krylov) {
-        saved_krylov[i].schur_mode = state_use_schur;
-        target_cache = &saved_krylov[i];
-      } else if (t_orthogonal_ && krylov_guard.active) {
-        target_cache = &krylov_guard.cache;
-      }
-      if (!target_cache) return;
-      const MultiTensor_<double>* fc = solver->front_c_ptr();
-      const MultiTensor_<double>* fs = solver->front_sigma_ptr();
-      if (fc && fs)
-        append_orthonormal_pair(*target_cache, *fc, *fs, effective_max_recycle);
-      if (capture_energy_krylov && effective_max_recycle > 1) {
-        const int extra_cap = std::min(2, effective_max_recycle - 1);
-        int added = 0;
-        const auto& bc = solver->basis_c();
-        const auto& bs = solver->basis_sigma();
-        if (bc.size() > 1 && bc.size() == bs.size()) {
-          auto cit = bc.rbegin();
-          auto sit = bs.rbegin();
-          for (size_t rem = bc.size() - 1; rem > 0 && added < extra_cap; --rem, ++cit, ++sit) {
-            if (*cit && *sit && append_orthonormal_pair(*target_cache, **cit, **sit, effective_max_recycle))
-              ++added;
-          }
-        }
-      }
-    };
+    // In Schur mode with nuclear gradients/NACME, r_D == 0 identically while full 8-sector
+    // Davidson drives r_R tighter when r_D dominates ||r_full||; tighten the 7-sector stopping
+    // criterion cleanly (at most ~1 cheap 7-sector iter) to keep dF/dN strictly inside tolerance.
+    const double conv_thresh = (state_use_schur && info_->grad())
+        ? std::min(info_->thresh(), std::max(1.0e-13, 0.1 * info_->thresh()))
+        : info_->thresh();
 
     auto finalize_schur_end = [&](const int iter_num) {
       t[i] = amplitude->scale_and_transform_to_redundant_reuse(i, 1.0, std::move(t[i]));
@@ -2354,54 +2346,42 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
       }
     };
 
+    // Exact residual-shifted Krylov recycling: x = x0 + dx, solving A*dx = -r0 (r0 = g + W*y)
+    // with a fresh LinearRM so overlap_ never mixes unnormalized x0 with unit-norm Krylov vectors.
+    shared_ptr<MultiTensor_<double>> x0_shift;
+    shared_ptr<MultiTensor_<double>> r0_shift;
+    shared_ptr<MultiTensor_<double>> solver_rhs = rhs_mt;
     bool seeded_krylov = false;
     bool zero_iter_done = false;
     if (t_orthogonal_ && krylov_guard.active && !krylov_guard.cache.pairs.empty() &&
-        fuse_upd_b08 && info_->maxiter() > 0 &&
+        fuse_upd_all && fused_rm && opt_cfg.subspace_batch &&
+        !opt_cfg.smith_iter_energy && info_->maxiter() > 0 && static_cast<bool>(dv_all) &&
         mt_same_layout(*krylov_guard.cache.pairs[0].w, *rhs_mt)) {
       std::vector<double> y;
       double g_norm2 = 0.0;
       mt_project_rhs(krylov_guard.cache.pairs, *rhs_mt, y, g_norm2);
       double proj_norm2 = 0.0;
       for (double v : y) proj_norm2 += v * v;
-      if (g_norm2 > 0.0 && proj_norm2 > 0.02 * g_norm2) {
+      // Require >= 20% residual norm reduction (||r0|| <= 0.80 * ||g||) before engaging warm-start.
+      if (g_norm2 > 0.0 && proj_norm2 >= 0.36 * g_norm2) {
         auto x0 = use_ws ? ws.acquire_matching(*rhs_mt, /*zero_it=*/false) : rhs_mt->clone();
-        auto s0 = use_ws ? ws.acquire_matching(*rhs_mt, /*zero_it=*/false) : rhs_mt->clone();
-        mt_linear_combine_uw(krylov_guard.cache.pairs, y, *x0, *s0);
-        const double x0_norm = mt_norm_parallel(*x0);
-        if (!std::isfinite(x0_norm) || x0_norm <= 1.0e-15) {
-          if (use_ws) {
-            ws.release_multitensor(std::move(x0));
-            ws.release_multitensor(std::move(s0));
-          }
-        } else {
-        const double inv_x0 = 1.0 / x0_norm;
-        mt_scale_parallel(inv_x0, *x0);
-        mt_scale_parallel(inv_x0, *s0);
-        auto next_buf = use_ws ? ws.acquire_matching(*rhs_mt, /*zero_it=*/false) : rhs_mt->clone();
-        auto seed_step = solver->solve_orthogonal_step(
-            std::move(x0), std::move(s0), dview_b08.get(), dmt_b08, i, shift2,
-            /*materialize_residual=*/false, /*compute_next_amp=*/true,
-            std::move(next_buf), nullptr);
-        const double init_err = seed_step.res_norm / std::pow(full_ortho_size, 0.25);
+        auto r0 = use_ws ? ws.acquire_matching(*rhs_mt, /*zero_it=*/false) : rhs_mt->clone();
+        const double r0_norm = mt_linear_combine_uw_and_add_rhs(krylov_guard.cache.pairs, y, *rhs_mt, *x0, *r0);
+        const double init_err = r0_norm / std::pow(full_ortho_size, 0.25);
         const double g_norm = std::sqrt(g_norm2);
-        const bool safe_zero_iter = seed_step.used_fused &&
-            (init_err < 0.5 * info_->thresh()) &&
+        const bool safe_zero_iter = std::isfinite(r0_norm) &&
+            (init_err < 0.25 * conv_thresh) &&
             (krylov_guard.cache.max_cond < 1.0e4) &&
-            (krylov_guard.cache.max_cond * 1.0e-13 * g_norm < 0.1 * info_->thresh() * std::pow(full_ortho_size, 0.25));
+            (krylov_guard.cache.max_cond * 1.0e-13 * g_norm < 0.05 * conv_thresh * std::pow(full_ortho_size, 0.25));
         if (safe_zero_iter) {
           error = init_err;
           conv = true;
           zero_iter_done = true;
+          state_conv[i] = 1;
           ++prof.pt_recycle_seeded;
           ++prof.pt_recycle_zero_iter;
-          residual->data(i) = solver->materialize_current_residual(std::move(seed_step.next_amp));
-          if (use_ws)
-            amplitude->data(i) = solver->take_civec_and_release(
-                [&](std::shared_ptr<const MultiTensor_<double>> m) { ws.release_multitensor(std::move(m)); });
-          else
-            amplitude->data(i) = solver->take_civec();
-          state_conv[i] = 1;
+          amplitude->attach_state_data(i, std::move(x0));
+          residual->attach_state_data(i, std::move(r0));
           if (state_use_schur) {
             finalize_schur_end(0);
           } else {
@@ -2411,32 +2391,68 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
                 : (fused_rm ? amplitude->transform_to_redundant_reuse(i, std::move(t[i]))
                             : amplitude->transform_to_redundant(i));
           }
-        } else if (seed_step.used_fused && seed_step.next_amp && seed_step.next_amp_norm > 1.0e-30) {
-          amplitude->data(i) = std::move(seed_step.next_amp);
-          carried_amp_norm = seed_step.next_amp_norm;
+        } else if (std::isfinite(r0_norm) && r0_norm > 1.0e-30) {
+          x0_shift = std::move(x0);
+          r0_shift = std::move(r0);
+          solver_rhs = r0_shift;
           seeded_krylov = true;
           ++prof.pt_recycle_seeded;
         } else {
-          if (seed_step.next_amp && use_ws)
-            ws.release_multitensor(std::move(seed_step.next_amp));
-          if (seed_step.residual && use_ws)
-            ws.release_multitensor(std::move(seed_step.residual));
           if (use_ws) {
-            solver->release_all_to([&](std::shared_ptr<const MultiTensor_<double>> m) {
-              ws.release_multitensor(std::move(m));
-            });
+            ws.release_multitensor(std::move(x0));
+            ws.release_multitensor(std::move(r0));
           }
-          solver = make_shared<RecyclingCASPT2LinearRM>(info_->davidson_subspace(), rhs_mt);
-        }
         }
       }
     }
 
-    if (!seeded_krylov && !zero_iter_done) {
-      if (state_use_schur) {
-        auto amp7 = use_ws ? ws.acquire_matching(*schur_source, /*zero_it=*/false) : schur_source->clone();
-        carried_amp_norm = apply_dview_update_7sec(*dview_b08, i, shift2, *schur_source, *amp7);
-        amplitude->attach_state_data(i, std::move(amp7));
+    auto solver = zero_iter_done
+        ? shared_ptr<RecyclingCASPT2LinearRM>()
+        : make_shared<RecyclingCASPT2LinearRM>(info_->davidson_subspace(), solver_rhs);
+    const bool fuse_upd_b08 =
+        !zero_iter_done && fuse_upd_all && fused_rm && solver->is_fused_batch();
+    shared_ptr<const bagel::SMITH::CASPT2::DenominatorView> dview_b08 =
+        (fuse_upd_b08 && auto_rt::pt2_denom_mode() >= 2) ? dv_all : nullptr;
+    const MultiTensor_<double>* dmt_b08 =
+        (fuse_upd_b08 && !dview_b08 && !state_use_schur) ? source->denom(i).get() : nullptr;
+
+    auto capture_recycle_from_solver = [&](const bool is_zero_iter_exit) {
+      if (effective_max_recycle <= 0 || is_zero_iter_exit || !solver) return;
+      StateKrylovCache* target_cache = nullptr;
+      if (capture_energy_krylov) {
+        saved_krylov[i].schur_mode = state_use_schur;
+        target_cache = &saved_krylov[i];
+      } else if (t_orthogonal_ && krylov_guard.active) {
+        target_cache = &krylov_guard.cache;
+      }
+      if (!target_cache) return;
+      // Note: for residual-shifted solves (x = x0 + dx, x0 in span(U)), span(U, x) == span(U, dx),
+      // so capturing (dx*, A*dx*) directly preserves exact W = A*U with zero s0 rounding contamination.
+      const MultiTensor_<double>* fc = solver->front_c_ptr();
+      const MultiTensor_<double>* fs = solver->front_sigma_ptr();
+      if (fc && fs)
+        append_orthonormal_pair(*target_cache, *fc, *fs, effective_max_recycle);
+      if (capture_energy_krylov && effective_max_recycle > 1) {
+        const int extra_cap = std::min(2, effective_max_recycle - 1);
+        int added = 0;
+        const auto& bc = solver->basis_c();
+        const auto& bs = solver->basis_sigma();
+        if (bc.size() > 1 && bc.size() == bs.size()) {
+          auto cit = bc.rbegin();
+          auto sit = bs.rbegin();
+          for (size_t rem = bc.size() - 1; rem > 0 && added < extra_cap; --rem, ++cit, ++sit) {
+            if (*cit && *sit && append_orthonormal_pair(*target_cache, **cit, **sit, effective_max_recycle))
+              ++added;
+          }
+        }
+      }
+    };
+
+    if (!zero_iter_done) {
+      if (state_use_schur || seeded_krylov) {
+        auto amp_init = use_ws ? ws.acquire_matching(*solver_rhs, /*zero_it=*/false) : solver_rhs->clone();
+        carried_amp_norm = apply_dview_update_mt(*dview_b08, i, shift2, *solver_rhs, *amp_init);
+        amplitude->attach_state_data(i, std::move(amp_init));
       } else if (use_ws && !amplitude->data(i)) {
         amplitude->attach_state_data(i, ws.acquire_for_state(*amplitude, i, /*zero_it=*/false));
         if (fuse_red_b05 || auto_rt::pt2_fuse_update_enabled())
@@ -2458,7 +2474,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
 
     if (!zero_iter_done && !state_use_schur) {
       if (use_ws && !residual->data(i))
-        residual->attach_state_data(i, ws.acquire_matching(*source->data(i), /*zero_it=*/false));
+        residual->attach_state_data(i, ws.acquire_matching(*solver_rhs, /*zero_it=*/false));
       else if (mem_opt)
         residual->ensure_state_data(i);
     }
@@ -2536,9 +2552,9 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
       if (!residual->data(i)) {
         auto rbuf = solver->take_recycled_or_empty();
         if (!rbuf && use_ws)
-          rbuf = ws.acquire_matching(*rhs_mt, /*zero_it=*/false);
+          rbuf = ws.acquire_matching(*solver_rhs, /*zero_it=*/false);
         if (!rbuf)
-          rbuf = solver->take_recycled_or_clone(*rhs_mt, /*zero_it=*/false);
+          rbuf = solver->take_recycled_or_clone(*solver_rhs, /*zero_it=*/false);
         residual->attach_state_data(i, std::move(rbuf));
       }
       if (fuse_orth_b06)
@@ -2556,7 +2572,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
         auto s_in = std::move(residual->data(i));
         auto next_buf = solver->take_recycled_or_empty();
         if (!next_buf && use_ws && !solver->will_recycle_on_next_step())
-          next_buf = ws.acquire_matching(*rhs_mt, /*zero_it=*/false);
+          next_buf = ws.acquire_matching(*solver_rhs, /*zero_it=*/false);
         const bool mat_res = every_iter_energy || (iter + 1 == info_->maxiter());
         auto step = solver->solve_orthogonal_step(
             std::move(c_in), std::move(s_in), dview_b08.get(), dmt_b08, i,
@@ -2570,7 +2586,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
           prof.pt_sol_alloc += st_t.alloc_s;
         }
         error = step.res_norm / pow(full_ortho_size, 0.25);
-        conv = error < info_->thresh();
+        conv = error < conv_thresh;
         t6 = iter_profile ? now_sec() : 0.0;
         if (state_use_schur) {
           const bool is_end = conv || (iter + 1 == info_->maxiter());
@@ -2588,6 +2604,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
                   [&](std::shared_ptr<const MultiTensor_<double>> m) { ws.release_multitensor(std::move(m)); });
             else
               amplitude->data(i) = solver->take_civec();
+            if (x0_shift) mt_axpy_parallel(1.0, *x0_shift, *amplitude->data(i));
             state_conv[i] = conv ? 1 : 0;
             finalize_schur_end(iter);
             t6_pc = iter_profile ? now_sec() : 0.0;
@@ -2610,8 +2627,8 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
               carried_amp_norm = step.next_amp_norm;
             } else {
               residual->data(i) = std::move(step.residual);
-              auto amp7 = use_ws ? ws.acquire_matching(*schur_source, /*zero_it=*/false) : schur_source->clone();
-              carried_amp_norm = apply_dview_update_7sec(*dview_b08, i, shift2, *residual->data(i), *amp7);
+              auto amp7 = use_ws ? ws.acquire_matching(*solver_rhs, /*zero_it=*/false) : solver_rhs->clone();
+              carried_amp_norm = apply_dview_update_mt(*dview_b08, i, shift2, *residual->data(i), *amp7);
               amplitude->data(i) = std::move(amp7);
               if (use_ws) ws.release_multitensor(residual->detach_state_data(i));
               else residual->release_state_data(i);
@@ -2624,6 +2641,8 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
           amplitude->data(i) = (use_ws && conv)
               ? solver->take_civec_and_release([&](std::shared_ptr<const MultiTensor_<double>> m) { ws.release_multitensor(std::move(m)); })
               : solver->civec();
+          if (x0_shift && (conv || iter + 1 == info_->maxiter()))
+            mt_axpy_parallel(1.0, *x0_shift, *amplitude->data(i));
           if (every_iter_energy || conv || iter + 1 == info_->maxiter())
             energy_out = amplitude->print_convergence(source, residual, i, iter, error, stimer.tick(), &log_out);
           else
@@ -2653,6 +2672,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
                 [&](std::shared_ptr<const MultiTensor_<double>> m) { ws.release_multitensor(std::move(m)); });
           else
             amplitude->data(i) = solver->take_civec();
+          if (x0_shift) mt_axpy_parallel(1.0, *x0_shift, *amplitude->data(i));
           energy_out = amplitude->print_convergence(source, residual, i, iter, error, stimer.tick(), &log_out);
           t6_pc = iter_profile ? now_sec() : 0.0;
           t6_upd = t6_pc;
@@ -2660,6 +2680,8 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
           residual->data(i) = std::move(step.residual);
           auto ctmp = solver->civec();
           amplitude->data(i) = ctmp;
+          if (x0_shift && iter + 1 == info_->maxiter())
+            mt_axpy_parallel(1.0, *x0_shift, *amplitude->data(i));
           energy_out = amplitude->print_convergence(source, residual, i, iter, error, stimer.tick(), &log_out);
           t6_pc = iter_profile ? now_sec() : 0.0;
           if (iter + 1 < info_->maxiter()) {
@@ -2702,7 +2724,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
         // compute rms for state i
         const double res_norm = solver->has_last_residual_norm() ? solver->last_residual_norm() : residual->data(i)->norm();
         error = res_norm / pow(residual->data(i)->size(), 0.25);
-        conv = error < info_->thresh();
+        conv = error < conv_thresh;
         if (conv) capture_recycle_from_solver(false);
         // smith_accel: the sector energies printed per iteration need a full contravariant (and, with an
         // imaginary shift, denominator-weighted) copy of the amplitudes, ~13% of an iteration.
@@ -2718,6 +2740,8 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
           } else {
             amplitude->data(i) = solver->civec();
           }
+          if (x0_shift && (conv || iter + 1 == info_->maxiter()))
+            mt_axpy_parallel(1.0, *x0_shift, *amplitude->data(i));
         }
         t6 = iter_profile ? now_sec() : 0.0;
 
@@ -2734,9 +2758,9 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
             if (!amplitude->data(i)) {
               amplitude->data(i) = solver->take_recycled_or_empty();
               if (!amplitude->data(i) && use_ws)
-                amplitude->data(i) = ws.acquire_matching(*source->data(i), /*zero_it=*/false);
+                amplitude->data(i) = ws.acquire_matching(*solver_rhs, /*zero_it=*/false);
               if (!amplitude->data(i))
-                amplitude->data(i) = solver->take_recycled_or_clone(*source->data(i), /*zero_it=*/false);
+                amplitude->data(i) = solver->take_recycled_or_clone(*solver_rhs, /*zero_it=*/false);
             }
             amplitude->update_overwrite(residual, i);
           } else {
@@ -2807,7 +2831,10 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
         });
         solver.reset();
       }
+      solver_rhs.reset();
       rhs_mt.reset();
+      if (x0_shift) ws.release_multitensor(std::move(x0_shift));
+      if (r0_shift) ws.release_multitensor(std::move(r0_shift));
       if (schur_source) ws.release_multitensor(std::move(schur_source));
       ws.release_multitensor(source->detach_state_data(i));
       ws.release_multitensor(residual->detach_state_data(i));
@@ -2815,7 +2842,10 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
       obj.r.reset();
     } else if (mem_opt) {
       solver.reset();
+      solver_rhs.reset();
       rhs_mt.reset();
+      x0_shift.reset();
+      r0_shift.reset();
       schur_source.reset();
       source->release_state_data(i);
       residual->release_state_data(i);
