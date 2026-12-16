@@ -41,7 +41,7 @@ struct CasOptConfig {
   int ci_dense_limit = 1500;
   int ci_csf_limit = 25000;
   double ci_gap_floor = 1.0e-6;
-  double ci_schur_grad_thresh = 1.0e-2;
+  double ci_schur_grad_thresh = 5.0e-3;
   double ci_krylov_rtol = 1.0e-5;
   int ci_krylov_maxiter = 30;
   int ci_krylov_recycle = 32;
@@ -115,7 +115,7 @@ inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idat
   cfg.ci_dense_limit = std::max(16, sub->get<int>("ci_dense_limit", 1500));
   cfg.ci_csf_limit = std::max(16, sub->get<int>("ci_csf_limit", 25000));
   cfg.ci_gap_floor = sub->get<double>("ci_gap_floor", 1.0e-6);
-  cfg.ci_schur_grad_thresh = sub->get<double>("ci_schur_grad_thresh", 1.0e-2);
+  cfg.ci_schur_grad_thresh = sub->get<double>("ci_schur_grad_thresh", 5.0e-3);
   cfg.ci_krylov_rtol = sub->get<double>("ci_krylov_rtol", 1.0e-5);
   cfg.ci_krylov_maxiter = std::max(4, sub->get<int>("ci_krylov_maxiter", 30));
   cfg.ci_krylov_recycle = std::max(0, sub->get<int>("ci_krylov_recycle", 32));

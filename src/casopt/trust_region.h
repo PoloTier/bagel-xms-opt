@@ -70,6 +70,7 @@ class TrustRegionAugHess {
     VectorB vec_;
     VectorB eig_;
     double max_step_;
+    double last_mu_min_ = 0.0;
 
     double& mat(int i, int j) { return mat_->element(i, j); }
     double mat(int i, int j) const { return mat_->element(i, j); }
@@ -99,6 +100,7 @@ class TrustRegionAugHess {
       }
       const double gnorm = std::sqrt(g2);
       const double mu_min = mu(0);
+      last_mu_min_ = mu_min;
       if (gnorm <= 1.0e-30) {
         if (mu_min < -1.0e-12) {
           // Strict zero-gradient negative-curvature hard case: step along u_0 to trust boundary
@@ -262,6 +264,7 @@ class TrustRegionAugHess {
     }
 
     int size() const { return size_; }
+    double last_min_eig() const { return last_mu_min_; }
 
     void update(std::shared_ptr<const RotFile> c, std::shared_ptr<const RotFile> s) {
       if (size_ + 1 >= max_) throw std::runtime_error("max size reached in TrustRegionAugHess");

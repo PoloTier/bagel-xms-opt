@@ -148,6 +148,12 @@ void CASSecond::compute() {
   bool tr_shrunk_recently = false;
   bool ci_sym_checked = false;
   bool basin_locked = false;
+  bool auto_schur_disabled = false;
+  int auto_schur_indef_count = 0;
+  bool prev_ah_valid = false;
+  double prev_ah_energy = 0.0;
+  double prev_ah_step_norm = 1.0e9;
+  double prev_ah_lambda = 1.0e9;
   bool converged = false;
 
   auto run_trans_natorb = [&]() -> Matrix {
@@ -251,6 +257,7 @@ void CASSecond::compute() {
         if (!tr_prev_energies.empty()) energy_ = tr_prev_energies;
         tr_radius = max(0.05, 0.5 * min(tr_radius, tr_prev_step_norm));
         tr_has_prev = false;
+        prev_ah_valid = false;
         tr_shrunk_recently = true;
         if (thc_k.ready && !thc_latched_exact) {
           ++thc_consec_rejects;
@@ -505,9 +512,20 @@ void CASSecond::compute() {
     // Milestone 3B / Wave 3: Coupled Orbital-CI Schur Complement
     //   - Small active spaces (ndet <= ci_dense_limit): exact dense RelaxedCISchur
     //   - Large singlet NativeCSF active spaces (ncsf <= ci_csf_limit): exact matrix-free CsfRelaxedCISchur
-    // In "auto" mode, lock basin first (gradient < ci_schur_grad_thresh) before engaging coupled Schur.
-    if (gradient < casopt_cfg.ci_schur_grad_thresh) basin_locked = true;
-    const bool try_coupled_schur = want_relaxed_ah || (want_auto_opt && basin_locked);
+    // Scale-invariant basin-lock guard: wait for at least 2 exact upstream AugHess steps
+    // AND small gradient + small unclamped step size + small |dE| before switching from
+    // upstream AugHess to coupled Schur / TrustRegionAugHess (immune to O(n_a) gradient
+    // scaling on weakly-correlated single-state active spaces like SS1 H2O).
+    const double prev_dE = prev_ah_valid ? fabs(energy_av() - prev_ah_energy) : 1.0e9;
+    if (!basin_locked && iter >= 2 && prev_ah_valid &&
+        gradient < casopt_cfg.ci_schur_grad_thresh &&
+        prev_ah_step_norm < 0.05 &&
+        prev_ah_lambda <= 1.0 + 1.0e-9 &&
+        prev_dE < 1.0e-3) {
+      basin_locked = true;
+      tr_radius = min(casopt_cfg.trust_radius, 0.25);
+    }
+    const bool try_coupled_schur = want_relaxed_ah || (want_auto_opt && basin_locked && !auto_schur_disabled);
     casopt::RelaxedCISchur ci_schur;
     casopt::CsfRelaxedCISchur csf_ci_schur;
     bool use_ci_schur = false;
@@ -634,102 +652,155 @@ void CASSecond::compute() {
       muffle_->mute();
     }
 
-    const bool use_tr_ah = casopt_cfg.enabled &&
-        (casopt_cfg.adaptive_micro || any_ci_schur || use_thc_hess_eff || force_exact_ah_this_step);
-    const int eff_micro_budget = use_tr_ah
-        ? adapt_ctrl.compute_budget(casopt_cfg, gradient, max_micro_iter_, tr_shrunk_recently)
-        : max_micro_iter_;
-    unique_ptr<casopt::TrustRegionAugHess> tr_solver;
-    unique_ptr<AugHess<RotFile>> native_solver;
-    if (use_tr_ah)
-      tr_solver.reset(new casopt::TrustRegionAugHess(max_micro_iter_, grad, tr_radius));
-    else
-      native_solver.reset(new AugHess<RotFile>(max_micro_iter_, grad));
-    // initial trial vector
-    shared_ptr<RotFile> trot = apply_denom(grad, denom, 0.001, 1.0);
-    trot->normalize();
+    shared_ptr<const RotFile> sol;
+    double final_lambda = 1.0;
+    double final_dm = 0.0;
+    bool final_use_tr_ah = false;
 
-    for (int miter = 0; miter != eff_micro_budget; ++miter) {
-      Timer mtimer;
-      const double tmic0 = do_prof ? casopt::now_sec() : 0.0;
-      if (do_prof) ++casopt_prof.n_micro;
-      shared_ptr<RotFile> sigma;
-      if (use_thc_hess_eff) {
-        sigma = macro_cache.eval_hess_trial_common(
-            trot, *coeff_, cfock, afock, qxr_mat,
-            /*include_G_terms=*/true,
-            [&](const Matrix& Tc, const Matrix& Ta_g, Matrix& Yc, Matrix& Ya) {
-              thc_k.add_thc_projected_K(Tc, Ta_g, Yc, Ya, do_prof ? &casopt_prof : nullptr);
-            },
-            do_prof ? &casopt_prof : nullptr);
-      } else if (use_fast_hess_eff) {
-        sigma = macro_cache.eval_hess_trial_common(
-            trot, *coeff_, cfock, afock, qxr_mat,
-            /*include_G_terms=*/true,
-            [&](const Matrix& Tc, const Matrix& Ta_g, Matrix& Yc, Matrix& Ya) {
-              macro_cache.add_exact_projected_K(*geom_->df(), casopt_cfg,
-                                                packed_df.ready ? &packed_df : nullptr,
-                                                Tc, Ta_g, Yc, Ya,
-                                                do_prof ? &casopt_prof : nullptr);
-            },
-            do_prof ? &casopt_prof : nullptr);
-      } else {
-        sigma = compute_hess_trial(trot, half, halfa, cfock, afock, qxr_mat);
-      }
-      if (use_ci_schur) {
-        ci_schur.add_ci_schur_to_sigma(*trot, *coeff_, *cfock, macro_cache, u_nat, *sigma);
-      } else if (use_csf_ci_schur) {
-        if (!csf_ci_schur.add_ci_schur_to_sigma(*trot, *coeff_, *cfock, macro_cache, u_nat, *sigma)) {
-          use_csf_ci_schur = false;
-          if (miter > 0) break;
+    for (int solve_pass = 0; solve_pass < 2; ++solve_pass) {
+      const bool any_ci_schur_pass = use_ci_schur || use_csf_ci_schur;
+      const bool use_tr_ah = casopt_cfg.enabled &&
+          (any_ci_schur_pass || use_thc_hess_eff || force_exact_ah_this_step ||
+           (casopt_cfg.adaptive_micro && basin_locked));
+      const int eff_micro_budget = use_tr_ah
+          ? adapt_ctrl.compute_budget(casopt_cfg, gradient, max_micro_iter_, tr_shrunk_recently)
+          : max_micro_iter_;
+      unique_ptr<casopt::TrustRegionAugHess> tr_solver;
+      unique_ptr<AugHess<RotFile>> native_solver;
+      if (use_tr_ah)
+        tr_solver.reset(new casopt::TrustRegionAugHess(max_micro_iter_, grad, tr_radius));
+      else
+        native_solver.reset(new AugHess<RotFile>(max_micro_iter_, grad));
+      // initial trial vector
+      shared_ptr<RotFile> trot = apply_denom(grad, denom, 0.001, 1.0);
+      trot->normalize();
+
+      bool schur_aborted = false;
+      bool schur_indefinite = false;
+      double step_lambda = 1.0;
+
+      for (int miter = 0; miter != eff_micro_budget; ++miter) {
+        Timer mtimer;
+        const double tmic0 = do_prof ? casopt::now_sec() : 0.0;
+        if (do_prof) ++casopt_prof.n_micro;
+        shared_ptr<RotFile> sigma;
+        if (use_thc_hess_eff) {
+          sigma = macro_cache.eval_hess_trial_common(
+              trot, *coeff_, cfock, afock, qxr_mat,
+              /*include_G_terms=*/true,
+              [&](const Matrix& Tc, const Matrix& Ta_g, Matrix& Yc, Matrix& Ya) {
+                thc_k.add_thc_projected_K(Tc, Ta_g, Yc, Ya, do_prof ? &casopt_prof : nullptr);
+              },
+              do_prof ? &casopt_prof : nullptr);
+        } else if (use_fast_hess_eff) {
+          sigma = macro_cache.eval_hess_trial_common(
+              trot, *coeff_, cfock, afock, qxr_mat,
+              /*include_G_terms=*/true,
+              [&](const Matrix& Tc, const Matrix& Ta_g, Matrix& Yc, Matrix& Ya) {
+                macro_cache.add_exact_projected_K(*geom_->df(), casopt_cfg,
+                                                  packed_df.ready ? &packed_df : nullptr,
+                                                  Tc, Ta_g, Yc, Ya,
+                                                  do_prof ? &casopt_prof : nullptr);
+              },
+              do_prof ? &casopt_prof : nullptr);
+        } else {
+          sigma = compute_hess_trial(trot, half, halfa, cfock, afock, qxr_mat);
         }
-      }
-      const double tmic1 = do_prof ? casopt::now_sec() : 0.0;
-      shared_ptr<RotFile> residual;
-      double lambda, epsilon, stepsize;
-      tie(residual, lambda, epsilon, stepsize) = use_tr_ah
-          ? tr_solver->compute_residual(trot, sigma)
-          : native_solver->compute_residual(trot, sigma);
-      if (do_prof) {
-        const double tmic2 = casopt::now_sec();
-        casopt_prof.micro_aughess += tmic2 - tmic1;
-        casopt_prof.micro_total += tmic2 - tmic0;
-      }
-      const double err = residual->norm() / lambda;
-      muffle_->unmute();
-      if (!miter) cout << endl;
-      cout << "         res : " << setw(8) << setprecision(2) << scientific << err
-           <<       "   lamb: " << setw(8) << setprecision(2) << scientific << lambda
-           <<       "   eps : " << setw(8) << setprecision(2) << scientific << epsilon
-           <<       "   step: " << setw(8) << setprecision(2) << scientific << stepsize
-           << setw(8) << fixed << setprecision(2) << mtimer.tick() << endl;
-      muffle_->mute();
-      const double stop_tol = use_tr_ah
-          ? adapt_ctrl.compute_tol(casopt_cfg, grad_norm, gradient, thresh_micro_, thresh_microstep_, stepsize, tr_radius, miter)
-          : max(thresh_micro_, stepsize * thresh_microstep_);
-      if (err < stop_tol)
-        break;
+        if (use_ci_schur) {
+          ci_schur.add_ci_schur_to_sigma(*trot, *coeff_, *cfock, macro_cache, u_nat, *sigma);
+        } else if (use_csf_ci_schur) {
+          if (!csf_ci_schur.add_ci_schur_to_sigma(*trot, *coeff_, *cfock, macro_cache, u_nat, *sigma)) {
+            schur_aborted = true;
+            break;
+          }
+        }
+        const double tmic1 = do_prof ? casopt::now_sec() : 0.0;
+        shared_ptr<RotFile> residual;
+        double lambda, epsilon, stepsize;
+        tie(residual, lambda, epsilon, stepsize) = use_tr_ah
+            ? tr_solver->compute_residual(trot, sigma)
+            : native_solver->compute_residual(trot, sigma);
+        if (do_prof) {
+          const double tmic2 = casopt::now_sec();
+          casopt_prof.micro_aughess += tmic2 - tmic1;
+          casopt_prof.micro_total += tmic2 - tmic0;
+        }
+        step_lambda = lambda;
+        // Cauchy-interlacing saddle-escape guard in "auto" mode:
+        // If Q^T H_relaxed Q has a negative eigenvalue (< -1e-6), then lambda_min(H_relaxed) < -1e-6
+        // is guaranteed (zero false positives at any strict local minimum where H_relaxed > 0!).
+        // Abort coupled Schur and cleanly fall back to exact pure-H_oo AugHess so "auto" mode
+        // never escapes an upstream stationary basin into a different active-space local minimum.
+        if (want_auto_opt && any_ci_schur_pass && use_tr_ah && tr_solver->last_min_eig() < -1.0e-6) {
+          schur_aborted = true;
+          schur_indefinite = true;
+          break;
+        }
+        const double err = residual->norm() / lambda;
+        muffle_->unmute();
+        if (!miter) cout << endl;
+        cout << "         res : " << setw(8) << setprecision(2) << scientific << err
+             <<       "   lamb: " << setw(8) << setprecision(2) << scientific << lambda
+             <<       "   eps : " << setw(8) << setprecision(2) << scientific << epsilon
+             <<       "   step: " << setw(8) << setprecision(2) << scientific << stepsize
+             << setw(8) << fixed << setprecision(2) << mtimer.tick() << endl;
+        muffle_->mute();
+        const double stop_tol = use_tr_ah
+            ? adapt_ctrl.compute_tol(casopt_cfg, grad_norm, gradient, thresh_micro_, thresh_microstep_, stepsize, tr_radius, miter)
+            : max(thresh_micro_, stepsize * thresh_microstep_);
+        if (err < stop_tol)
+          break;
 
-      trot = apply_denom(residual, denom, -epsilon, 1.0 / lambda);
-      double nrm = 0.0;
-      for (int i = 0; i != 10; ++i) {
-        nrm = use_tr_ah ? tr_solver->orthog(trot) : native_solver->orthog(trot);
-        if (nrm > 0.25) break;
+        trot = apply_denom(residual, denom, -epsilon, 1.0 / lambda);
+        double nrm = 0.0;
+        for (int i = 0; i != 10; ++i) {
+          nrm = use_tr_ah ? tr_solver->orthog(trot) : native_solver->orthog(trot);
+          if (nrm > 0.25) break;
+        }
+        if (nrm < 1.0e-12) break;
       }
-      if (nrm < 1.0e-12) break;
+
+      if (schur_aborted && solve_pass == 0) {
+        use_ci_schur = false;
+        use_csf_ci_schur = false;
+        if (schur_indefinite && want_auto_opt) {
+          ++auto_schur_indef_count;
+          basin_locked = false;
+          if (auto_schur_indef_count >= 2 || gradient < 1.0e-4)
+            auto_schur_disabled = true;
+          if (mpi__->rank() == 0 && do_prof) {
+            muffle_->unmute();
+            cout << "    * CASOPT auto coupled Schur detected indefinite curvature (min_eig="
+                 << scientific << setprecision(2) << (tr_solver ? tr_solver->last_min_eig() : 0.0)
+                 << "); falling back to exact orbital AugHess to preserve upstream basin" << endl;
+            muffle_->mute();
+          }
+        }
+        continue;
+      }
+
+      sol = use_tr_ah ? tr_solver->civec() : native_solver->civec();
+      final_lambda = step_lambda;
+      final_use_tr_ah = use_tr_ah;
+      final_dm = use_tr_ah ? tr_solver->model_reduction() : 0.0;
+      break;
     }
 
     const double tupd0 = do_prof ? casopt::now_sec() : 0.0;
-    shared_ptr<const RotFile> sol = use_tr_ah ? tr_solver->civec() : native_solver->civec();
-    if (use_tr_ah) {
+    const double step_norm_now = sol->norm();
+    prev_ah_valid = true;
+    prev_ah_energy = energy_av();
+    prev_ah_step_norm = step_norm_now;
+    prev_ah_lambda = final_lambda;
+    adapt_ctrl.record(grad_norm);
+    if (final_use_tr_ah) {
       tr_prev_coeff = make_shared<Coeff>(*coeff_);
       tr_prev_ci_guess = fci_->next_guess();
       tr_prev_energies = energy_;
       tr_prev_energy = energy_av();
-      tr_prev_dm = tr_solver->model_reduction();
-      tr_prev_step_norm = sol->norm();
+      tr_prev_dm = final_dm;
+      tr_prev_step_norm = step_norm_now;
       tr_has_prev = true;
-      adapt_ctrl.record(grad_norm);
     }
     const Matrix R = casopt::rotfile_exp_matrix(*sol);
 

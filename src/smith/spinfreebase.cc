@@ -238,6 +238,7 @@ void SpinFreeMethod<complex<double>>::rotate_xms() {
 
 template<>
 void SpinFreeMethod<double>::reference_prop() const {
+  if (!info_->ciwfn()) return;
   const int nstates = info_->ciwfn()->nstates();
   const array<double,3> cap = info_->geom()->cap();
 
