@@ -33,6 +33,7 @@ using namespace bagel;
 void FCI_base::rotate_rdms(shared_ptr<const Matrix> trans) {
   update_rdms(trans);
   jop_->update_1ext_ints(trans);
+  prepare_rotated_guess(trans);
 }
 
 

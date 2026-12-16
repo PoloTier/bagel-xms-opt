@@ -153,6 +153,14 @@ class FCI_base : public Method {
 
     void rotate_rdms(std::shared_ptr<const Matrix> trans);
 
+    // Prepare / maintain an active-orbital-rotated CI guess for the next FCI solve
+    // without mutating civectors() (which must remain aligned with jop() during the
+    // current macro-iteration for coupled CI Hessian / Schur construction).
+    virtual void prepare_rotated_guess(std::shared_ptr<const Matrix> trans) { (void)trans; }
+    virtual void rotate_next_guess(std::shared_ptr<const Matrix> trans) { (void)trans; }
+    virtual std::shared_ptr<const Dvec> next_guess() const { return nullptr; }
+    virtual void set_next_guess(std::shared_ptr<const Dvec> guess) { (void)guess; }
+
     virtual std::shared_ptr<const CIWfn> conv_to_ciwfn() const = 0;
     virtual std::shared_ptr<const Reference> conv_to_ref() const = 0;
 

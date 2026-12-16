@@ -28,9 +28,13 @@
 #include <algorithm>
 #include <numeric>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <iomanip>
 #include <limits>
+#include <src/ci/fci/fci.h>
+#include <src/ci/fci/csf_rdm4.h>
 #include <src/smith/extrap.h>
 #include <src/smith/moint.h>
 #include <src/smith/spinfreebase.h>
@@ -38,6 +42,7 @@
 #include <src/smith/caspt2/direct_rdm4.h>
 #include <src/smith/rdm_bra_plan.h>
 #include <src/smith/smith_util.h>
+#include <src/util/parallel/thread_budget.h>
 #include <src/mat1e/cap.h>
 
 using namespace std;
@@ -432,22 +437,302 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
   int width = 0;
   if (batch) {
     width = rdm_bra_width(nstates, info_->ciwfn()->det()->size(), nact);
-    int previous_bra = -1;
-    auto full = [&](int state) {
-      store_pair(state, state, full_diagonal_rdm(*info_, state, fockact_));
-    };
-    auto weighted = [&](int bra, const vector<int>& kets) {
-      size_t slabs = 0;
-      auto rdms = weighted_rdm_bra_batch(*info_, bra, kets, fockact_, slabs);
-      for (size_t i = 0; i != kets.size(); ++i)
-        store_pair(bra, kets[i], rdms[i]);
-      local_slabs += slabs;
-      ++batches;
-      if (bra != previous_bra)
-        ++bra_groups;
-      previous_bra = bra;
-    };
-    for_each_rdm_bra_batch(nstates, build_full_diagonal, width, full, weighted);
+    const auto& opt_cfg = smith_opt::active_config();
+    FCI_bare fci_bare(info_->ciwfn());
+    auto csf_cache = fci_bare.build_csf_rdm_cache(fockact_);
+    if (csf_cache) {
+      struct BraBatchJob {
+        int bra;
+        vector<int> kets;
+        size_t orig_idx;
+      };
+      vector<int> full_diag_states;
+      vector<BraBatchJob> jobs;
+      int previous_bra = -1;
+      for_each_rdm_bra_batch(
+          nstates, build_full_diagonal, width,
+          [&](int state) { full_diag_states.push_back(state); },
+          [&](int bra, const vector<int>& kets) {
+            jobs.push_back(BraBatchJob{bra, kets, jobs.size()});
+            ++batches;
+            if (bra != previous_bra) ++bra_groups;
+            previous_bra = bra;
+          });
+
+      // Handle any full diagonal states (when direct4 == false) via legacy path first.
+      for (int state : full_diag_states)
+        store_pair(state, state, full_diagonal_rdm(*info_, state, fockact_));
+
+      // Sort jobs by descending ket count (LPT scheduling) so widest bras start first.
+      vector<size_t> order(jobs.size());
+      iota(order.begin(), order.end(), size_t{0});
+      stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return jobs[a].kets.size() > jobs[b].kets.size();
+      });
+
+      const size_t n_jobs = jobs.size();
+      vector<vector<RealTransitionRDM>> job_results(n_jobs);
+      vector<size_t> job_slabs(n_jobs, 0);
+
+      // Compute balanced team count: avoid more teams than floor(total_kets / max_kets)
+      // unless user explicitly requested state_teams, so triangular bra work balances evenly.
+      size_t total_kets = 0, max_kets = 1;
+      for (const auto& jb : jobs) {
+        total_kets += jb.kets.size();
+        max_kets = max(max_kets, jb.kets.size());
+      }
+      const int balanced_cap = max(1, static_cast<int>(total_kets / max_kets));
+      const size_t p_act = csf_cache->p;
+      const size_t half_act = p_act * (p_act + 1) / 2;
+      const size_t nact6 = static_cast<size_t>(nact) * nact * nact * nact * nact * nact;
+      const size_t slab_par_bytes = 64ull * 1024ull * 1024ull;
+      const size_t worker_bytes =
+          slab_par_bytes +
+          half_act * (2 * p_act * max_kets) * sizeof(double) +
+          csf_cache->rows * p_act * sizeof(double) +
+          4ull * 1024ull * 1024ull;
+      const size_t results_bytes = total_kets * 2 * nact6 * sizeof(double);
+      const size_t extra_reserved = csf_cache->bytes() + results_bytes;
+      const bool allow_local_par = smith_opt::can_parallel_local_states(opt_cfg, static_cast<int>(n_jobs));
+
+      thread_budget::StateSchedule sched;
+      if (allow_local_par) {
+        const int total_p = thread_budget::total_threads();
+        const size_t budget_bytes = smith_opt::state_memory_budget_bytes(
+            opt_cfg, smith_opt::StateMemoryPhase::Denom, worker_bytes, extra_reserved);
+        const int eff_jobs = (opt_cfg.state_teams > 0)
+            ? static_cast<int>(n_jobs)
+            : min(static_cast<int>(n_jobs), balanced_cap);
+        sched = thread_budget::choose_state_schedule(
+            eff_jobs, total_p, worker_bytes, budget_bytes,
+            opt_cfg.state_teams, opt_cfg.state_inner_threads);
+      }
+
+      const size_t slab_budget = (sched.outer_teams > 1) ? slab_par_bytes : (192ull * 1024ull * 1024ull);
+      auto run_one_job = [&](const size_t job_idx) {
+        const auto& jb = jobs[job_idx];
+        const size_t nk = jb.kets.size();
+        vector<RealTransitionRDM> out(nk);
+        vector<shared_ptr<const RDM<2>>> rdm2_vec(nk);
+        for (size_t i = 0; i < nk; ++i) {
+          tie(out[i].one, out[i].two) = fci_bare.rdm12_from_csf_cache(*csf_cache, jb.bra, jb.kets[i]);
+          rdm2_vec[i] = out[i].two;
+        }
+        size_t slabs_here = 0;
+        auto higher = fci_bare.rdm34f_bra_batch_cached(
+            jb.bra, jb.kets, rdm2_vec, fockact_, *csf_cache, slab_budget, 0, &slabs_here);
+        for (size_t i = 0; i < nk; ++i)
+          tie(out[i].three, out[i].four_f) = higher.at(i);
+        job_results[job_idx] = std::move(out);
+        job_slabs[job_idx] = slabs_here;
+      };
+
+      if (sched.outer_teams > 1) {
+        thread_budget::ScopedNestedBudget nested(sched.outer_teams, sched.inner_threads);
+        thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+        #pragma omp parallel num_threads(sched.outer_teams) proc_bind(spread)
+#endif
+        {
+          thread_budget::ScopedWorkerBudget wb(sched.inner_threads);
+#ifdef _OPENMP
+          #pragma omp for schedule(dynamic, 1)
+#endif
+          for (size_t oidx = 0; oidx < n_jobs; ++oidx) {
+            if (exc.has_exception()) continue;
+            exc.run([&]() { run_one_job(order[oidx]); });
+          }
+        }
+        exc.rethrow_if_any();
+      } else {
+        for (size_t oidx = 0; oidx < n_jobs; ++oidx)
+          run_one_job(order[oidx]);
+      }
+
+      for (size_t j = 0; j < n_jobs; ++j) {
+        local_slabs += job_slabs[j];
+        std::printf("NATIVE_CSF_RDM34F bra=%d kets=%zu rows=%zu\n",
+                    jobs[j].bra, jobs[j].kets.size(), csf_cache->rows);
+      }
+      // Release ket cache immediately before building adjoints / RMA tensors / denominators.
+      csf_cache.reset();
+
+      // Flatten computed upper-triangle pairs for parallel adjoint + denom->append + fill_block.
+      struct PairEntry {
+        int bra;
+        int ket;
+        RealTransitionRDM rdm;
+      };
+      vector<PairEntry> upper_pairs;
+      upper_pairs.reserve(total_kets);
+      for (size_t j = 0; j < n_jobs; ++j) {
+        const int bra = jobs[j].bra;
+        const auto& kets = jobs[j].kets;
+        auto& res = job_results[j];
+        for (size_t i = 0; i < kets.size(); ++i)
+          upper_pairs.push_back(PairEntry{bra, kets[i], std::move(res[i])});
+      }
+      job_results.clear();
+
+      const bool par_store = smith_opt::can_parallel_smith_states(
+          opt_cfg, /*shared_windows_are_local=*/true, static_cast<int>(upper_pairs.size()));
+      const int store_total_p = thread_budget::total_threads();
+      const size_t store_worker_bytes = 4ull * nact6 * sizeof(double) + 2ull * 1024ull * 1024ull;
+      thread_budget::StateSchedule store_sched;
+      if (par_store) {
+        const size_t budget_bytes = smith_opt::state_memory_budget_bytes(
+            opt_cfg, smith_opt::StateMemoryPhase::Denom, store_worker_bytes);
+        store_sched = thread_budget::choose_state_schedule(
+            static_cast<int>(upper_pairs.size()), store_total_p, store_worker_bytes, budget_bytes,
+            opt_cfg.state_teams, opt_cfg.state_inner_threads);
+      }
+
+      if (par_store && store_sched.outer_teams > 1) {
+        // 1. Expand upper-triangle pairs into full (bra, ket) + Hermitian (ket, bra) list.
+        struct StoredTensorSlot {
+          int bra = 0;
+          int ket = 0;
+          shared_ptr<Tensor_<double>> r0, r1, r2, r3, r4f, r4;
+        };
+        vector<size_t> diag_indices;
+        for (size_t idx = 0; idx < upper_pairs.size(); ++idx) {
+          if (upper_pairs[idx].bra == upper_pairs[idx].ket)
+            diag_indices.push_back(idx);
+        }
+
+        // Parallel Denom_SSSR::append on diagonal states (writes disjoint shalf_[tag][ist] & work_[tag][ist]).
+        if (info_->sssr() && !diag_indices.empty()) {
+          const int append_teams = min(store_sched.outer_teams, static_cast<int>(diag_indices.size()));
+          thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+          #pragma omp parallel num_threads(append_teams)
+#endif
+          {
+            thread_budget::ScopedWorkerBudget wb(1);
+#ifdef _OPENMP
+            #pragma omp for schedule(static)
+#endif
+            for (size_t d = 0; d < diag_indices.size(); ++d) {
+              if (exc.has_exception()) continue;
+              exc.run([&]() {
+                const auto& pe = upper_pairs[diag_indices[d]];
+                denom->append(pe.bra, pe.ket, pe.rdm.one, pe.rdm.two, pe.rdm.three, pe.rdm.four_f);
+              });
+            }
+          }
+          exc.rethrow_if_any();
+        } else if (!info_->sssr()) {
+          for (const auto& pe : upper_pairs) {
+            denom->append(pe.bra, pe.ket, pe.rdm.one, pe.rdm.two, pe.rdm.three, pe.rdm.four_f);
+          }
+        }
+
+        // Parallel Hermitian adjoint + scale + local-RMA fill_block into indexed slots.
+        // Slot layout: each upper_pairs[idx] owns slot 2*idx (primary) and (if bra!=ket) slot 2*idx+1 (adjoint).
+        vector<StoredTensorSlot> slots(upper_pairs.size() * 2);
+        vector<uint8_t> slot_valid(upper_pairs.size() * 2, 0);
+        auto fill_one_slot = [&](StoredTensorSlot& slot, const int bra, const int ket,
+                                 shared_ptr<const RDM<1>> rdm1, shared_ptr<const RDM<2>> rdm2,
+                                 shared_ptr<const RDM<3>> rdm3, shared_ptr<RDM<3>> rdm4f,
+                                 shared_ptr<const RDM<4>> rdm4) {
+          rdm4f->scale(rdm4factor);
+          unique_ptr<double[]> data0(new double[1]);
+          data0[0] = bra == ket ? 1.0 : 0.0;
+          auto rdm0t = make_shared<Tensor_<double>>(vector<IndexRange>());
+          rdm0t->allocate();
+          if (rdm0t->is_local())
+            rdm0t->put_block(data0);
+          slot.bra = bra;
+          slot.ket = ket;
+          slot.r0 = rdm0t;
+          slot.r1 = fill_block<2,double>(rdm1, vector<int>(2,nclo), vector<IndexRange>(2,active_));
+          slot.r2 = fill_block<4,double>(rdm2, vector<int>(4,nclo), vector<IndexRange>(4,active_));
+          slot.r3 = fill_block<6,double>(rdm3, vector<int>(6,nclo), vector<IndexRange>(6,active_));
+          slot.r4f = fill_block<6,double>(rdm4f, vector<int>(6,nclo), vector<IndexRange>(6,active_));
+          if (info_->rdm4_eval() && rdm4)
+            slot.r4 = fill_block<8,double>(rdm4, vector<int>(8,nclo), vector<IndexRange>(8,active_));
+        };
+
+        const int fill_teams = min(store_sched.outer_teams, max(1, static_cast<int>(upper_pairs.size())));
+        thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+        #pragma omp parallel num_threads(fill_teams)
+#endif
+        {
+          thread_budget::ScopedWorkerBudget wb(1);
+#ifdef _OPENMP
+          #pragma omp for schedule(dynamic, 1)
+#endif
+          for (size_t idx = 0; idx < upper_pairs.size(); ++idx) {
+            if (exc.has_exception()) continue;
+            exc.run([&]() {
+              auto& pe = upper_pairs[idx];
+              const int bra = pe.bra;
+              const int ket = pe.ket;
+              auto& rdm = pe.rdm;
+              if (bra != ket) {
+                auto one = rdm.one->clone();
+                sort_indices<1,0,0,1,1,1>(rdm.one->data(), one->data(), nact, nact);
+                auto two = rdm.two->clone();
+                sort_indices<1,0,3,2,0,1,1,1>(rdm.two->data(), two->data(), nact, nact, nact, nact);
+                auto three = rdm.three->clone();
+                sort_indices<1,0,3,2,5,4,0,1,1,1>(rdm.three->data(), three->data(), nact, nact, nact, nact, nact, nact);
+                auto four_f = rdm.four_f->clone();
+                sort_indices<1,0,3,2,5,4,0,1,1,1>(rdm.four_f->data(), four_f->data(), nact, nact, nact, nact, nact, nact);
+                shared_ptr<const RDM<4>> four;
+                if (rdm.four) {
+                  auto partner = rdm.four->clone();
+                  sort_indices<1,0,3,2,5,4,7,6,0,1,1,1>(rdm.four->data(), partner->data(), nact, nact, nact, nact, nact, nact, nact, nact);
+                  four = partner;
+                }
+                fill_one_slot(slots[2 * idx + 1], ket, bra, one, two, three, four_f, four);
+                slot_valid[2 * idx + 1] = 1;
+              }
+              fill_one_slot(slots[2 * idx], bra, ket, rdm.one, rdm.two, rdm.three, rdm.four_f, rdm.four);
+              slot_valid[2 * idx] = 1;
+              // Release host RDM buffers early.
+              rdm = RealTransitionRDM{};
+            });
+          }
+        }
+        exc.rethrow_if_any();
+
+        // Deterministic post-join emplace into shared maps.
+        for (size_t s = 0; s < slots.size(); ++s) {
+          if (!slot_valid[s]) continue;
+          auto& sl = slots[s];
+          rdm0all_->emplace(sl.bra, sl.ket, sl.r0);
+          rdm1all_->emplace(sl.bra, sl.ket, sl.r1);
+          rdm2all_->emplace(sl.bra, sl.ket, sl.r2);
+          rdm3all_->emplace(sl.bra, sl.ket, sl.r3);
+          rdm4fall_->emplace(sl.bra, sl.ket, sl.r4f);
+          if (info_->rdm4_eval())
+            rdm4all_->emplace(sl.bra, sl.ket, sl.r4);
+        }
+      } else {
+        for (auto& pe : upper_pairs) {
+          store_pair(pe.bra, pe.ket, pe.rdm);
+          pe.rdm = RealTransitionRDM{};
+        }
+      }
+    } else {
+      int previous_bra = -1;
+      auto full = [&](int state) {
+        store_pair(state, state, full_diagonal_rdm(*info_, state, fockact_));
+      };
+      auto weighted = [&](int bra, const vector<int>& kets) {
+        size_t slabs = 0;
+        auto rdms = weighted_rdm_bra_batch(*info_, bra, kets, fockact_, slabs);
+        for (size_t i = 0; i != kets.size(); ++i)
+          store_pair(bra, kets[i], rdms[i]);
+        local_slabs += slabs;
+        ++batches;
+        if (bra != previous_bra)
+          ++bra_groups;
+        previous_bra = bra;
+      };
+      for_each_rdm_bra_batch(nstates, build_full_diagonal, width, full, weighted);
+    }
     vector<size_t> rank_slabs(mpi__->size());
     mpi__->allgather(&local_slabs, 1, rank_slabs.data(), 1);
     global_slabs = accumulate(rank_slabs.begin(), rank_slabs.end(), size_t(0));

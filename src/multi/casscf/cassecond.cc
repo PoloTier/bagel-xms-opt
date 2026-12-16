@@ -59,6 +59,7 @@ void CASSecond::compute() {
   shared_ptr<Matrix> bfgs_x;
   shared_ptr<RotFile> bfgs_coord;
   shared_ptr<Coeff> bfgs_previous_coeff;
+  shared_ptr<const Dvec> bfgs_previous_ci_guess;
   vector<double> bfgs_energy;
   const int bfgs_memory = idata_->get<int>("bfgs_memory", 8);
   const double bfgs_radius = idata_->get<double>("bfgs_trust_radius", 0.4);
@@ -135,6 +136,8 @@ void CASSecond::compute() {
   double tr_radius = (casopt_cfg.enabled && (casopt_cfg.adaptive_micro || want_relaxed_ah || thc_k.ready))
       ? casopt_cfg.trust_radius : 1.0;
   shared_ptr<Coeff> tr_prev_coeff;
+  shared_ptr<const Dvec> tr_prev_ci_guess;
+  shared_ptr<const Dvec> sosci_prev_ci_guess;
   vector<double> tr_prev_energies;
   double tr_prev_energy = 0.0;
   double tr_prev_dm = 0.0;
@@ -201,6 +204,7 @@ void CASSecond::compute() {
       if (cur_e > sosci_state.prev_energy + 1.0e-10) {
         // Reject energy-increasing step, shrink trust radius, clear L-BFGS memory, and retry!
         coeff_ = sosci_state.prev_coeff;
+        if (sosci_prev_ci_guess) fci_->set_next_guess(sosci_prev_ci_guess);
         if (!sosci_state.prev_energies.empty()) energy_ = sosci_state.prev_energies;
         const double prev_sn = sosci_state.last_step ? sosci_state.last_step->norm() : sosci_state.trust_radius;
         sosci_state.trust_radius = max(1.0e-4, 0.5 * min(sosci_state.trust_radius, prev_sn));
@@ -240,6 +244,7 @@ void CASSecond::compute() {
       const double rho = (tr_prev_dm < -1.0e-14) ? (dE / tr_prev_dm) : (dE <= 1.0e-12 ? 1.0 : -1.0);
       if (dE > 1.0e-8 && rho < casopt_cfg.trust_accept && tr_prev_step_norm > 1.0e-3) {
         coeff_ = tr_prev_coeff;
+        if (tr_prev_ci_guess) fci_->set_next_guess(tr_prev_ci_guess);
         if (!tr_prev_energies.empty()) energy_ = tr_prev_energies;
         tr_radius = max(0.05, 0.5 * min(tr_radius, tr_prev_step_norm));
         tr_has_prev = false;
@@ -275,6 +280,7 @@ void CASSecond::compute() {
     // orbitals and finish with the robust augmented-Hessian optimizer.
     if (bfgs_active && bfgs_previous_coeff && energy_av() > bfgs_previous_energy + 1.0e-8) {
       coeff_ = bfgs_previous_coeff;
+      if (bfgs_previous_ci_guess) fci_->set_next_guess(bfgs_previous_ci_guess);
       bfgs_active = false;
       bfgs.reset();
       bfgs_x.reset();
@@ -376,6 +382,7 @@ void CASSecond::compute() {
         cout << "    * Using trust-region BFGS orbital optimizer" << endl;
       }
       bfgs_previous_coeff = make_shared<Coeff>(*coeff_);
+      bfgs_previous_ci_guess = fci_->next_guess();
       bfgs_previous_energy = energy_av();
 
       bfgs_coord = make_shared<RotFile>(bfgs_x->log(8), nclosed_, nact_, nvirt_);
@@ -478,6 +485,7 @@ void CASSecond::compute() {
       const double tupd0 = do_prof ? casopt::now_sec() : 0.0;
       shared_ptr<RotFile> step = sosci_state.compute_step(*grad, solve_sosci_H0_inv);
       sosci_state.prev_coeff = make_shared<Coeff>(*coeff_);
+      sosci_prev_ci_guess = fci_->next_guess();
       sosci_state.prev_energies = energy_;
       sosci_state.prev_energy = energy_av();
       sosci_state.last_step = step->copy();
@@ -683,6 +691,7 @@ void CASSecond::compute() {
     shared_ptr<const RotFile> sol = use_tr_ah ? tr_solver->civec() : native_solver->civec();
     if (use_tr_ah) {
       tr_prev_coeff = make_shared<Coeff>(*coeff_);
+      tr_prev_ci_guess = fci_->next_guess();
       tr_prev_energies = energy_;
       tr_prev_energy = energy_av();
       tr_prev_dm = tr_solver->model_reduction();
@@ -720,10 +729,14 @@ void CASSecond::compute() {
 
   // block diagonalize coeff_ in nclosed and nvirt
   if (max_iter_ > 0) {
-    auto tmp = semi_canonical_orb();
+    shared_ptr<Matrix> active_trans;
+    auto tmp = semi_canonical_orb(&active_trans);
     coeff_ = get<0>(tmp);
     eig_   = get<1>(tmp);
     occup_ = get<2>(tmp);
+    if (active_trans && nact_ && external_rdm_.empty()) {
+      fci_->rotate_next_guess(active_trans);
+    }
   }
 
   // this is not needed for energy, but for consistency we want to have this...

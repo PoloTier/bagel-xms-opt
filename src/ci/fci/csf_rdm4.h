@@ -1,6 +1,7 @@
 // Real singlet spin-free excitation tables for the fourth-density adjoint.
 #pragma once
 #include <src/ci/fci/csf_double_plan.h>
+#include <src/util/parallel/thread_budget.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -122,16 +123,18 @@ public:
 
   void compress(const double* det, double* csf) const {
     const size_t rows=ncsf();
+    const int wt = ::bagel::thread_budget::worker_threads();
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if (!omp_in_parallel() && rows>=4096)
+    #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && rows>=4096)
 #endif
     for (size_t r=0;r<rows;++r) csf[r]=transform_.dot(r,det);
   }
 
   void expand(const double* csf, double* det) const {
     const size_t rows=ndet();
+    const int wt = ::bagel::thread_budget::worker_threads();
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if (!omp_in_parallel() && rows>=4096)
+    #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && rows>=4096)
 #endif
     for (size_t r=0;r<rows;++r) det[r]=expansion_.dot(r,csf);
   }
@@ -151,18 +154,49 @@ public:
     return norm == 0.0 && residual == 0.0 ? 0.0 : std::sqrt(residual/norm);
   }
 
+  void first(const double* c, double* out) const {
+    const size_t count = excitations_.offsets.size()-1;
+    const int wt = ::bagel::thread_budget::worker_threads();
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && count >= 16384)
+#endif
+    for (size_t row=0; row<count; ++row) out[row] = excitations_.dot(row,c);
+  }
+
   void first(const std::vector<double>& c, std::vector<double>& out) const {
     const size_t count = excitations_.offsets.size()-1;
     out.resize(count);
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if (!omp_in_parallel() && count >= 16384)
-#endif
-    for (size_t row=0; row<count; ++row) out[row] = excitations_.dot(row,c.data());
+    first(c.data(), out.data());
   }
 
   void double_slab(const std::vector<double>& first, size_t offset, size_t count, double* out) const {
     csf_double_plan::fill(excitations_,first.data(),header_[0],ncsf(),offset,count,out);
   }
+
+  void double_slab_transposed(const double* first, const double* first_T, size_t offset, size_t count, double* out) const {
+    csf_double_plan::fill_from_transposed(excitations_,first,first_T,header_[0],ncsf(),offset,count,out);
+  }
+};
+
+// Scoped precomputed ket intermediates C(s), D(s)=E_ij C(s), F(s)=E_kl(f*D(s)) - sum_j f_lj D_kj(s)
+// stored contiguously as [D(0), F(0), D(1), F(1), ...] so contiguous ket slices need zero RHS copy.
+struct StateRdmCache {
+  std::shared_ptr<const Table> table;
+  size_t rows = 0;
+  size_t n = 0;
+  size_t p = 0;
+  int nstates = 0;
+  std::vector<double> c_all;   // rows * nstates
+  std::vector<double> df_all;  // rows * 2 * p * nstates
+
+  const double* c_ptr(int s) const { return c_all.data() + static_cast<size_t>(s) * rows; }
+  const double* d_ptr(int s) const { return df_all.data() + static_cast<size_t>(2 * s) * rows * p; }
+  const double* f_ptr(int s) const { return df_all.data() + static_cast<size_t>(2 * s + 1) * rows * p; }
+  const double* df_ptr(int s) const { return df_all.data() + static_cast<size_t>(2 * s) * rows * p; }
+  double* c_ptr(int s) { return c_all.data() + static_cast<size_t>(s) * rows; }
+  double* d_ptr(int s) { return df_all.data() + static_cast<size_t>(2 * s) * rows * p; }
+  double* f_ptr(int s) { return df_all.data() + static_cast<size_t>(2 * s + 1) * rows * p; }
+  size_t bytes() const { return (c_all.size() + df_all.size()) * sizeof(double); }
 };
 
 // A new path replaces the process-local cache; active calls keep their own reference.

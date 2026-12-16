@@ -564,7 +564,7 @@ void Denom_MSMR<DataType>::compute() {
 template<typename DataType>
 void Denom_SSSR<DataType>::compute() {
   const auto& opt_cfg = ::bagel::smith_opt::active_config();
-  const bool use_par = (opt_cfg.state_parallel != "off") && mpi__ && mpi__->world_size() == 1 && nstates_ >= 1;
+  const bool use_par = ::bagel::smith_opt::can_parallel_local_states(opt_cfg, static_cast<int>(nstates_) * 7);
   if (use_par) {
     struct DenomJob {
       shared_ptr<MatType>* shalf;
@@ -572,51 +572,82 @@ void Denom_SSSR<DataType>::compute() {
       VectorB* denom;
       size_t dim;
     };
-    const char* keys[7] = {"xxh", "xhh", "xh", "xx", "hh", "x", "h"};
-    vector<DenomJob> jobs;
-    jobs.reserve(static_cast<size_t>(nstates_) * 7);
-    size_t max_dim = 0;
-    for (int k = 0; k != 7; ++k) {
-      auto& sv = shalf_.at(keys[k]);
-      auto& wv = work_.at(keys[k]);
-      auto& dv = denom_.at(keys[k]);
-      const size_t dim = dim_.at(keys[k]);
-      if (dim > max_dim) max_dim = dim;
-      for (int ist = 0; ist != nstates_; ++ist)
-        jobs.push_back(DenomJob{&sv[ist], &wv[ist], &dv[ist], dim});
+    auto solve_job = [this](DenomJob& job) {
+      const size_t n = job.dim;
+      MatType s(n, n, true);
+      MatType w(n, n, true);
+      std::copy_n((*job.shalf)->data(), n * n, s.data());
+      std::copy_n((*job.work)->data(), n * n, w.data());
+      s.inverse_half(thresh_);
+      MatType tmp(s % w * s);
+      tmp.diagonalize(*job.denom);
+      *job.shalf = make_shared<MatType>(tmp % s);
+    };
+
+    // Split heavy nact^3 sectors ("xxh", "xhh") from light sectors ("xh", "xx", "hh", "x", "h")
+    // so heavy eigenproblems launch FIRST (LPT) with optimal 1-wave nested MKL threading
+    // (e.g. 16x2 on 32c for SA8, 10x3 for SA5, 4x8 for SA2) instead of leaving cores idle on tail.
+    const char* heavy_keys[2] = {"xxh", "xhh"};
+    const char* light_keys[5] = {"xh", "xx", "hh", "x", "h"};
+    vector<DenomJob> heavy_jobs, light_jobs;
+    heavy_jobs.reserve(static_cast<size_t>(nstates_) * 2);
+    light_jobs.reserve(static_cast<size_t>(nstates_) * 5);
+    size_t heavy_max_dim = 0, light_max_dim = 0;
+    for (int k = 0; k < 2; ++k) {
+      auto& sv = shalf_.at(heavy_keys[k]);
+      auto& wv = work_.at(heavy_keys[k]);
+      auto& dv = denom_.at(heavy_keys[k]);
+      const size_t dim = dim_.at(heavy_keys[k]);
+      if (dim > heavy_max_dim) heavy_max_dim = dim;
+      for (size_t ist = 0; ist < nstates_; ++ist)
+        heavy_jobs.push_back(DenomJob{&sv[ist], &wv[ist], &dv[ist], dim});
     }
+    for (int k = 0; k < 5; ++k) {
+      auto& sv = shalf_.at(light_keys[k]);
+      auto& wv = work_.at(light_keys[k]);
+      auto& dv = denom_.at(light_keys[k]);
+      const size_t dim = dim_.at(light_keys[k]);
+      if (dim > light_max_dim) light_max_dim = dim;
+      for (size_t ist = 0; ist < nstates_; ++ist)
+        light_jobs.push_back(DenomJob{&sv[ist], &wv[ist], &dv[ist], dim});
+    }
+
     const int total_p = ::bagel::thread_budget::total_threads();
-    const size_t worker_bytes = 3ull * max_dim * max_dim * sizeof(DataType) + 4ull * 1024ull * 1024ull;
-    const auto sched = ::bagel::thread_budget::choose_state_schedule(
-        static_cast<int>(jobs.size()), total_p, worker_bytes,
-        opt_cfg.state_memory_mb * 1024ull * 1024ull,
-        opt_cfg.state_teams, opt_cfg.state_inner_threads);
-    if (sched.outer_teams > 1) {
-      ::bagel::thread_budget::ScopedNestedBudget nested(sched.outer_teams, sched.inner_threads);
+    auto run_group = [&](vector<DenomJob>& jobs, const size_t max_dim) {
+      if (jobs.empty()) return;
+      const size_t worker_bytes = 3ull * max_dim * max_dim * sizeof(DataType) + 4ull * 1024ull * 1024ull;
+      const size_t budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+          opt_cfg, ::bagel::smith_opt::StateMemoryPhase::Denom, worker_bytes);
+      const auto sched = ::bagel::thread_budget::choose_state_schedule(
+          static_cast<int>(jobs.size()), total_p, worker_bytes, budget_bytes,
+          opt_cfg.state_teams, opt_cfg.state_inner_threads);
+      if (sched.outer_teams > 1) {
+        ::bagel::thread_budget::ScopedNestedBudget nested(sched.outer_teams, sched.inner_threads);
+        ::bagel::thread_budget::ParallelExceptionSlot exc;
 #ifdef _OPENMP
-      #pragma omp parallel num_threads(sched.outer_teams) proc_bind(spread)
+        #pragma omp parallel num_threads(sched.outer_teams) proc_bind(spread)
 #endif
-      {
-        ::bagel::thread_budget::ScopedWorkerBudget wb(sched.inner_threads);
+        {
+          ::bagel::thread_budget::ScopedWorkerBudget wb(sched.inner_threads);
 #ifdef _OPENMP
-        #pragma omp for schedule(dynamic, 1)
+          #pragma omp for schedule(dynamic, 1)
 #endif
-        for (int idx = 0; idx < static_cast<int>(jobs.size()); ++idx) {
-          auto& job = jobs[idx];
-          const size_t n = job.dim;
-          MatType s(n, n, true);
-          MatType w(n, n, true);
-          std::copy_n((*job.shalf)->data(), n * n, s.data());
-          std::copy_n((*job.work)->data(), n * n, w.data());
-          s.inverse_half(thresh_);
-          MatType tmp(s % w * s);
-          tmp.diagonalize(*job.denom);
-          *job.shalf = make_shared<MatType>(tmp % s);
+          for (int idx = 0; idx < static_cast<int>(jobs.size()); ++idx) {
+            if (exc.has_exception()) continue;
+            exc.run([&]() { solve_job(jobs[idx]); });
+          }
         }
+        exc.rethrow_if_any();
+      } else {
+        for (size_t idx = 0; idx < jobs.size(); ++idx)
+          solve_job(jobs[idx]);
       }
-      work_ = decltype(work_)();
-      return;
-    }
+    };
+
+    run_group(heavy_jobs, heavy_max_dim);
+    run_group(light_jobs, light_max_dim);
+    work_ = decltype(work_)();
+    return;
   }
   for (int ist = 0; ist != nstates_; ++ist) {
     shalf_["x"][ist]->inverse_half(thresh_);

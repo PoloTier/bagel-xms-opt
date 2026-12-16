@@ -235,7 +235,7 @@ std::shared_ptr<Matrix> CASSCF::compute_active_fock(const MatView acoeff, shared
 }
 
 
-tuple<shared_ptr<const Coeff>,VectorB,VectorB> CASSCF::semi_canonical_orb() const {
+tuple<shared_ptr<const Coeff>,VectorB,VectorB> CASSCF::semi_canonical_orb(shared_ptr<Matrix>* active_trans) const {
   auto rdm1mat = make_shared<Matrix>(nact_, nact_);
   shared_ptr<const Matrix> rdm1copy; 
   if (nact_) {
@@ -273,6 +273,7 @@ tuple<shared_ptr<const Coeff>,VectorB,VectorB> CASSCF::semi_canonical_orb() cons
     afock.diagonalize(tmp);
     trans.copy_block(nclosed_, nclosed_, nact_, nact_, afock);
     copy_n(tmp.data(), nact_, eig.data()+nclosed_); 
+    if (active_trans) *active_trans = make_shared<Matrix>(afock);
   }
   {
     Matrix vfock = vcoeff % fock * vcoeff;

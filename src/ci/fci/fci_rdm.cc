@@ -33,6 +33,7 @@
 #endif
 #include <src/ci/fci/fci.h>
 #include <src/smith/smith_opt_config.h>
+#include <src/util/parallel/thread_budget.h>
 #include <src/ci/fci/ci_deriv_pairs.h>
 #include <src/ci/fci/rdm4_vjp.h>
 #include <src/ci/fci/native_csf/native_context.h>
@@ -93,43 +94,106 @@ tuple<shared_ptr<RDM<1>>,shared_ptr<RDM<2>>> reference_rdm12(const csf_rdm4::Tab
   return make_tuple(one,two);
 }
 
-size_t csf_rdm_slab(size_t rows,size_t columns,size_t requested=0) {
-  const size_t budget=192ull*1024*1024/sizeof(double);
-  const size_t cap=max<size_t>(1,budget/columns);
-  return min(rows,requested ? min(cap,requested) : cap);
+size_t csf_rdm_slab(size_t rows, size_t columns, size_t requested=0, size_t budget_bytes=0) {
+  const size_t bytes = budget_bytes > 0 ? budget_bytes : (192ull*1024*1024);
+  const size_t budget = bytes / sizeof(double);
+  const size_t cap = max<size_t>(1, budget / columns);
+  return min(rows, requested ? min(cap, requested) : cap);
+}
+
+void compute_csf_state_fock_singles(const csf_rdm4::Table& table, const double* d_s,
+                                    const Matrix& fock, vector<double>& weighted, double* f_s) {
+  const size_t n = table.norb(), p = n * n, rows = table.ncsf();
+  const int rows_i = static_cast<int>(rows);
+  const int p_i = static_cast<int>(p);
+  weighted.resize(rows);
+  dgemv_("N", rows_i, p_i, 1.0, d_s, rows_i, fock.data(), 1, 0.0, weighted.data(), 1);
+  table.first(weighted.data(), f_s);
+  const size_t rows_n = rows * n;
+  if (rows_n <= static_cast<size_t>(numeric_limits<int>::max())) {
+    const int rn_i = static_cast<int>(rows_n);
+    const int n_i = static_cast<int>(n);
+    dgemm_("N", "T", rn_i, n_i, n_i, -1.0, d_s, rn_i, fock.data(), n_i, 1.0, f_s, rn_i);
+  } else {
+    for (size_t l = 0; l < n; ++l) {
+      for (size_t k = 0; k < n; ++k) {
+        double* dest = f_s + rows * (k + l * n);
+        for (size_t j = 0; j < n; ++j)
+          blas::ax_plus_y_n(-fock.element(l, j), d_s + rows * (k + j * n), rows, dest);
+      }
+    }
+  }
 }
 
 // B_{ab}(C) is the pair-symmetric, normal-ordered double excitation.  Build
 // it once per bra and row slab.  Every ket contributes [D(K), F(K)] where
 // F_kl = E_kl sum_ij(f_ij D_ij) - sum_j f_lj D_kj.
-void csf_rdm34f_grams(const csf_rdm4::Table& table,const Dvec& ci,int bra,
-                      const vector<int>& kets,const Matrix& fock,size_t requested,
-                      size_t* slabs,Matrix& grams) {
-  const int n=table.norb(),p=n*n, rows=table.ncsf(),half=grams.ndim(), columns=grams.mdim();
-  vector<double> c, weighted(rows), fsingles, singles;
-  const auto dbra=reference_singles(table,*ci.data(bra),c);
-  Matrix rhs(rows,columns,true);
-  for(size_t s=0;s<kets.size();++s){
-    if (kets[s]!=bra) singles=reference_singles(table,*ci.data(kets[s]),c);
-    const auto& d=kets[s]==bra ? dbra : singles;
-    double* first=rhs.element_ptr(0,2*s*p);
-    copy_n(d.data(),d.size(),first);
-    dgemv_("N",rows,p,1.0,d.data(),rows,fock.data(),1,0.0,weighted.data(),1);
-    table.first(weighted,fsingles);
-    for(int l=0;l<n;++l)for(int k=0;k<n;++k){
-      double* dest=first+size_t(rows)*(p+k+l*n);
-      copy_n(fsingles.data()+size_t(rows)*(k+l*n),rows,dest);
-      for(int j=0;j<n;++j)
-        blas::ax_plus_y_n(-fock.element(l,j),d.data()+size_t(rows)*(k+j*n),rows,dest);
+void csf_rdm34f_grams(const csf_rdm4::Table& table, const Dvec& ci, int bra,
+                      const vector<int>& kets, const Matrix& fock, size_t requested,
+                      size_t* slabs, Matrix& grams) {
+  const size_t n = table.norb(), p = n * n, rows = table.ncsf();
+  const int half = static_cast<int>(grams.ndim()), columns = static_cast<int>(grams.mdim());
+  vector<double> c, weighted, singles;
+  const auto dbra = reference_singles(table, *ci.data(bra), c);
+  vector<double> dbra_T(rows * p);
+  csf_double_plan::transpose_first(dbra.data(), rows, p, dbra_T.data());
+  Matrix rhs(rows, columns, true);
+  for (size_t s = 0; s < kets.size(); ++s) {
+    if (kets[s] != bra) singles = reference_singles(table, *ci.data(kets[s]), c);
+    const auto& d = kets[s] == bra ? dbra : singles;
+    double* first = rhs.element_ptr(0, 2 * s * p);
+    copy_n(d.data(), d.size(), first);
+    compute_csf_state_fock_singles(table, d.data(), fock, weighted, first + rows * p);
+  }
+  const size_t tile = csf_rdm_slab(rows, static_cast<size_t>(half), requested);
+  unique_ptr<double[]> e(new double[tile * static_cast<size_t>(half)]);
+  for (size_t offset = 0; offset < rows; offset += tile) {
+    const int count = static_cast<int>(min(tile, rows - offset));
+    table.double_slab_transposed(dbra.data(), dbra_T.data(), offset, static_cast<size_t>(count), e.get());
+    dgemm_("T", "N", half, columns, count, 1.0, e.get(), count, rhs.data() + offset,
+           static_cast<int>(rows), offset ? 1.0 : 0.0, grams.data(), half);
+    if (slabs) ++*slabs;
+  }
+}
+
+void csf_rdm34f_grams_cached(const csf_rdm4::StateRdmCache& cache, int bra,
+                             const vector<int>& kets, size_t slab_budget_bytes,
+                             size_t requested, size_t* slabs, Matrix& grams) {
+  const auto& table = *cache.table;
+  const size_t p = cache.p, rows = cache.rows;
+  const int half = static_cast<int>(grams.ndim()), columns = static_cast<int>(grams.mdim());
+  const double* dbra = cache.d_ptr(bra);
+  vector<double> dbra_T(rows * p);
+  csf_double_plan::transpose_first(dbra, rows, p, dbra_T.data());
+
+  bool contiguous = true;
+  for (size_t s = 1; s < kets.size(); ++s) {
+    if (kets[s] != kets[0] + static_cast<int>(s)) {
+      contiguous = false;
+      break;
     }
   }
-  const size_t tile=csf_rdm_slab(rows,half,requested);
-  for(size_t offset=0;offset<size_t(rows);offset+=tile){
-    const int count=min(tile,size_t(rows)-offset);
-    Matrix e(count,half,true);
-    table.double_slab(dbra,offset,count,e.data());
-    dgemm_("T","N",half,columns,count,1.0,e.data(),count,rhs.data()+offset,rows,
-           offset ? 1.0 : 0.0,grams.data(),half);
+
+  Matrix rhs_buf;
+  const double* rhs_base = nullptr;
+  if (contiguous) {
+    rhs_base = cache.df_ptr(kets[0]);
+  } else {
+    rhs_buf = Matrix(rows, columns, true);
+    const size_t state_words = 2 * p * rows;
+    for (size_t s = 0; s < kets.size(); ++s) {
+      copy_n(cache.df_ptr(kets[s]), state_words, rhs_buf.element_ptr(0, 2 * s * p));
+    }
+    rhs_base = rhs_buf.data();
+  }
+
+  const size_t tile = csf_rdm_slab(rows, static_cast<size_t>(half), requested, slab_budget_bytes);
+  unique_ptr<double[]> e(new double[tile * static_cast<size_t>(half)]);
+  for (size_t offset = 0; offset < rows; offset += tile) {
+    const int count = static_cast<int>(min(tile, rows - offset));
+    table.double_slab_transposed(dbra, dbra_T.data(), offset, static_cast<size_t>(count), e.get());
+    dgemm_("T", "N", half, columns, count, 1.0, e.get(), count, rhs_base + offset,
+           static_cast<int>(rows), offset ? 1.0 : 0.0, grams.data(), half);
     if (slabs) ++*slabs;
   }
 }
@@ -431,8 +495,9 @@ vector<size_t> packed_pairs(const vector<size_t>& order) {
 template<bool Transposed>
 void expand_gram(const double* gram, const size_t leading, const vector<size_t>& rows,
                  const vector<size_t>& cols, double* out) {
+  const int wt = ::bagel::thread_budget::worker_threads();
 #ifdef _OPENMP
-  #pragma omp parallel for schedule(static) if (!omp_in_parallel() && rows.size() * cols.size() >= 32768)
+  #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && rows.size() * cols.size() >= 32768)
 #endif
   for (size_t j = 0; j < cols.size(); ++j) {
     const double* in = gram + (Transposed ? cols[j] : cols[j]*leading);
@@ -450,8 +515,9 @@ void expand_gram(const Matrix& gram, const vector<size_t>& rows, const vector<si
 // three-body Gram and its two normal-order corrections together when it came from the opposite state pair.
 void normal_order_rdm3(const RDM<2>& rdm2, RDM<3>& rdm3, const bool reversed) {
   const int n = rdm3.norb();
+  const int wt = ::bagel::thread_budget::worker_threads();
 #ifdef _OPENMP
-  #pragma omp parallel for collapse(2) schedule(static) if (!omp_in_parallel() && n >= 6)
+  #pragma omp parallel for collapse(2) schedule(static) num_threads(wt) if (wt > 1 && n >= 6)
 #endif
   for (int i0 = 0; i0 < n; ++i0)
     for (int i1 = 0; i1 < n; ++i1)
@@ -946,15 +1012,216 @@ FCI::rdm34f_bra_batch(const int bra, const vector<int>& kets, shared_ptr<const M
   iota(natural.begin(), natural.end(), 0);
   for (size_t i = 0; i < p; ++i) adjoint[i] = (i%norb_)*norb_ + i/norb_;
   const auto paired = packed_pairs(natural), paired_adjoint = packed_pairs(adjoint);
-  result.reserve(kets.size());
-  for (size_t state = 0; state < kets.size(); ++state) {
-    auto r3 = make_shared<RDM<3>>(norb_), r4f = make_shared<RDM<3>>(norb_);
-    const bool reversed = bra != kets[state];
-    const double* gram3 = grams.element_ptr(0, 2*state*p);
-    expand_gram<true>(gram3, half, reversed ? natural : adjoint, reversed ? paired_adjoint : paired, r3->data());
-    expand_gram<false>(gram3+half*p, half, paired_adjoint, natural, r4f->data());
-    normal_order_rdm34f(*rdm2[state], *fock, *r3, *r4f, reversed);
-    result.emplace_back(r3, r4f);
+  result.resize(kets.size());
+  const int wt = ::bagel::thread_budget::worker_threads();
+  const int unpack_threads = (wt > 1 && kets.size() > 1 && norb_ >= 6)
+      ? min(wt, static_cast<int>(kets.size())) : 1;
+  if (unpack_threads > 1) {
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(unpack_threads)
+#endif
+    {
+      ::bagel::thread_budget::ScopedWorkerBudget wb(1);
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t state = 0; state < kets.size(); ++state) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
+          auto r3 = make_shared<RDM<3>>(norb_), r4f = make_shared<RDM<3>>(norb_);
+          const bool reversed = bra != kets[state];
+          const double* gram3 = grams.element_ptr(0, 2*state*p);
+          expand_gram<true>(gram3, half, reversed ? natural : adjoint, reversed ? paired_adjoint : paired, r3->data());
+          expand_gram<false>(gram3+half*p, half, paired_adjoint, natural, r4f->data());
+          normal_order_rdm34f(*rdm2[state], *fock, *r3, *r4f, reversed);
+          result[state] = make_tuple(r3, r4f);
+        });
+      }
+    }
+    exc.rethrow_if_any();
+  } else {
+    for (size_t state = 0; state < kets.size(); ++state) {
+      auto r3 = make_shared<RDM<3>>(norb_), r4f = make_shared<RDM<3>>(norb_);
+      const bool reversed = bra != kets[state];
+      const double* gram3 = grams.element_ptr(0, 2*state*p);
+      expand_gram<true>(gram3, half, reversed ? natural : adjoint, reversed ? paired_adjoint : paired, r3->data());
+      expand_gram<false>(gram3+half*p, half, paired_adjoint, natural, r4f->data());
+      normal_order_rdm34f(*rdm2[state], *fock, *r3, *r4f, reversed);
+      result[state] = make_tuple(r3, r4f);
+    }
+  }
+  return result;
+}
+
+shared_ptr<const csf_rdm4::StateRdmCache>
+FCI::build_csf_rdm_cache(shared_ptr<const Matrix> fock) const {
+  auto table = native_rdm_table(idata_, *det_);
+  if (!table) return nullptr;
+  if (!fock || fock->ndim() != size_t(norb_) || fock->mdim() != size_t(norb_))
+    throw invalid_argument("build_csf_rdm_cache: expected an active-space Fock matrix");
+  const size_t rows = table->ncsf();
+  const size_t n = table->norb();
+  const size_t p = n * n;
+  if (rows > static_cast<size_t>(numeric_limits<int>::max()) ||
+      p > static_cast<size_t>(numeric_limits<int>::max()))
+    throw length_error("build_csf_rdm_cache: dimensions exceed BLAS integer range");
+
+  auto cache = make_shared<csf_rdm4::StateRdmCache>();
+  cache->table = table;
+  cache->rows = rows;
+  cache->n = n;
+  cache->p = p;
+  cache->nstates = nstate_;
+  cache->c_all.resize(rows * static_cast<size_t>(nstate_));
+  cache->df_all.resize(rows * 2 * p * static_cast<size_t>(nstate_));
+
+  const auto& opt_cfg = ::bagel::smith_opt::active_config();
+  const bool use_par = ::bagel::smith_opt::can_parallel_local_states(opt_cfg, nstate_);
+  if (use_par) {
+    const int total_p = ::bagel::thread_budget::total_threads();
+    const size_t worker_bytes = rows * sizeof(double) + 1024ull * 1024ull;
+    const size_t budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+        opt_cfg, ::bagel::smith_opt::StateMemoryPhase::Denom, worker_bytes, cache->bytes());
+    const auto sched = ::bagel::thread_budget::choose_state_schedule(
+        nstate_, total_p, worker_bytes, budget_bytes,
+        opt_cfg.state_teams, opt_cfg.state_inner_threads);
+    if (sched.outer_teams > 1) {
+      ::bagel::thread_budget::ScopedNestedBudget nested(sched.outer_teams, sched.inner_threads);
+      ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(sched.outer_teams) proc_bind(spread)
+#endif
+      {
+        ::bagel::thread_budget::ScopedWorkerBudget wb(sched.inner_threads);
+        vector<double> weighted;
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int s = 0; s < nstate_; ++s) {
+          if (exc.has_exception()) continue;
+          exc.run([&]() {
+            double* c_s = cache->c_ptr(s);
+            double* d_s = cache->d_ptr(s);
+            double* f_s = cache->f_ptr(s);
+            table->compress(cc_->data(s)->data(), c_s);
+            table->first(c_s, d_s);
+            compute_csf_state_fock_singles(*table, d_s, *fock, weighted, f_s);
+          });
+        }
+      }
+      exc.rethrow_if_any();
+      return cache;
+    }
+  }
+
+  vector<double> weighted;
+  for (int s = 0; s < nstate_; ++s) {
+    double* c_s = cache->c_ptr(s);
+    double* d_s = cache->d_ptr(s);
+    double* f_s = cache->f_ptr(s);
+    table->compress(cc_->data(s)->data(), c_s);
+    table->first(c_s, d_s);
+    compute_csf_state_fock_singles(*table, d_s, *fock, weighted, f_s);
+  }
+  return cache;
+}
+
+tuple<shared_ptr<RDM<1>>, shared_ptr<RDM<2>>>
+FCI::rdm12_from_csf_cache(const csf_rdm4::StateRdmCache& cache, const int bra, const int ket) const {
+  if (bra < 0 || bra >= cache.nstates || ket < 0 || ket >= cache.nstates)
+    throw out_of_range("rdm12_from_csf_cache: invalid state index");
+  const int n = static_cast<int>(cache.n);
+  const int p = static_cast<int>(cache.p);
+  const int rows = static_cast<int>(cache.rows);
+  const double* cbra = cache.c_ptr(bra);
+  const double* dbra = cache.d_ptr(bra);
+  const double* dket = cache.d_ptr(ket);
+  auto one = make_shared<RDM<1>>(n);
+  auto two = make_shared<RDM<2>>(n);
+  Matrix gram(p, p, true);
+  dgemv_("T", rows, p, 1.0, dket, rows, cbra, 1, 0.0, one->data(), 1);
+  dgemm_("T", "N", p, p, rows, 1.0, dbra, rows, dket, rows, 0.0, gram.data(), p);
+  for (int l = 0; l < n; ++l)
+    for (int k = 0; k < n; ++k)
+      for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i)
+          two->element(i, j, k, l) = gram.element(j + i * n, k + l * n) - (j == k ? one->element(i, l) : 0.0);
+  return make_tuple(one, two);
+}
+
+vector<tuple<shared_ptr<RDM<3>>, shared_ptr<RDM<3>>>>
+FCI::rdm34f_bra_batch_cached(const int bra, const vector<int>& kets,
+                             const vector<shared_ptr<const RDM<2>>>& rdm2,
+                             shared_ptr<const Matrix> fock,
+                             const csf_rdm4::StateRdmCache& cache,
+                             const size_t slab_budget_bytes,
+                             const size_t determinant_rows,
+                             size_t* local_ebra_slabs) const {
+  if (local_ebra_slabs) *local_ebra_slabs = 0;
+  vector<tuple<shared_ptr<RDM<3>>, shared_ptr<RDM<3>>>> result;
+  if (kets.empty()) return result;
+  if (bra < 0 || bra >= cache.nstates)
+    throw out_of_range("rdm34f_bra_batch_cached: invalid bra state");
+  if (rdm2.size() != kets.size())
+    throw invalid_argument("rdm34f_bra_batch_cached: rdm2 count mismatch");
+  if (!fock || fock->ndim() != size_t(norb_) || fock->mdim() != size_t(norb_))
+    throw invalid_argument("rdm34f_bra_batch_cached: expected an active-space Fock matrix");
+  const size_t p = cache.p;
+  const size_t half = p * (p + 1) / 2;
+  const size_t blas_limit = numeric_limits<int>::max();
+  if (half > blas_limit || kets.size() > blas_limit / (2 * p))
+    throw length_error("rdm34f_bra_batch_cached: orbital or state column count exceeds BLAS integer range");
+  for (const int ket : kets) {
+    if (ket < 0 || ket >= cache.nstates)
+      throw out_of_range("rdm34f_bra_batch_cached: invalid ket state");
+  }
+  const size_t columns = 2 * p * kets.size();
+  Matrix grams(half, columns, /*local=*/true);
+  csf_rdm34f_grams_cached(cache, bra, kets, slab_budget_bytes, determinant_rows, local_ebra_slabs, grams);
+
+  vector<size_t> natural(p), adjoint(p);
+  iota(natural.begin(), natural.end(), 0);
+  for (size_t i = 0; i < p; ++i) adjoint[i] = (i % norb_) * norb_ + i / norb_;
+  const auto paired = packed_pairs(natural), paired_adjoint = packed_pairs(adjoint);
+  result.resize(kets.size());
+  const int wt = ::bagel::thread_budget::worker_threads();
+  const int unpack_threads = (wt > 1 && kets.size() > 1 && norb_ >= 6)
+      ? min(wt, static_cast<int>(kets.size())) : 1;
+  if (unpack_threads > 1) {
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(unpack_threads)
+#endif
+    {
+      ::bagel::thread_budget::ScopedWorkerBudget wb(1);
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t state = 0; state < kets.size(); ++state) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
+          auto r3 = make_shared<RDM<3>>(norb_), r4f = make_shared<RDM<3>>(norb_);
+          const bool reversed = bra != kets[state];
+          const double* gram3 = grams.element_ptr(0, 2 * state * p);
+          expand_gram<true>(gram3, half, reversed ? natural : adjoint, reversed ? paired_adjoint : paired, r3->data());
+          expand_gram<false>(gram3 + half * p, half, paired_adjoint, natural, r4f->data());
+          normal_order_rdm34f(*rdm2[state], *fock, *r3, *r4f, reversed);
+          result[state] = make_tuple(r3, r4f);
+        });
+      }
+    }
+    exc.rethrow_if_any();
+  } else {
+    for (size_t state = 0; state < kets.size(); ++state) {
+      auto r3 = make_shared<RDM<3>>(norb_), r4f = make_shared<RDM<3>>(norb_);
+      const bool reversed = bra != kets[state];
+      const double* gram3 = grams.element_ptr(0, 2 * state * p);
+      expand_gram<true>(gram3, half, reversed ? natural : adjoint, reversed ? paired_adjoint : paired, r3->data());
+      expand_gram<false>(gram3 + half * p, half, paired_adjoint, natural, r4f->data());
+      normal_order_rdm34f(*rdm2[state], *fock, *r3, *r4f, reversed);
+      result[state] = make_tuple(r3, r4f);
+    }
   }
   return result;
 }

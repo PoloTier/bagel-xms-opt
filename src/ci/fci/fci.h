@@ -30,9 +30,14 @@
 
 namespace bagel {
 
+namespace csf_rdm4 {
+struct StateRdmCache;
+}
+
 class FCI : public FCI_base {
   protected:
     std::shared_ptr<Dvec> cc_;
+    std::shared_ptr<Dvec> next_guess_;
     std::shared_ptr<Civec> denom_;
     std::shared_ptr<DavidsonDiag<Civec>> davidson_;
 
@@ -92,6 +97,13 @@ class FCI : public FCI_base {
     std::shared_ptr<const Civec> denom() const override { return denom_; }
     std::shared_ptr<const Dvec> civectors() const override { return cc_; }
 
+    void prepare_rotated_guess(std::shared_ptr<const Matrix> trans) override;
+    void rotate_next_guess(std::shared_ptr<const Matrix> trans) override;
+    std::shared_ptr<const Dvec> next_guess() const override { return next_guess_; }
+    void set_next_guess(std::shared_ptr<const Dvec> guess) override {
+      next_guess_ = guess ? guess->copy() : nullptr;
+    }
+
     virtual void update(std::shared_ptr<const Matrix>) = 0;
 
     void compute_rdm12() override;
@@ -108,6 +120,22 @@ class FCI : public FCI_base {
     std::vector<std::tuple<std::shared_ptr<RDM<3>>, std::shared_ptr<RDM<3>>>>
       rdm34f_bra_batch(int bra, const std::vector<int>& kets, std::shared_ptr<const Matrix> fock,
                        size_t determinant_rows = 0, size_t* local_ebra_slabs = nullptr) const;
+    // Precompute scoped NativeCSF ket intermediates C(s), D(s), F(s) for all states.
+    // Returns nullptr if NativeCSF is not active for this FCI instance.
+    std::shared_ptr<const csf_rdm4::StateRdmCache>
+      build_csf_rdm_cache(std::shared_ptr<const Matrix> fock) const;
+    // Thread-safe 1/2-RDM evaluation from a precomputed StateRdmCache (does not mutate rdm1_/rdm2_).
+    std::tuple<std::shared_ptr<RDM<1>>, std::shared_ptr<RDM<2>>>
+      rdm12_from_csf_cache(const csf_rdm4::StateRdmCache& cache, int bra, int ket) const;
+    // Thread-safe NativeCSF bra-batched 3/4f-RDM using precomputed StateRdmCache.
+    std::vector<std::tuple<std::shared_ptr<RDM<3>>, std::shared_ptr<RDM<3>>>>
+      rdm34f_bra_batch_cached(int bra, const std::vector<int>& kets,
+                              const std::vector<std::shared_ptr<const RDM<2>>>& rdm2,
+                              std::shared_ptr<const Matrix> fock,
+                              const csf_rdm4::StateRdmCache& cache,
+                              size_t slab_budget_bytes = 0,
+                              size_t determinant_rows = 0,
+                              size_t* local_ebra_slabs = nullptr) const;
     // compute "alpha" 1 and 2 RDMs <ia ja> and <ia ja, k, l>
     std::tuple<std::shared_ptr<RDM<1>>, std::shared_ptr<RDM<2>>> rdm12_alpha(const int ist, const int jst) const override;
     // compute "alpha" 3 and 4 RDMs <ia ja, k, l, m n>...

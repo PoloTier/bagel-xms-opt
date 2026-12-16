@@ -23,6 +23,7 @@
 //
 
 #include <src/ci/fci/fci.h>
+#include <src/ci/fci/native_csf/ci_guess_transport.h>
 #include <src/ci/fci/native_csf/native_context.h>
 #include <src/ci/fci/native_csf/native_reference.h>
 #include <src/ci/fci/harrison.h>
@@ -303,6 +304,26 @@ shared_ptr<const CIWfn> FCI::conv_to_ciwfn() const {
 }
 
 
+void FCI::prepare_rotated_guess(shared_ptr<const Matrix> trans) {
+  next_guess_.reset();
+  if (!trans || !cc_ || !idata_ || !native_csf::requested(idata_)) return;
+  auto rotated = cc_->copy();
+  if (native_csf::rotate_dvec_active(*rotated, *trans))
+    next_guess_ = std::move(rotated);
+}
+
+
+void FCI::rotate_next_guess(shared_ptr<const Matrix> trans) {
+  if (!trans || !idata_ || !native_csf::requested(idata_)) return;
+  if (!next_guess_) {
+    prepare_rotated_guess(trans);
+    return;
+  }
+  if (!native_csf::rotate_dvec_active(*next_guess_, *trans))
+    next_guess_.reset();
+}
+
+
 void FCI::compute() {
   Timer pdebug(3);
 
@@ -312,11 +333,31 @@ void FCI::compute() {
     const auto path=idata_->get<string>("csf_table");
     const auto table=csf_rdm4::load(path.c_str(),norb_,nelea_,neleb_,det_->size());
     shared_ptr<Matrix> previous;
-    if (cc_) {
-      previous=make_shared<Matrix>(table->ncsf(),nstate_,true);
-      for (int s=0;s<nstate_;++s)
-        table->compress(cc_->data(s)->data(),previous->element_ptr(0,s));
+    const auto guess_dvec = next_guess_ ? next_guess_ : cc_;
+    if (guess_dvec) {
+      const size_t nrows = table->ncsf();
+      previous=make_shared<Matrix>(nrows,nstate_,true);
+      bool ok = true;
+      for (int s=0;s<nstate_;++s) {
+        double* col = previous->element_ptr(0,s);
+        table->compress(guess_dvec->data(s)->data(), col);
+        double sq = 0.0;
+        for (size_t i = 0; i < nrows; ++i) sq += col[i] * col[i];
+        if (!std::isfinite(sq) || sq < 0.25) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) {
+        if (next_guess_ && cc_) {
+          for (int s=0;s<nstate_;++s)
+            table->compress(cc_->data(s)->data(),previous->element_ptr(0,s));
+        } else {
+          previous.reset();
+        }
+      }
     }
+    next_guess_.reset();
     const double core=geom_->nuclear_repulsion()+jop_->core_energy();
     const auto roots=native_csf::reference_roots(table,*jop_,nstate_,max_iter_,davidson_subspace_,nguess_,thresh_,core,previous);
     energy_=roots.energies;

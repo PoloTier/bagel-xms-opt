@@ -102,7 +102,7 @@ class CASSCF : public Method, public std::enable_shared_from_this<CASSCF> {
 
     const std::shared_ptr<const Matrix> hcore_;
 
-    std::tuple<std::shared_ptr<const Coeff>,VectorB,VectorB> semi_canonical_orb() const;
+    std::tuple<std::shared_ptr<const Coeff>,VectorB,VectorB> semi_canonical_orb(std::shared_ptr<Matrix>* active_trans = nullptr) const;
     std::shared_ptr<const Matrix> spin_density() const;
 
     // orbital eigenvalues and occupations
