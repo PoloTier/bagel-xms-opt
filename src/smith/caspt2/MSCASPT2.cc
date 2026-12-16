@@ -43,6 +43,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -51,12 +52,577 @@ using namespace std;
 using namespace bagel;
 using namespace bagel::SMITH;
 
+namespace bagel {
+namespace SMITH {
+namespace MSCASPT2 {
+namespace detail {
+
+struct FlatDeci3 {
+  double d0 = 0.0;
+  std::vector<double> d1;
+  std::vector<double> d2;
+  std::vector<double> d3;
+};
+
+struct FactoredSSSRDeci {
+  int nstates = 0;
+  size_t nact = 0;
+  int targetJ = 0;
+  int targetI = 0;
+  std::vector<double> c_nm; // [n * nstates + m]
+  std::vector<double> h_J;  // [m] = H(m, targetJ)
+  std::vector<double> h_I;  // [m] = H(m, targetI)
+  std::weak_ptr<const SMITH_Info<double>> info_key;
+  std::weak_ptr<const Tensor> v2_key;
+  std::weak_ptr<const Tensor> h1_key;
+  std::weak_ptr<const Tensor> f1_key;
+  std::vector<std::weak_ptr<const Tensor>> t2_keys;
+  // Diagonal-only Delta_m (flat RDM layout, BEFORE adding etensor1..4(m, m))
+  std::vector<double> delta_d0;
+  std::vector<std::vector<double>> delta_d1;
+  std::vector<std::vector<double>> delta_d2;
+  std::vector<std::vector<double>> delta_d3;
+  std::vector<std::vector<double>> delta_d4;
+  // Target-independent D3_k = deci3(T_k) in flat RDM layout
+  std::shared_ptr<const std::vector<FlatDeci3>> deci3_rdm;
+};
+
+namespace {
+std::mutex& factored_deci_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+std::unordered_map<const MSCASPT2*, std::shared_ptr<FactoredSSSRDeci>>& factored_deci_map() {
+  static std::unordered_map<const MSCASPT2*, std::shared_ptr<FactoredSSSRDeci>> m;
+  return m;
+}
+} // namespace
+
+void set_factored_sssr_deci(const MSCASPT2* self, std::shared_ptr<FactoredSSSRDeci> ptr) {
+  std::lock_guard<std::mutex> lk(factored_deci_mutex());
+  factored_deci_map()[self] = std::move(ptr);
+}
+
+std::shared_ptr<FactoredSSSRDeci> get_factored_sssr_deci(const MSCASPT2* self) {
+  std::lock_guard<std::mutex> lk(factored_deci_mutex());
+  auto it = factored_deci_map().find(self);
+  return (it != factored_deci_map().end()) ? it->second : nullptr;
+}
+
+void clear_factored_sssr_deci(const MSCASPT2* self) {
+  std::lock_guard<std::mutex> lk(factored_deci_mutex());
+  factored_deci_map().erase(self);
+}
+
+} // namespace detail
+} // namespace MSCASPT2
+} // namespace SMITH
+} // namespace bagel
+
 namespace {
 using Tensor = bagel::SMITH::MSCASPT2::Tensor;
 using MultiTensor = bagel::SMITH::MSCASPT2::MultiTensor;
+using FlatDeci3 = bagel::SMITH::MSCASPT2::detail::FlatDeci3;
+using FactoredSSSRDeci = bagel::SMITH::MSCASPT2::detail::FactoredSSSRDeci;
+
+struct ScopedFactoredDeci {
+  const bagel::SMITH::MSCASPT2::MSCASPT2* owner = nullptr;
+  ScopedFactoredDeci() = default;
+  void attach(const bagel::SMITH::MSCASPT2::MSCASPT2* self, std::shared_ptr<FactoredSSSRDeci> ptr) {
+    if (owner) bagel::SMITH::MSCASPT2::detail::clear_factored_sssr_deci(owner);
+    owner = self;
+    if (owner && ptr) bagel::SMITH::MSCASPT2::detail::set_factored_sssr_deci(owner, std::move(ptr));
+  }
+  ~ScopedFactoredDeci() {
+    if (owner) bagel::SMITH::MSCASPT2::detail::clear_factored_sssr_deci(owner);
+  }
+};
 
 bool mscaspt2_batch_queues_enabled() {
   return ::bagel::smith_opt::active_config().batch_queues;
+}
+
+// Parallel local linear combination: out = a + scale_b * b using worker_threads().
+std::shared_ptr<Tensor> make_linear_comb_local(
+    const std::shared_ptr<Tensor>& a, const double scale_b, const std::shared_ptr<Tensor>& b) {
+  if (scale_b == 0.0) return a;
+  if (a->storage_window().is_local_storage() && b->storage_window().is_local_storage()) {
+    auto out = a->clone();
+    if (out->storage_window().is_local_storage()) {
+      const int nth = ::bagel::thread_budget::worker_threads();
+      RMAWindow<double>::visit_local(
+          {&a->storage_window(), &b->storage_window()}, {&out->storage_window()},
+          [scale_b, nth](size_t n, const std::vector<const double*>& in, const std::vector<double*>& outp) {
+            const double* const ap = in[0];
+            const double* const bp = in[1];
+            double* const op = outp[0];
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && n >= 16384)
+#endif
+            for (size_t i = 0; i < n; ++i)
+              op[i] = ap[i] + scale_b * bp[i];
+          });
+      return out;
+    }
+  }
+  auto out = a->copy();
+  out->ax_plus_y(scale_b, b);
+  return out;
+}
+
+void ax_plus_y_local(Tensor& dst, const double scale, const Tensor& src) {
+  if (scale == 0.0) return;
+  if (dst.storage_window().is_local_storage() && src.storage_window().is_local_storage()) {
+    const int nth = ::bagel::thread_budget::worker_threads();
+    RMAWindow<double>::visit_local(
+        {&src.storage_window()}, {&dst.storage_window()},
+        [scale, nth](size_t n, const std::vector<const double*>& in, const std::vector<double*>& outp) {
+          const double* const sp = in[0];
+          double* const dp = outp[0];
+#ifdef _OPENMP
+          #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && n >= 16384)
+#endif
+          for (size_t i = 0; i < n; ++i)
+            dp[i] += scale * sp[i];
+        });
+    return;
+  }
+  dst.ax_plus_y(scale, src);
+}
+
+void scale_local(Tensor& dst, const double scale) {
+  if (scale == 1.0) return;
+  if (dst.storage_window().is_local_storage()) {
+    const int nth = ::bagel::thread_budget::worker_threads();
+    RMAWindow<double>::visit_local(
+        {&dst.storage_window()}, {&dst.storage_window()},
+        [scale, nth](size_t n, const std::vector<const double*>&, const std::vector<double*>& outp) {
+          double* const dp = outp[0];
+#ifdef _OPENMP
+          #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && n >= 16384)
+#endif
+          for (size_t i = 0; i < n; ++i)
+            dp[i] *= scale;
+        });
+    return;
+  }
+  dst.scale(scale);
+}
+
+void fuse_linear_comb_local(Tensor& dst, const std::vector<std::pair<double, const Tensor*>>& terms) {
+  if (terms.empty()) return;
+  bool all_loc = dst.storage_window().is_local_storage();
+  for (const auto& kv : terms)
+    if (!kv.second || !kv.second->storage_window().is_local_storage()) {
+      all_loc = false;
+      break;
+    }
+  if (!all_loc) {
+    for (const auto& kv : terms)
+      dst.ax_plus_y(kv.first, *kv.second);
+    return;
+  }
+  std::vector<const RMAWindow<double>*> wins;
+  wins.reserve(terms.size());
+  std::vector<double> ws;
+  ws.reserve(terms.size());
+  for (const auto& kv : terms) {
+    wins.push_back(&kv.second->storage_window());
+    ws.push_back(kv.first);
+  }
+  const int nth = ::bagel::thread_budget::worker_threads();
+  RMAWindow<double>::visit_local(
+      wins, {&dst.storage_window()},
+      [&ws, nth](size_t n, const std::vector<const double*>& in, const std::vector<double*>& outp) {
+        double* const dp = outp[0];
+        const size_t nt = in.size();
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && n >= 16384)
+#endif
+        for (size_t i = 0; i < n; ++i) {
+          double acc = 0.0;
+          for (size_t t = 0; t < nt; ++t)
+            acc += ws[t] * in[t][i];
+          dp[i] = acc;
+        }
+      });
+}
+
+// Flat RDM-ordered unpacking from local SMITH Tensor (handles both single-block and multi-block active ranges).
+double unpack_rank0_local(const Tensor& src) {
+  return (src.storage_window().localsize() > 0) ? src.storage_window().local_data()[0] : 0.0;
+}
+
+void unpack_rank2_local(const Tensor& src, const size_t nact, std::vector<double>& dst) {
+  const size_t n2 = nact * nact;
+  dst.resize(n2);
+  if (n2 == 0) return;
+  const std::vector<IndexRange> o = src.indexrange();
+  const double* const base = src.storage_window().local_data();
+  if (o[0].nblock() == 1 && o[1].nblock() == 1 &&
+      o[0].front().size() == nact && o[1].front().size() == nact &&
+      src.storage_window().localsize() == n2) {
+    std::copy_n(base, n2, dst.data());
+    return;
+  }
+  std::fill(dst.begin(), dst.end(), 0.0);
+  const int off0 = o[0].front().offset(), off1 = o[1].front().offset();
+  for (auto& i1 : o[1].range())
+    for (auto& i0 : o[0].range()) {
+      const double* const blk = base + std::get<1>(src.storage_window().locate(generate_hash_key(i0, i1)));
+      for (size_t io1 = 0; io1 < i1.size(); ++io1)
+        std::copy_n(blk + i0.size() * io1, i0.size(),
+                    dst.data() + (i0.offset() - off0) + nact * (io1 + i1.offset() - off1));
+    }
+}
+
+void unpack_rank4_local(const Tensor& src, const size_t nact, std::vector<double>& dst) {
+  const size_t n2 = nact * nact, n4 = n2 * n2;
+  dst.resize(n4);
+  if (n4 == 0) return;
+  const std::vector<IndexRange> o = src.indexrange();
+  const double* const base = src.storage_window().local_data();
+  if (o[0].nblock() == 1 && o[1].nblock() == 1 && o[2].nblock() == 1 && o[3].nblock() == 1 &&
+      o[0].front().size() == nact && o[1].front().size() == nact &&
+      o[2].front().size() == nact && o[3].front().size() == nact &&
+      src.storage_window().localsize() == n4) {
+    std::copy_n(base, n4, dst.data());
+    return;
+  }
+  std::fill(dst.begin(), dst.end(), 0.0);
+  const int off0 = o[0].front().offset(), off1 = o[1].front().offset();
+  const int off2 = o[2].front().offset(), off3 = o[3].front().offset();
+  for (auto& i3 : o[3].range())
+    for (auto& i2 : o[2].range())
+      for (auto& i1 : o[1].range())
+        for (auto& i0 : o[0].range()) {
+          const double* const blk = base + std::get<1>(src.storage_window().locate(generate_hash_key(i0, i1, i2, i3)));
+          for (size_t io3 = 0; io3 < i3.size(); ++io3)
+            for (size_t io2 = 0; io2 < i2.size(); ++io2)
+              for (size_t io1 = 0; io1 < i1.size(); ++io1)
+                std::copy_n(blk + i0.size() * (io1 + i1.size() * (io2 + i2.size() * io3)), i0.size(),
+                            dst.data() + (i0.offset() - off0) + nact * ((io1 + i1.offset() - off1)
+                            + nact * ((io2 + i2.offset() - off2) + nact * (io3 + i3.offset() - off3))));
+        }
+}
+
+void unpack_rank6_local(const Tensor& src, const size_t nact, std::vector<double>& dst) {
+  const size_t n2 = nact * nact, n6 = n2 * n2 * n2;
+  dst.resize(n6);
+  if (n6 == 0) return;
+  const std::vector<IndexRange> o = src.indexrange();
+  const double* const base = src.storage_window().local_data();
+  if (o[0].nblock() == 1 && o[1].nblock() == 1 && o[2].nblock() == 1 &&
+      o[3].nblock() == 1 && o[4].nblock() == 1 && o[5].nblock() == 1 &&
+      o[0].front().size() == nact && o[1].front().size() == nact && o[2].front().size() == nact &&
+      o[3].front().size() == nact && o[4].front().size() == nact && o[5].front().size() == nact &&
+      src.storage_window().localsize() == n6) {
+    const int nth = ::bagel::thread_budget::worker_threads();
+    double* const dp = dst.data();
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && n6 >= 16384)
+#endif
+    for (size_t i = 0; i < n6; ++i)
+      dp[i] = base[i];
+    return;
+  }
+  std::fill(dst.begin(), dst.end(), 0.0);
+  const int off0 = o[0].front().offset(), off1 = o[1].front().offset();
+  const int off2 = o[2].front().offset(), off3 = o[3].front().offset();
+  const int off4 = o[4].front().offset(), off5 = o[5].front().offset();
+  for (auto& i5 : o[5].range())
+    for (auto& i4 : o[4].range())
+      for (auto& i3 : o[3].range())
+        for (auto& i2 : o[2].range())
+          for (auto& i1 : o[1].range())
+            for (auto& i0 : o[0].range()) {
+              const double* const blk = base + std::get<1>(src.storage_window().locate(generate_hash_key(i0, i1, i2, i3, i4, i5)));
+              for (size_t io5 = 0; io5 < i5.size(); ++io5)
+                for (size_t io4 = 0; io4 < i4.size(); ++io4)
+                  for (size_t io3 = 0; io3 < i3.size(); ++io3)
+                    for (size_t io2 = 0; io2 < i2.size(); ++io2)
+                      for (size_t io1 = 0; io1 < i1.size(); ++io1)
+                        std::copy_n(blk + i0.size() * (io1 + i1.size() * (io2 + i2.size() * (io3 + i3.size() * (io4 + i4.size() * io5)))),
+                                    i0.size(),
+                                    dst.data() + (i0.offset() - off0) + nact * ((io1 + i1.offset() - off1)
+                                    + nact * ((io2 + i2.offset() - off2) + nact * ((io3 + i3.offset() - off3)
+                                    + nact * ((io4 + i4.offset() - off4) + nact * (io5 + i5.offset() - off5))))));
+            }
+}
+
+void pack_flat_to_tensor_local(const double d0, const std::vector<double>& d1, const std::vector<double>& d2,
+                               const std::vector<double>& d3, const std::vector<double>& d4, const size_t nact,
+                               Tensor& t0, Tensor& t1, Tensor& t2, Tensor& t3, Tensor& t4) {
+  if (t0.storage_window().localsize() > 0) {
+    RMAWindow<double>::visit_local(
+        {&t0.storage_window()}, {&t0.storage_window()},
+        [d0](size_t n, const std::vector<const double*>&, const std::vector<double*>& outp) {
+          if (n > 0) outp[0][0] = d0;
+        });
+  }
+  auto pack2 = [&](const std::vector<double>& src, Tensor& dst) {
+    const size_t n2 = nact * nact;
+    const std::vector<IndexRange> o = dst.indexrange();
+    RMAWindow<double>::visit_local(
+        {&dst.storage_window()}, {&dst.storage_window()},
+        [&](size_t n, const std::vector<const double*>&, const std::vector<double*>& outp) {
+          double* const base = outp[0];
+          if (o[0].nblock() == 1 && o[1].nblock() == 1 &&
+              o[0].front().size() == nact && o[1].front().size() == nact && n == n2) {
+            std::copy_n(src.data(), n2, base);
+            return;
+          }
+          const int off0 = o[0].front().offset(), off1 = o[1].front().offset();
+          for (auto& i1 : o[1].range())
+            for (auto& i0 : o[0].range()) {
+              double* const blk = base + std::get<1>(dst.storage_window().locate(generate_hash_key(i0, i1)));
+              for (size_t io1 = 0; io1 < i1.size(); ++io1)
+                std::copy_n(src.data() + (i0.offset() - off0) + nact * (io1 + i1.offset() - off1),
+                            i0.size(), blk + i0.size() * io1);
+            }
+        });
+  };
+  auto pack4 = [&](const std::vector<double>& src, Tensor& dst) {
+    const size_t n4 = nact * nact * nact * nact;
+    const std::vector<IndexRange> o = dst.indexrange();
+    RMAWindow<double>::visit_local(
+        {&dst.storage_window()}, {&dst.storage_window()},
+        [&](size_t n, const std::vector<const double*>&, const std::vector<double*>& outp) {
+          double* const base = outp[0];
+          if (o[0].nblock() == 1 && o[1].nblock() == 1 && o[2].nblock() == 1 && o[3].nblock() == 1 &&
+              o[0].front().size() == nact && o[1].front().size() == nact &&
+              o[2].front().size() == nact && o[3].front().size() == nact && n == n4) {
+            std::copy_n(src.data(), n4, base);
+            return;
+          }
+          const int off0 = o[0].front().offset(), off1 = o[1].front().offset();
+          const int off2 = o[2].front().offset(), off3 = o[3].front().offset();
+          for (auto& i3 : o[3].range())
+            for (auto& i2 : o[2].range())
+              for (auto& i1 : o[1].range())
+                for (auto& i0 : o[0].range()) {
+                  double* const blk = base + std::get<1>(dst.storage_window().locate(generate_hash_key(i0, i1, i2, i3)));
+                  for (size_t io3 = 0; io3 < i3.size(); ++io3)
+                    for (size_t io2 = 0; io2 < i2.size(); ++io2)
+                      for (size_t io1 = 0; io1 < i1.size(); ++io1)
+                        std::copy_n(src.data() + (i0.offset() - off0) + nact * ((io1 + i1.offset() - off1)
+                                    + nact * ((io2 + i2.offset() - off2) + nact * (io3 + i3.offset() - off3))),
+                                    i0.size(), blk + i0.size() * (io1 + i1.size() * (io2 + i2.size() * io3)));
+                }
+        });
+  };
+  auto pack6 = [&](const std::vector<double>& src, Tensor& dst) {
+    const size_t n2 = nact * nact, n6 = n2 * n2 * n2;
+    const std::vector<IndexRange> o = dst.indexrange();
+    const int nth = ::bagel::thread_budget::worker_threads();
+    RMAWindow<double>::visit_local(
+        {&dst.storage_window()}, {&dst.storage_window()},
+        [&](size_t n, const std::vector<const double*>&, const std::vector<double*>& outp) {
+          double* const base = outp[0];
+          if (o[0].nblock() == 1 && o[1].nblock() == 1 && o[2].nblock() == 1 &&
+              o[3].nblock() == 1 && o[4].nblock() == 1 && o[5].nblock() == 1 &&
+              o[0].front().size() == nact && o[1].front().size() == nact && o[2].front().size() == nact &&
+              o[3].front().size() == nact && o[4].front().size() == nact && o[5].front().size() == nact && n == n6) {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && n6 >= 16384)
+#endif
+            for (size_t i = 0; i < n6; ++i)
+              base[i] = src[i];
+            return;
+          }
+          const int off0 = o[0].front().offset(), off1 = o[1].front().offset();
+          const int off2 = o[2].front().offset(), off3 = o[3].front().offset();
+          const int off4 = o[4].front().offset(), off5 = o[5].front().offset();
+          for (auto& i5 : o[5].range())
+            for (auto& i4 : o[4].range())
+              for (auto& i3 : o[3].range())
+                for (auto& i2 : o[2].range())
+                  for (auto& i1 : o[1].range())
+                    for (auto& i0 : o[0].range()) {
+                      double* const blk = base + std::get<1>(dst.storage_window().locate(generate_hash_key(i0, i1, i2, i3, i4, i5)));
+                      for (size_t io5 = 0; io5 < i5.size(); ++io5)
+                        for (size_t io4 = 0; io4 < i4.size(); ++io4)
+                          for (size_t io3 = 0; io3 < i3.size(); ++io3)
+                            for (size_t io2 = 0; io2 < i2.size(); ++io2)
+                              for (size_t io1 = 0; io1 < i1.size(); ++io1)
+                                std::copy_n(src.data() + (i0.offset() - off0) + nact * ((io1 + i1.offset() - off1)
+                                            + nact * ((io2 + i2.offset() - off2) + nact * ((io3 + i3.offset() - off3)
+                                            + nact * ((io4 + i4.offset() - off4) + nact * (io5 + i5.offset() - off5))))),
+                                            i0.size(), blk + i0.size() * (io1 + i1.size() * (io2 + i2.size() * (io3 + i3.size() * (io4 + i4.size() * io5)))));
+                    }
+        });
+  };
+  pack2(d1, t1);
+  pack4(d2, t2);
+  pack6(d3, t3);
+  pack6(d4, t4);
+}
+
+FlatDeci3 capture_flat_deci3_local(const Tensor& t0, const Tensor& t1, const Tensor& t2, const Tensor& t3, const size_t nact) {
+  FlatDeci3 out;
+  out.d0 = unpack_rank0_local(t0);
+  unpack_rank2_local(t1, nact, out.d1);
+  unpack_rank4_local(t2, nact, out.d2);
+  unpack_rank6_local(t3, nact, out.d3);
+  return out;
+}
+
+// In-place exact Hermitian-adjoint symmetrization X <- X + A(X) on flat RDM-ordered rank-0..3 arrays
+// where A swaps every creation/annihilation index pair (p,q)->(q,p).
+void symmetrize_rank6_pairs_inplace(std::vector<double>& v, const size_t p, const std::vector<size_t>& swap1) {
+  const size_t p2 = p * p, p3 = p2 * p;
+  if (v.size() != p3 || p3 == 0) return;
+  double* const data = v.data();
+  const int nth = ::bagel::thread_budget::worker_threads();
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && p3 >= 16384)
+#endif
+  for (size_t c = 0; c < p; ++c) {
+    const size_t sc = swap1[c];
+    if (sc < c) continue;
+    if (sc > c) {
+      for (size_t b = 0; b < p; ++b) {
+        const size_t sb = swap1[b];
+        double* const s1 = data + p * (b + p * c);
+        double* const s2 = data + p * (sb + p * sc);
+        for (size_t a = 0; a < p; ++a) {
+          const size_t sa = swap1[a];
+          const double sum = s1[a] + s2[sa];
+          s1[a] = sum;
+          s2[sa] = sum;
+        }
+      }
+    } else {
+      for (size_t b = 0; b < p; ++b) {
+        const size_t sb = swap1[b];
+        if (sb < b) continue;
+        double* const s1 = data + p * (b + p * c);
+        if (sb > b) {
+          double* const s2 = data + p * (sb + p * c);
+          for (size_t a = 0; a < p; ++a) {
+            const size_t sa = swap1[a];
+            const double sum = s1[a] + s2[sa];
+            s1[a] = sum;
+            s2[sa] = sum;
+          }
+        } else {
+          for (size_t a = 0; a < p; ++a) {
+            const size_t sa = swap1[a];
+            if (sa < a) continue;
+            if (sa == a) {
+              s1[a] *= 2.0;
+            } else {
+              const double sum = s1[a] + s1[sa];
+              s1[a] = sum;
+              s1[sa] = sum;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+void symmetrize_adjoint_flat_inplace(double& d0, std::vector<double>& d1, std::vector<double>& d2,
+                                     std::vector<double>& d3, std::vector<double>& d4, const size_t nact) {
+  d0 *= 2.0;
+  if (nact == 0) return;
+  const size_t p = nact * nact;
+  std::vector<size_t> swap1(p);
+  for (size_t q = 0; q < nact; ++q)
+    for (size_t r = 0; r < nact; ++r)
+      swap1[r + nact * q] = q + nact * r;
+  for (size_t a = 0; a < p; ++a) {
+    const size_t sa = swap1[a];
+    if (sa < a) continue;
+    if (sa == a) {
+      d1[a] *= 2.0;
+    } else {
+      const double sum = d1[a] + d1[sa];
+      d1[a] = sum;
+      d1[sa] = sum;
+    }
+  }
+  for (size_t b = 0; b < p; ++b) {
+    const size_t sb = swap1[b];
+    if (sb < b) continue;
+    if (sb > b) {
+      double* const s1 = d2.data() + p * b;
+      double* const s2 = d2.data() + p * sb;
+      for (size_t a = 0; a < p; ++a) {
+        const size_t sa = swap1[a];
+        const double sum = s1[a] + s2[sa];
+        s1[a] = sum;
+        s2[sa] = sum;
+      }
+    } else {
+      double* const s1 = d2.data() + p * b;
+      for (size_t a = 0; a < p; ++a) {
+        const size_t sa = swap1[a];
+        if (sa < a) continue;
+        if (sa == a) {
+          s1[a] *= 2.0;
+        } else {
+          const double sum = s1[a] + s1[sa];
+          s1[a] = sum;
+          s1[sa] = sum;
+        }
+      }
+    }
+  }
+  symmetrize_rank6_pairs_inplace(d3, p, swap1);
+  if (!d4.empty()) symmetrize_rank6_pairs_inplace(d4, p, swap1);
+}
+
+// dst += factor * (src + A(src)) for FlatDeci3 (d0..d3)
+void add_sym_flat_d3(const double factor, const FlatDeci3& src, const size_t nact,
+                     double& d0, std::vector<double>& d1, std::vector<double>& d2, std::vector<double>& d3) {
+  if (factor == 0.0) return;
+  d0 += 2.0 * factor * src.d0;
+  if (nact == 0) return;
+  const size_t p = nact * nact, p3 = p * p * p;
+  std::vector<size_t> swap1(p);
+  for (size_t q = 0; q < nact; ++q)
+    for (size_t r = 0; r < nact; ++r)
+      swap1[r + nact * q] = q + nact * r;
+  for (size_t a = 0; a < p; ++a)
+    d1[a] += factor * (src.d1[a] + src.d1[swap1[a]]);
+  for (size_t b = 0; b < p; ++b) {
+    const size_t sb = swap1[b];
+    const double* const s1 = src.d2.data() + p * b;
+    const double* const s2 = src.d2.data() + p * sb;
+    double* const dst = d2.data() + p * b;
+    for (size_t a = 0; a < p; ++a)
+      dst[a] += factor * (s1[a] + s2[swap1[a]]);
+  }
+  const int nth = ::bagel::thread_budget::worker_threads();
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && p3 >= 16384)
+#endif
+  for (size_t c = 0; c < p; ++c) {
+    const size_t sc = swap1[c];
+    for (size_t b = 0; b < p; ++b) {
+      const size_t sb = swap1[b];
+      const double* const s1 = src.d3.data() + p * (b + p * c);
+      const double* const s2 = src.d3.data() + p * (sb + p * sc);
+      double* const dst = d3.data() + p * (b + p * c);
+      for (size_t a = 0; a < p; ++a)
+        dst[a] += factor * (s1[a] + s2[swap1[a]]);
+    }
+  }
+}
+
+void add_scaled_flat_vec(std::vector<double>& dst, const double factor, const std::vector<double>& src) {
+  if (factor == 0.0 || src.empty()) return;
+  const size_t n = dst.size();
+  const int nth = ::bagel::thread_budget::worker_threads();
+  double* const dp = dst.data();
+  const double* const sp = src.data();
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && n >= 16384)
+#endif
+  for (size_t i = 0; i < n; ++i)
+    dp[i] += factor * sp[i];
 }
 
 struct HostDeci {
@@ -99,8 +665,7 @@ void add_host_deci_to(const double factor, const HostDeci& src,
 }
 
 struct DeciTCachePayload {
-  std::vector<HostDeci> deci3;
-  std::vector<HostDeci> deci4;
+  std::shared_ptr<std::vector<FlatDeci3>> deci3_rdm;
 };
 
 struct DeciTCache {
@@ -110,7 +675,7 @@ struct DeciTCache {
   std::weak_ptr<const Tensor> h1_key;
   std::weak_ptr<const Tensor> f1_key;
   std::vector<std::weak_ptr<const Tensor>> t2_keys;
-  std::array<size_t, 5> den_sizes{{0, 0, 0, 0, 0}};
+  size_t cached_nact = 0;
   std::shared_ptr<const DeciTCachePayload> payload;
 
   static DeciTCache& instance() {
@@ -124,7 +689,7 @@ struct DeciTCache {
     h1_key.reset();
     f1_key.reset();
     t2_keys.clear();
-    den_sizes = {{0, 0, 0, 0, 0}};
+    cached_nact = 0;
     payload.reset();
   }
 
@@ -135,7 +700,7 @@ struct DeciTCache {
       const std::shared_ptr<const Tensor>& f1,
       const std::vector<std::shared_ptr<MultiTensor>>& t2all,
       const int nstates,
-      const std::array<size_t, 5>& sizes) {
+      const size_t nact) {
     std::lock_guard<std::mutex> lk(mu);
     if (!payload) return nullptr;
     auto info_sp = info_key.lock();
@@ -147,7 +712,7 @@ struct DeciTCache {
       return nullptr;
     }
     if (info_sp != info || v2_sp != v2 || h1_sp != h1 || f1_sp != f1 ||
-        den_sizes != sizes || t2_keys.size() != static_cast<size_t>(nstates))
+        cached_nact != nact || t2_keys.size() != static_cast<size_t>(nstates))
       return nullptr;
     for (int k = 0; k < nstates; ++k) {
       auto tk = t2_keys[k].lock();
@@ -166,7 +731,7 @@ struct DeciTCache {
       const std::shared_ptr<const Tensor>& f1,
       const std::vector<std::shared_ptr<MultiTensor>>& t2all,
       const int nstates,
-      const std::array<size_t, 5>& sizes,
+      const size_t nact,
       std::shared_ptr<const DeciTCachePayload> data) {
     std::lock_guard<std::mutex> lk(mu);
     info_key = info;
@@ -176,7 +741,7 @@ struct DeciTCache {
     t2_keys.resize(nstates);
     for (int k = 0; k < nstates; ++k)
       t2_keys[k] = t2all[k]->at(k);
-    den_sizes = sizes;
+    cached_nact = nact;
     payload = std::move(data);
   }
 };
@@ -257,41 +822,62 @@ void accumulate_den1_aibj_direct(
       [&](size_t, const std::vector<const double*>&, const std::vector<double*>& out_ptrs) {
         double* const den_base = out_ptrs[0];
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads) proc_bind(close) if (nthreads > 1)
+        #pragma omp parallel num_threads(nthreads) proc_bind(close) if (nthreads > 1)
 #endif
-        for (size_t tidx = 0; tidx < tiles.size(); ++tidx) {
-          const auto& tk = tiles[tidx];
-          const size_t nc3 = tk.nc3, na4 = tk.na4, nc1 = tk.nc1, na2 = tk.na2;
-          const size_t s1_step = nc1 * na4;
-          const size_t s2_step = nc1 * na2;
-          double* const dst = den_base + tk.den_off;
-          for (size_t s = 0; s < nstates; ++s) {
-            const double a = alpha[s];
-            const double* const lp1 = l_ptrs[s] + tk.l_off1;
-            const double* const lp2 = l_ptrs[s] + tk.l_off2;
-            const double* const tp1 = (a != 0.0) ? (t_ptrs[s] + tk.l_off1) : nullptr;
-            const double* const tp2 = (a != 0.0) ? (t_ptrs[s] + tk.l_off2) : nullptr;
+        {
+          std::vector<double> tile_buf;
+#ifdef _OPENMP
+          #pragma omp for schedule(dynamic, 1)
+#endif
+          for (size_t tidx = 0; tidx < tiles.size(); ++tidx) {
+            const auto& tk = tiles[tidx];
+            const size_t nc3 = tk.nc3, na4 = tk.na4, nc1 = tk.nc1, na2 = tk.na2;
+            const size_t s1_step = nc1 * na4;
+            const size_t s2_step = nc1 * na2;
+            const size_t c13 = nc3 * nc1;
+            if (tile_buf.size() < c13) tile_buf.resize(c13);
+            double* const dst = den_base + tk.den_off;
             for (size_t j2 = 0; j2 < na2; ++j2) {
-              for (size_t j1 = 0; j1 < nc1; ++j1) {
-                for (size_t j4 = 0; j4 < na4; ++j4) {
-                  double* const dst_row = dst + nc3 * (j4 + na4 * (j1 + nc1 * j2));
-                  const size_t s1_base = j1 + nc1 * (j4 + na4 * (nc3 * j2));
-                  const size_t s2_base = j1 + nc1 * (j2 + na2 * (nc3 * j4));
-                  if (tp1) {
+              for (size_t j4 = 0; j4 < na4; ++j4) {
+                std::fill_n(tile_buf.data(), c13, 0.0);
+                const size_t off1_24 = nc1 * (j4 + na4 * nc3 * j2);
+                const size_t off2_24 = nc1 * (j2 + na2 * nc3 * j4);
+                for (size_t s = 0; s < nstates; ++s) {
+                  const double a = alpha[s];
+                  const double* const lp1_24 = l_ptrs[s] + tk.l_off1 + off1_24;
+                  const double* const lp2_24 = l_ptrs[s] + tk.l_off2 + off2_24;
+                  const double* const tp1_24 = (a != 0.0) ? (t_ptrs[s] + tk.l_off1 + off1_24) : nullptr;
+                  const double* const tp2_24 = (a != 0.0) ? (t_ptrs[s] + tk.l_off2 + off2_24) : nullptr;
+                  if (tp1_24) {
                     for (size_t j3 = 0; j3 < nc3; ++j3) {
-                      const size_t idx1 = s1_base + j3 * s1_step;
-                      const size_t idx2 = s2_base + j3 * s2_step;
-                      const double v1 = lp1[idx1] + a * tp1[idx1];
-                      const double v2 = lp2[idx2] + a * tp2[idx2];
-                      dst_row[j3] += -4.0 * v1 + 8.0 * v2;
+                      const double* const r1 = lp1_24 + j3 * s1_step;
+                      const double* const r2 = lp2_24 + j3 * s2_step;
+                      const double* const t1 = tp1_24 + j3 * s1_step;
+                      const double* const t2 = tp2_24 + j3 * s2_step;
+                      double* const acc = tile_buf.data() + j3 * nc1;
+#ifdef _OPENMP
+                      #pragma omp simd
+#endif
+                      for (size_t j1 = 0; j1 < nc1; ++j1)
+                        acc[j1] += -4.0 * (r1[j1] + a * t1[j1]) + 8.0 * (r2[j1] + a * t2[j1]);
                     }
                   } else {
                     for (size_t j3 = 0; j3 < nc3; ++j3) {
-                      const size_t idx1 = s1_base + j3 * s1_step;
-                      const size_t idx2 = s2_base + j3 * s2_step;
-                      dst_row[j3] += -4.0 * lp1[idx1] + 8.0 * lp2[idx2];
+                      const double* const r1 = lp1_24 + j3 * s1_step;
+                      const double* const r2 = lp2_24 + j3 * s2_step;
+                      double* const acc = tile_buf.data() + j3 * nc1;
+#ifdef _OPENMP
+                      #pragma omp simd
+#endif
+                      for (size_t j1 = 0; j1 < nc1; ++j1)
+                        acc[j1] += -4.0 * r1[j1] + 8.0 * r2[j1];
                     }
                   }
+                }
+                for (size_t j1 = 0; j1 < nc1; ++j1) {
+                  double* const dst_row = dst + nc3 * (j4 + na4 * (j1 + nc1 * j2));
+                  for (size_t j3 = 0; j3 < nc3; ++j3)
+                    dst_row[j3] += tile_buf[j3 * nc1 + j1];
                 }
               }
             }
@@ -578,23 +1164,12 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
       obj.den2->zero();
       shared_ptr<Tensor> resultv = (targetJ != targetI) ? obj.den1->clone() : nullptr;
 
-      // Phase 1: off-diagonal jst != istate contributions (linear in rdm0..3)
+      // Phase 1: off-diagonal jst != istate contributions (linear in rdm0..3, fused parallel combine)
       {
-        auto mixed0 = obj.rdm0all_->at(istate, istate)->clone();
-        auto mixed1 = obj.rdm1all_->at(istate, istate)->clone();
-        auto mixed2 = obj.rdm2all_->at(istate, istate)->clone();
-        auto mixed3 = obj.rdm3all_->at(istate, istate)->clone();
-        shared_ptr<Tensor> vmixed0, vmixed1, vmixed2, vmixed3;
-        if (targetJ != targetI) {
-          vmixed0 = obj.rdm0all_->at(istate, istate)->clone();
-          vmixed1 = obj.rdm1all_->at(istate, istate)->clone();
-          vmixed2 = obj.rdm2all_->at(istate, istate)->clone();
-          vmixed3 = obj.rdm3all_->at(istate, istate)->clone();
-        }
         const double isheffJ = (*obj.heff_)(istate, targetJ);
         const double isheffI = (*obj.heff_)(istate, targetI);
-        bool any_offdiag = false;
-        bool any_voffdiag = false;
+        vector<pair<double, const Tensor*>> t0_h, t1_h, t2_h, t3_h;
+        vector<pair<double, const Tensor*>> t0_v, t1_v, t2_v, t3_v;
         for (int jst = 0; jst != nstates; ++jst) {
           if (jst == istate) continue;
           const double jheffJ = (*obj.heff_)(jst, targetJ);
@@ -602,27 +1177,33 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
           const double ijhJI = (jheffJ * isheffI + jheffI * isheffJ) * 0.5;
           const double ijvJI = (jheffJ * isheffI - jheffI * isheffJ) * 0.5;
           if (ijhJI == 0.0 && (targetJ == targetI || ijvJI == 0.0)) continue;
-          const auto& r0 = obj.rdm0all_->at(istate, jst);
-          const auto& r1 = obj.rdm1all_->at(istate, jst);
-          const auto& r2 = obj.rdm2all_->at(istate, jst);
-          const auto& r3 = obj.rdm3all_->at(istate, jst);
+          const Tensor* r0 = obj.rdm0all_->at(istate, jst).get();
+          const Tensor* r1 = obj.rdm1all_->at(istate, jst).get();
+          const Tensor* r2 = obj.rdm2all_->at(istate, jst).get();
+          const Tensor* r3 = obj.rdm3all_->at(istate, jst).get();
           if (ijhJI != 0.0) {
-            any_offdiag = true;
-            mixed0->ax_plus_y(ijhJI, r0);
-            mixed1->ax_plus_y(ijhJI, r1);
-            mixed2->ax_plus_y(ijhJI, r2);
-            mixed3->ax_plus_y(ijhJI, r3);
+            t0_h.emplace_back(ijhJI, r0);
+            t1_h.emplace_back(ijhJI, r1);
+            t2_h.emplace_back(ijhJI, r2);
+            t3_h.emplace_back(ijhJI, r3);
           }
           if (targetJ != targetI && ijvJI != 0.0) {
-            any_voffdiag = true;
-            vmixed0->ax_plus_y(ijvJI, r0);
-            vmixed1->ax_plus_y(ijvJI, r1);
-            vmixed2->ax_plus_y(ijvJI, r2);
-            vmixed3->ax_plus_y(ijvJI, r3);
+            t0_v.emplace_back(ijvJI, r0);
+            t1_v.emplace_back(ijvJI, r1);
+            t2_v.emplace_back(ijvJI, r2);
+            t3_v.emplace_back(ijvJI, r3);
           }
         }
         obj.l2 = obj.t2all_[istate]->at(istate);
-        if (any_offdiag) {
+        if (!t0_h.empty()) {
+          auto mixed0 = obj.rdm0all_->at(istate, istate)->clone();
+          auto mixed1 = obj.rdm1all_->at(istate, istate)->clone();
+          auto mixed2 = obj.rdm2all_->at(istate, istate)->clone();
+          auto mixed3 = obj.rdm3all_->at(istate, istate)->clone();
+          fuse_linear_comb_local(*mixed0, t0_h);
+          fuse_linear_comb_local(*mixed1, t1_h);
+          fuse_linear_comb_local(*mixed2, t2_h);
+          fuse_linear_comb_local(*mixed3, t3_h);
           obj.rdm0_ = mixed0;
           obj.rdm1_ = mixed1;
           obj.rdm2_ = mixed2;
@@ -636,7 +1217,15 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
               queue2->next_compute();
           }
         }
-        if (any_voffdiag) {
+        if (!t0_v.empty()) {
+          auto vmixed0 = obj.rdm0all_->at(istate, istate)->clone();
+          auto vmixed1 = obj.rdm1all_->at(istate, istate)->clone();
+          auto vmixed2 = obj.rdm2all_->at(istate, istate)->clone();
+          auto vmixed3 = obj.rdm3all_->at(istate, istate)->clone();
+          fuse_linear_comb_local(*vmixed0, t0_v);
+          fuse_linear_comb_local(*vmixed1, t1_v);
+          fuse_linear_comb_local(*vmixed2, t2_v);
+          fuse_linear_comb_local(*vmixed3, t3_v);
           obj.rdm0_ = vmixed0;
           obj.rdm1_ = vmixed1;
           obj.rdm2_ = vmixed2;
@@ -656,8 +1245,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
       const auto& t_diag = obj.t2all_[istate]->at(istate);
       shared_ptr<Tensor> l2_work;
       if (obj.info_->orthogonal_basis() && w_s != 0.0) {
-        l2_work = l_diag->copy();
-        l2_work->ax_plus_y(w_s, t_diag);
+        l2_work = make_linear_comb_local(l_diag, w_s, t_diag);
       } else {
         l2_work = l_diag;
       }
@@ -675,10 +1263,9 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
       // Reuse l2_work in-place when orthogonal_basis() && w_s != 0 to avoid a second full copy.
       if (obj.info_->orthogonal_basis()) {
         if (w_s != 0.0)
-          l2_work->ax_plus_y(w_s, t_diag);
+          ax_plus_y_local(*l2_work, w_s, *t_diag);
       } else if (w_s != 0.0) {
-        l2_work = l_diag->copy();
-        l2_work->ax_plus_y(w_s, t_diag);
+        l2_work = make_linear_comb_local(l_diag, w_s, t_diag);
       }
       obj.l2 = l2_work;
       {
@@ -875,25 +1462,28 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
   // because of the convention...
   den1_->scale(0.5);
   if (need_den2)
-    Den1_->scale(0.5);
+    scale_local(*Den1_, 0.5);
   timer.tick_print("Correlated density matrix evaluation");
 
+  ScopedFactoredDeci factored_deci_guard;
   if (!nocider && info_->nact()) {
     struct CachedDeci {
       shared_ptr<Tensor> d0, d1, d2, d3, d4;
     };
-    auto init_deci_worker = [&](MSCASPT2& worker) {
+    auto init_deci_worker = [&](MSCASPT2& worker, const bool need_cit) {
       if (info_->nact() && den0ci) {
         worker.den0ci  = den0ci->clone();
         worker.den1ci  = den1ci->clone();
         worker.den2ci  = den2ci->clone();
         worker.den3ci  = den3ci->clone();
         worker.den4ci  = den4ci->clone();
-        worker.den0cit = den0cit->clone();
-        worker.den1cit = den1cit->clone();
-        worker.den2cit = den2cit->clone();
-        worker.den3cit = den3cit->clone();
-        worker.den4cit = den4cit->clone();
+        if (need_cit) {
+          worker.den0cit = den0cit->clone();
+          worker.den1cit = den1cit->clone();
+          worker.den2cit = den2cit->clone();
+          worker.den3cit = den3cit->clone();
+          worker.den4cit = den4cit->clone();
+        }
       }
     };
 
@@ -914,14 +1504,33 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         ::bagel::smith_opt::multitensor_vec_windows_are_local(t2all_) &&
         ::bagel::smith_opt::multitensor_vec_windows_are_local(lall_);
 
+    const size_t nact = info_->nact();
+    const size_t n2 = nact * nact, n4 = n2 * n2, n6 = n4 * n2;
+    const size_t one_d3_bytes = (1 + n2 + n4 + n6) * sizeof(double);
+    constexpr size_t max_cache_bytes = 512ull * 1024ull * 1024ull;
+
+    // Exact Hermitian-adjoint reduction for SS-SR:
+    //   deci4q(X) == A(deci3q(X))
+    //   Q(L + 2*a*T, T) + Q(T, L) == Q(L + a*T, T) + A(Q(L + a*T, T))
+    // cuts deci SMITH queues by 2.0x; factored O(N) handoff eliminates all N(N-1)
+    // off-diagonal den0..4ciall RMA tensors and cuts CI_contr FLOPs by 2.7x-4.0x.
+    const bool use_deci_adjoint =
+        batch_queues && info_->sssr() && (mpi__->size() == 1) && deci_windows_local;
+    const bool use_factored_sssr =
+        use_deci_adjoint && (nstates >= 2) &&
+        (static_cast<size_t>(nstates) * (2ull * one_d3_bytes + n6 * sizeof(double)) <= max_cache_bytes * 2ull);
+
     const bool can_deci_par =
         ::bagel::smith_opt::can_parallel_smith_states(opt_cfg, deci_windows_local, nstates) &&
         info_->sssr();
     const size_t t2_bytes = (t2all_.empty() || !t2all_[0]->at(0)) ? 0 : t2all_[0]->at(0)->size_alloc() * sizeof(double);
     const size_t den4_bytes = den4ci ? den4ci->size_alloc() * sizeof(double) : 0;
-    const size_t deci_worker_bytes = std::max<size_t>(64ull * 1024 * 1024, 3 * t2_bytes + 12 * den4_bytes);
-    const size_t deci_extra_reserved =
-        static_cast<size_t>(nstates) * static_cast<size_t>(nstates) * 3 * den4_bytes;
+    const size_t deci_worker_bytes = use_deci_adjoint
+        ? std::max<size_t>(64ull * 1024 * 1024, 2 * t2_bytes + 8 * den4_bytes)
+        : std::max<size_t>(64ull * 1024 * 1024, 3 * t2_bytes + 12 * den4_bytes);
+    const size_t deci_extra_reserved = use_factored_sssr
+        ? (static_cast<size_t>(nstates) * 3 * den4_bytes)
+        : (static_cast<size_t>(nstates) * static_cast<size_t>(nstates) * 3 * den4_bytes);
     const size_t deci_budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
         opt_cfg, ::bagel::smith_opt::StateMemoryPhase::Deci, deci_worker_bytes, deci_extra_reserved);
     const auto deci_sched = can_deci_par
@@ -936,102 +1545,287 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         throw std::runtime_error("state_check failed: f1_/v2_ not local_rma before deci state-parallel");
     }
 
-    // Cross-target host-memory cache for deci3(T_k) & deci4(T_k) (pure std::vector<double>, zero RMAWindow).
-    // Depends strictly on converged T_k and MO integrals, never on target Lambda or Heff.
-    shared_ptr<const DeciTCachePayload> cached_t;
-    vector<HostDeci> deci3_local_host;
-    const vector<HostDeci>* deci3_host_ptr = nullptr;
-    const vector<HostDeci>* deci4_host_ptr = nullptr;
-    if (batch_queues) {
-      const std::array<size_t, 5> den_sizes = {{
-          den0ci->storage_window().localsize(),
-          den1ci->storage_window().localsize(),
-          den2ci->storage_window().localsize(),
-          den3ci->storage_window().localsize(),
-          den4ci->storage_window().localsize()
-      }};
-      size_t one_state_bytes = 0;
-      for (size_t sz : den_sizes) one_state_bytes += sz * sizeof(double);
-      constexpr size_t max_cache_bytes = 512ull * 1024ull * 1024ull;
-      const bool can_cross_target_cache =
-          (mpi__->size() == 1) && info_->sssr() &&
-          (2ull * static_cast<size_t>(nstates) * one_state_bytes <= max_cache_bytes);
-
+    if (use_deci_adjoint) {
+      const bool can_cross_target_cache = (static_cast<size_t>(nstates) * one_d3_bytes <= max_cache_bytes);
+      shared_ptr<const DeciTCachePayload> cached_t;
       if (can_cross_target_cache)
-        cached_t = DeciTCache::instance().lookup(info_, v2_, h1_, f1_, t2all_, nstates, den_sizes);
+        cached_t = DeciTCache::instance().lookup(info_, v2_, h1_, f1_, t2all_, nstates, nact);
+
+      shared_ptr<vector<FlatDeci3>> built_d3;
+      const vector<FlatDeci3>* cached_d3_ptr = nullptr;
+      if (cached_t) {
+        cached_d3_ptr = cached_t->deci3_rdm.get();
+      } else {
+        built_d3 = make_shared<vector<FlatDeci3>>(nstates);
+      }
+
+      auto factored = make_shared<FactoredSSSRDeci>();
+      factored->nstates = nstates;
+      factored->nact = nact;
+      factored->targetJ = targetJ;
+      factored->targetI = targetI;
+      factored->c_nm.resize(static_cast<size_t>(nstates) * static_cast<size_t>(nstates));
+      factored->h_J.resize(nstates);
+      factored->h_I.resize(nstates);
+      for (int m = 0; m < nstates; ++m) {
+        factored->h_J[m] = (*heff_)(m, targetJ);
+        factored->h_I[m] = (*heff_)(m, targetI);
+      }
+      for (int n = 0; n < nstates; ++n)
+        for (int m = 0; m < nstates; ++m)
+          factored->c_nm[static_cast<size_t>(n) * nstates + m] =
+              0.5 * (factored->h_J[n] * factored->h_I[m] + factored->h_I[n] * factored->h_J[m]);
+      factored->info_key = info_;
+      factored->v2_key = v2_;
+      factored->h1_key = h1_;
+      factored->f1_key = f1_;
+      factored->t2_keys.resize(nstates);
+      for (int k = 0; k < nstates; ++k) factored->t2_keys[k] = t2all_[k]->at(k);
+      factored->delta_d0.assign(nstates, 0.0);
+      factored->delta_d1.resize(nstates);
+      factored->delta_d2.resize(nstates);
+      factored->delta_d3.resize(nstates);
+      factored->delta_d4.resize(nstates);
+
+      const double den4factor = 1.0 / static_cast<double>(active_.nblock() * active_.nblock());
+
+      // Single fused per-state worker: computes deci3(T_m) on cache miss AND diagonal Delta_m
+      // with exact Hermitian-adjoint symmetry (2.0x fewer SMITH queues).
+      auto eval_sssr_state = [&](MSCASPT2& obj, const int m) {
+        const auto& t_diag = obj.t2all_[m]->at(m);
+        const auto& l_diag = obj.lall_[m]->at(m);
+        const FlatDeci3* d3_m_ptr = nullptr;
+        if (cached_d3_ptr) {
+          d3_m_ptr = &(*cached_d3_ptr)[m];
+        } else {
+          obj.l2 = t_diag;
+          auto dec3 = obj.make_deci3q(/*zero=*/true);
+          while (!dec3->done())
+            dec3->next_compute();
+          (*built_d3)[m] = capture_flat_deci3_local(*obj.den0ci, *obj.den1ci, *obj.den2ci, *obj.den3ci, nact);
+          d3_m_ptr = &(*built_d3)[m];
+        }
+
+        double d0 = 0.0;
+        vector<double> d1(n2, 0.0), d2(n4, 0.0), d3(n6, 0.0), d4(n6, 0.0);
+        const double mmhJI = factored->h_J[m] * factored->h_I[m];
+
+        // When not factoring off-diagonals (e.g., nstates == 1), fold the (m, m) c_mm*(D3+D4) directly.
+        if (!use_factored_sssr && mmhJI != 0.0)
+          add_sym_flat_d3(mmhJI, *d3_m_ptr, nact, d0, d1, d2, d3);
+        if (obj.info_->orthogonal_basis() && mmhJI != 0.0)
+          add_sym_flat_d3(mmhJI, *d3_m_ptr, nact, d0, d1, d2, d3);
+
+        // Real-shift extra term (only when !shift_imag)
+        if (!obj.info_->shift_imag() && mmhJI != 0.0) {
+          obj.e0_ = 2.0 * obj.info_->shift();
+          obj.l2 = t_diag;
+          obj.t2 = t_diag;
+          auto dec2 = obj.make_deci2q(/*zero=*/true);
+          while (!dec2->done())
+            dec2->next_compute();
+          d0 += mmhJI * unpack_rank0_local(*obj.den0ci);
+          vector<double> r1, r2, r3;
+          unpack_rank2_local(*obj.den1ci, nact, r1);
+          unpack_rank4_local(*obj.den2ci, nact, r2);
+          unpack_rank6_local(*obj.den3ci, nact, r3);
+          add_scaled_flat_vec(d1, mmhJI, r1);
+          add_scaled_flat_vec(d2, mmhJI, r2);
+          add_scaled_flat_vec(d3, mmhJI, r3);
+        }
+
+        const bool l_is_zero = (l_diag->norm() == 0.0);
+        obj.e0_ = obj.info_->shift_imag() ? obj.e0all_[m] : (obj.e0all_[m] - obj.info_->shift());
+        if (!l_is_zero) {
+          // Single-pass Hermitian-adjoint accumulation:
+          //   Z = deci3q(L_m) + deciq(L_m + a*T_m, T_m) + deci2q(L_m + a*T_m, T_m)
+          //   Z + A(Z) == [deci3q(L_m) + deci4q(L_m)] + [Q(L_m + 2*a*T_m, T_m) + Q(T_m, L_m)]
+          obj.l2 = l_diag;
+          auto dec = obj.make_deci3q(/*zero=*/true);
+          while (!dec->done())
+            dec->next_compute();
+          shared_ptr<Tensor> l_half = (obj.info_->orthogonal_basis() && mmhJI != 0.0)
+              ? make_linear_comb_local(l_diag, mmhJI, t_diag)
+              : l_diag;
+          obj.l2 = l_half;
+          obj.t2 = t_diag;
+          dec = obj.make_deciq(/*zero=*/false);
+          while (!dec->done())
+            dec->next_compute();
+          dec = obj.make_deci2q(/*zero=*/false);
+          while (!dec->done())
+            dec->next_compute();
+          l_half.reset();
+          obj.l2.reset();
+          obj.t2.reset();
+
+          double z0 = unpack_rank0_local(*obj.den0ci);
+          vector<double> z1, z2, z3, z4;
+          unpack_rank2_local(*obj.den1ci, nact, z1);
+          unpack_rank4_local(*obj.den2ci, nact, z2);
+          unpack_rank6_local(*obj.den3ci, nact, z3);
+          unpack_rank6_local(*obj.den4ci, nact, z4);
+          symmetrize_adjoint_flat_inplace(z0, z1, z2, z3, z4, nact);
+          d0 += z0;
+          add_scaled_flat_vec(d1, 1.0, z1);
+          add_scaled_flat_vec(d2, 1.0, z2);
+          add_scaled_flat_vec(d3, 1.0, z3);
+          add_scaled_flat_vec(d4, den4factor, z4);
+        } else if (obj.info_->orthogonal_basis() && mmhJI != 0.0) {
+          // Zero-copy scaling for Q(2*mmhJI*T_m, T_m) == (2*mmhJI) * Q(T_m, T_m)
+          obj.l2 = t_diag;
+          obj.t2 = t_diag;
+          auto dec = obj.make_deciq(/*zero=*/true);
+          while (!dec->done())
+            dec->next_compute();
+          dec = obj.make_deci2q(/*zero=*/false);
+          while (!dec->done())
+            dec->next_compute();
+          obj.l2.reset();
+          obj.t2.reset();
+
+          const double sc = 2.0 * mmhJI;
+          d0 += sc * unpack_rank0_local(*obj.den0ci);
+          vector<double> z1, z2, z3, z4;
+          unpack_rank2_local(*obj.den1ci, nact, z1);
+          unpack_rank4_local(*obj.den2ci, nact, z2);
+          unpack_rank6_local(*obj.den3ci, nact, z3);
+          unpack_rank6_local(*obj.den4ci, nact, z4);
+          add_scaled_flat_vec(d1, sc, z1);
+          add_scaled_flat_vec(d2, sc, z2);
+          add_scaled_flat_vec(d3, sc, z3);
+          add_scaled_flat_vec(d4, sc * den4factor, z4);
+        }
+
+        factored->delta_d0[m] = d0;
+        factored->delta_d1[m] = std::move(d1);
+        factored->delta_d2[m] = std::move(d2);
+        factored->delta_d3[m] = std::move(d3);
+        factored->delta_d4[m] = std::move(d4);
+      };
+
+      if (deci_sched.outer_teams > 1) {
+        ::bagel::thread_budget::ScopedNestedBudget nested(deci_sched.outer_teams, deci_sched.inner_threads);
+        ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+        #pragma omp parallel num_threads(deci_sched.outer_teams) proc_bind(spread)
+#endif
+        {
+          ::bagel::thread_budget::ScopedWorkerBudget wb(deci_sched.inner_threads);
+          unique_ptr<MSCASPT2> worker;
+          exc.run([&]() {
+            worker.reset(new MSCASPT2(*this, StateWorkerTag{}));
+            init_deci_worker(*worker, /*need_cit=*/false);
+          });
+#ifdef _OPENMP
+          #pragma omp for schedule(dynamic, 1)
+#endif
+          for (int m = 0; m < nstates; ++m) {
+            if (exc.has_exception() || !worker) continue;
+            exc.run([&]() { eval_sssr_state(*worker, m); });
+          }
+        }
+        exc.rethrow_if_any();
+      } else {
+        for (int m = 0; m < nstates; ++m)
+          eval_sssr_state(*this, m);
+      }
 
       if (cached_t) {
-        deci3_host_ptr = &cached_t->deci3;
-        deci4_host_ptr = &cached_t->deci4;
-        cout << "MSCASPT2_BATCH_DECI34 states=" << nstates << " cache=hit" << endl;
+        factored->deci3_rdm = cached_t->deci3_rdm;
       } else {
-        auto built_payload = can_cross_target_cache ? make_shared<DeciTCachePayload>() : nullptr;
-        vector<HostDeci>& d3_dst = built_payload ? built_payload->deci3 : deci3_local_host;
-        d3_dst.resize(nstates);
-        if (built_payload) built_payload->deci4.resize(nstates);
-
-        if (deci_sched.outer_teams > 1) {
-          ::bagel::thread_budget::ScopedNestedBudget nested(deci_sched.outer_teams, deci_sched.inner_threads);
-          ::bagel::thread_budget::ParallelExceptionSlot exc;
-#ifdef _OPENMP
-          #pragma omp parallel num_threads(deci_sched.outer_teams) proc_bind(spread)
-#endif
-          {
-            ::bagel::thread_budget::ScopedWorkerBudget wb(deci_sched.inner_threads);
-            unique_ptr<MSCASPT2> worker;
-            exc.run([&]() {
-              worker.reset(new MSCASPT2(*this, StateWorkerTag{}));
-              init_deci_worker(*worker);
-            });
-#ifdef _OPENMP
-            #pragma omp for schedule(dynamic, 1)
-#endif
-            for (int k = 0; k < nstates; ++k) {
-              if (exc.has_exception() || !worker) continue;
-              exc.run([&]() {
-                worker->l2 = worker->t2all_[k]->at(k);
-                auto dec3 = worker->make_deci3q(/*zero=*/true);
-                while (!dec3->done())
-                  dec3->next_compute();
-                d3_dst[k] = capture_host_deci(*worker->den0ci, *worker->den1ci, *worker->den2ci,
-                                              *worker->den3ci, *worker->den4ci);
-                if (built_payload) {
-                  auto dec4 = worker->make_deci4q(/*zero=*/true);
-                  while (!dec4->done())
-                    dec4->next_compute();
-                  built_payload->deci4[k] = capture_host_deci(*worker->den0ci, *worker->den1ci, *worker->den2ci,
-                                                              *worker->den3ci, *worker->den4ci);
-                }
-              });
-            }
-          }
-          exc.rethrow_if_any();
-        } else {
-          for (int k = 0; k < nstates; ++k) {
-            l2 = t2all_[k]->at(k);
-            auto dec3 = make_deci3q(/*zero=*/true);
-            while (!dec3->done())
-              dec3->next_compute();
-            d3_dst[k] = capture_host_deci(*den0ci, *den1ci, *den2ci, *den3ci, *den4ci);
-            if (built_payload) {
-              auto dec4 = make_deci4q(/*zero=*/true);
-              while (!dec4->done())
-                dec4->next_compute();
-              built_payload->deci4[k] = capture_host_deci(*den0ci, *den1ci, *den2ci, *den3ci, *den4ci);
-            }
-          }
+        if (can_cross_target_cache) {
+          auto built_payload = make_shared<DeciTCachePayload>();
+          built_payload->deci3_rdm = built_d3;
+          DeciTCache::instance().store(info_, v2_, h1_, f1_, t2all_, nstates, nact, built_payload);
         }
-        if (built_payload) {
-          DeciTCache::instance().store(info_, v2_, h1_, f1_, t2all_, nstates, den_sizes, built_payload);
-          cached_t = built_payload;
-          deci3_host_ptr = &cached_t->deci3;
-          deci4_host_ptr = &cached_t->deci4;
-          cout << "MSCASPT2_BATCH_DECI34 states=" << nstates << " cache=miss" << endl;
-        } else {
-          deci3_host_ptr = &deci3_local_host;
-          cout << "MSCASPT2_BATCH_DECI34 states=" << nstates << " cache=bypass" << endl;
+        factored->deci3_rdm = built_d3;
+      }
+
+      if (use_factored_sssr) {
+        factored_deci_guard.attach(this, factored);
+      } else {
+        // Pack full (nst, mst) den0..4ciall directly (e.g., nstates == 1 or huge nact bypass).
+        const auto& d3_all = *factored->deci3_rdm;
+        const size_t p = n2;
+        vector<size_t> swap1(p);
+        for (size_t q = 0; q < nact; ++q)
+          for (size_t r = 0; r < nact; ++r)
+            swap1[r + nact * q] = q + nact * r;
+        for (int m = 0; m < nstates; ++m) {
+          for (int n = 0; n < nstates; ++n) {
+            auto t0 = den0cit->clone();
+            auto t1 = den1cit->clone();
+            auto t2 = den2cit->clone();
+            auto t3 = den3cit->clone();
+            auto t4 = den4cit->clone();
+            if (n == m) {
+              pack_flat_to_tensor_local(factored->delta_d0[m], factored->delta_d1[m], factored->delta_d2[m],
+                                        factored->delta_d3[m], factored->delta_d4[m], nact, *t0, *t1, *t2, *t3, *t4);
+            } else {
+              const double c = factored->c_nm[static_cast<size_t>(n) * nstates + m];
+              double od0 = c * (d3_all[n].d0 + d3_all[m].d0);
+              vector<double> od1(n2, 0.0), od2(n4, 0.0), od3(n6, 0.0), od4(n6, 0.0);
+              if (c != 0.0) {
+                for (size_t a = 0; a < p; ++a)
+                  od1[a] = c * (d3_all[n].d1[a] + d3_all[m].d1[swap1[a]]);
+                for (size_t b = 0; b < p; ++b) {
+                  const size_t sb = swap1[b];
+                  for (size_t a = 0; a < p; ++a)
+                    od2[a + p * b] = c * (d3_all[n].d2[a + p * b] + d3_all[m].d2[swap1[a] + p * sb]);
+                }
+                const int nth = ::bagel::thread_budget::worker_threads();
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && n6 >= 16384)
+#endif
+                for (size_t c3 = 0; c3 < p; ++c3) {
+                  const size_t sc3 = swap1[c3];
+                  for (size_t b3 = 0; b3 < p; ++b3) {
+                    const size_t sb3 = swap1[b3];
+                    const double* const s1 = d3_all[n].d3.data() + p * (b3 + p * c3);
+                    const double* const s2 = d3_all[m].d3.data() + p * (sb3 + p * sc3);
+                    double* const dst = od3.data() + p * (b3 + p * c3);
+                    for (size_t a3 = 0; a3 < p; ++a3)
+                      dst[a3] = c * (s1[a3] + s2[swap1[a3]]);
+                  }
+                }
+              }
+              pack_flat_to_tensor_local(od0, od1, od2, od3, od4, nact, *t0, *t1, *t2, *t3, *t4);
+            }
+            den0ciall->emplace(n, m, std::move(t0));
+            den1ciall->emplace(n, m, std::move(t1));
+            den2ciall->emplace(n, m, std::move(t2));
+            den3ciall->emplace(n, m, std::move(t3));
+            den4ciall->emplace(n, m, std::move(t4));
+          }
         }
       }
+
+      cout << "MSCASPT2_BATCH_DECI34 states=" << nstates
+           << " cache=" << (cached_t ? "hit" : (can_cross_target_cache ? "miss" : "bypass"))
+           << " adjoint=1 factored=" << (use_factored_sssr ? 1 : 0) << endl;
+      stringstream ss;
+      if (deci_sched.outer_teams > 1) {
+        ss << "CI derivative evaluation   (state-parallel " << deci_sched.outer_teams
+           << "x" << deci_sched.inner_threads << ", " << nstates << " states)";
+      } else {
+        ss << "CI derivative evaluation   (" << setw(2) << nstates << " /" << setw(2) << nstates << ")";
+      }
+      timer.tick_print(ss.str());
+    } else {
+    // Non-local / MS-MR / batch_queues=false fallback (unchanged exact reference path).
+    vector<HostDeci> deci3_local_host;
+    const vector<HostDeci>* deci3_host_ptr = nullptr;
+    if (batch_queues) {
+      deci3_local_host.resize(nstates);
+      for (int k = 0; k < nstates; ++k) {
+        l2 = t2all_[k]->at(k);
+        auto dec3 = make_deci3q(/*zero=*/true);
+        while (!dec3->done())
+          dec3->next_compute();
+        deci3_local_host[k] = capture_host_deci(*den0ci, *den1ci, *den2ci, *den3ci, *den4ci);
+      }
+      deci3_host_ptr = &deci3_local_host;
     }
 
     auto eval_mst = [&](MSCASPT2& obj, const int mst, vector<CachedDeci>& row_out) {
@@ -1039,18 +1833,12 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
       const double mheffI = (*obj.heff_)(mst, targetI);
       shared_ptr<Queue> dec;
       HostDeci deci4_mst_local;
-      const HostDeci* deci4_mst_ptr = nullptr;
       if (batch_queues) {
-        if (deci4_host_ptr) {
-          deci4_mst_ptr = &(*deci4_host_ptr)[mst];
-        } else {
-          obj.l2 = obj.t2all_[mst]->at(mst);
-          auto dec4 = obj.make_deci4q(/*zero=*/true);
-          while (!dec4->done())
-            dec4->next_compute();
-          deci4_mst_local = capture_host_deci(*obj.den0ci, *obj.den1ci, *obj.den2ci, *obj.den3ci, *obj.den4ci);
-          deci4_mst_ptr = &deci4_mst_local;
-        }
+        obj.l2 = obj.t2all_[mst]->at(mst);
+        auto dec4 = obj.make_deci4q(/*zero=*/true);
+        while (!dec4->done())
+          dec4->next_compute();
+        deci4_mst_local = capture_host_deci(*obj.den0ci, *obj.den1ci, *obj.den2ci, *obj.den3ci, *obj.den4ci);
       }
 
       row_out.resize(nstates);
@@ -1081,7 +1869,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
 
           if (!obj.info_->sssr() || mst == lst) {
             if (batch_queues) {
-              add_host_deci_to(lnhJI, *deci4_mst_ptr,
+              add_host_deci_to(lnhJI, deci4_mst_local,
                                *obj.den0cit, *obj.den1cit, *obj.den2cit, *obj.den3cit, *obj.den4cit);
             } else {
               obj.l2 = obj.t2all_[lst]->at(mst);
@@ -1110,7 +1898,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
             if (obj.info_->orthogonal_basis()) {
               add_host_deci_to(mmhJI, (*deci3_host_ptr)[mst],
                                *obj.den0cit, *obj.den1cit, *obj.den2cit, *obj.den3cit, *obj.den4cit);
-              add_host_deci_to(mmhJI, *deci4_mst_ptr,
+              add_host_deci_to(mmhJI, deci4_mst_local,
                                *obj.den0cit, *obj.den1cit, *obj.den2cit, *obj.den3cit, *obj.den4cit);
             }
             if (l_is_zero) {
@@ -1217,7 +2005,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         unique_ptr<MSCASPT2> worker;
         exc.run([&]() {
           worker.reset(new MSCASPT2(*this, StateWorkerTag{}));
-          init_deci_worker(*worker);
+          init_deci_worker(*worker, /*need_cit=*/true);
         });
 #ifdef _OPENMP
         #pragma omp for schedule(dynamic, 1)
@@ -1255,6 +2043,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         stringstream ss; ss << "CI derivative evaluation   (" << setw(2) << mst+1 << " /" << setw(2) << nstates << ")";
         timer.tick_print(ss.str());
       }
+    }
     }
   }
 
