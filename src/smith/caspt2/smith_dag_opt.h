@@ -108,17 +108,26 @@ inline std::shared_ptr<const DiagFockCacheEntry> inspect_diag_fock(
   check_space(closed, max_off_closed);
   check_space(virt, max_off_virt);
   const double max_offdiag = std::max(max_off_closed, max_off_virt);
-  double tol = std::max(1.0e-11, 1.0e-12 * max_diag);
+  // Canonical closed/virt Fock diagonalization in large diffuse basis sets (e.g. aug-cc-pVDZ
+  // with cond(S) ~ 1e5-1e6) leaves O(1e-10 * max_diag) numerical off-diagonal rounding noise.
+  // Scale default tolerance relative to max(1.0, max_diag) and verify Frobenius norm so
+  // genuinely non-canonical Fock blocks still strictly fall back.
+  const double base_scale = std::max(1.0, max_diag);
+  const double frob_norm = std::sqrt(frob_sq);
+  const double n_orb_scale = std::sqrt(static_cast<double>(std::max<int>(1, closed.size() + virt.size())));
+  double tol = 1.0e-10 * base_scale;
+  double frob_tol = 1.0e-8 * base_scale * n_orb_scale;
   if (smith_opt::active_config().diag_fock_tol > 0.0) {
     tol = smith_opt::active_config().diag_fock_tol;
+    frob_tol = std::max(tol, tol * n_orb_scale * 100.0);
   }
   entry->max_offdiag_closed = max_off_closed;
   entry->max_offdiag_virt = max_off_virt;
   entry->max_offdiag = max_offdiag;
-  entry->offdiag_frobenius = std::sqrt(frob_sq);
+  entry->offdiag_frobenius = frob_norm;
   entry->max_diag = max_diag;
   entry->tol = tol;
-  entry->is_diagonal = all_finite && (max_offdiag <= tol);
+  entry->is_diagonal = all_finite && (max_offdiag <= tol) && (frob_norm <= frob_tol);
   if (!entry->is_diagonal) {
     static std::once_flag warned;
     std::call_once(warned, [&]() {

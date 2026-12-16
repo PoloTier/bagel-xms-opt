@@ -166,9 +166,10 @@ inline void register_active_locked(PoolState& s,
   if (!reused) ++s.allocations;
   s.summary_printed = false;
   if (s.allocations + s.pool_hits == 1) {
-    std::fprintf(stderr, "BAGEL_RMA_SCRATCH active minimum_bytes=%zu directory=%s pool=%d pool_max_mb=%zu\n",
+    std::fprintf(stderr, "BAGEL_RMA_SCRATCH active minimum_bytes=%zu directory=%s pool=%d pool_max_mb=%zu pool_auto=%d\n",
                  cfg.rma_scratch_min_bytes, cfg.rma_scratch_dir.c_str(),
-                 cfg.rma_scratch_pool ? 1 : 0, cfg.rma_scratch_pool_max_mb);
+                 cfg.rma_scratch_pool ? 1 : 0, cfg.rma_scratch_pool_max_mb,
+                 cfg.rma_scratch_pool_max_mb_set ? 0 : 1);
     std::fflush(stderr);
   }
 }
@@ -301,6 +302,18 @@ inline bool try_allocate(const size_t bytes, void*& base_out) {
                              cfg.rma_scratch_dir + ": " + std::strerror(errno));
   int err = 0;
   do { err = posix_fallocate(fd.fd, 0, static_cast<off_t>(bytes)); } while (err == EINTR);
+  if (err == ENOSPC && pool_on) {
+    // Reclaim all idle pooled unlinked files and retry once before failing on ENOSPC.
+    detail::BlockNode* drained = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(s.mutex);
+      drained = detail::detach_tail_for_limit_locked(s, 0);
+    }
+    if (drained) {
+      detail::munmap_detached_list(s, drained);
+      do { err = posix_fallocate(fd.fd, 0, static_cast<off_t>(bytes)); } while (err == EINTR);
+    }
+  }
   if (err)
     throw std::runtime_error(std::string("BAGEL_RMA_SCRATCH: posix_fallocate failed: ") + std::strerror(err));
   void* mapped = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd.fd, 0);
