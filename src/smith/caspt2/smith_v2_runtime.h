@@ -2265,6 +2265,14 @@ inline void run_linear_tile_into_buf(
 
 inline void run_linear_step(ExecState& st, const LinearSpec& ls) {
   if (should_skip_aibj_output(st, ls.target_slot, ls.out_rank, ls.out_spaces)) return;
+  bool any_active_term = false;
+  for (int i = 0; i < ls.n_terms; ++i) {
+    if (guard_active(ls.terms[i].guard, st.diagonal, st.has_weight)) {
+      any_active_term = true;
+      break;
+    }
+  }
+  if (!any_active_term) return;
   if (ls.out_rank == 0) {
     run_linear_tile_into_buf(st, ls, nullptr, nullptr, true);
     return;
