@@ -52,6 +52,9 @@ using namespace bagel;
 using namespace bagel::SMITH;
 
 namespace {
+using Tensor = bagel::SMITH::MSCASPT2::Tensor;
+using MultiTensor = bagel::SMITH::MSCASPT2::MultiTensor;
+
 bool mscaspt2_batch_queues_enabled() {
   return ::bagel::smith_opt::active_config().batch_queues;
 }
