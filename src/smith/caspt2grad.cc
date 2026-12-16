@@ -23,6 +23,9 @@
 //
 
 #include <bagel_config.h>
+#include <limits>
+#include <mutex>
+#include <unordered_map>
 #include <src/ci/fci/native_csf/native_context.h>
 
 
@@ -38,10 +41,107 @@
 #include <src/prop/multipole.h>
 #include <src/prop/hyperfine.h>
 #include <src/prop/moprint.h>
+#include <src/util/f77.h>
 
 
 using namespace std;
 using namespace bagel;
+
+namespace bagel {
+namespace caspt2grad_cache {
+
+struct TargetCache {
+  std::mutex mu;
+  std::weak_ptr<const Matrix> coeff_key;
+  std::weak_ptr<const Reference> ref_key;
+  std::weak_ptr<const Geometry> geom_key;
+
+  // Cached reference-only Yrs quantities (single rank)
+  std::shared_ptr<const DFFullDist> full;         // halfj->compute_second_transform(coeff_)
+  std::shared_ptr<const DFFullDist> fullo;        // halfj->compute_second_transform(ocmat)
+  std::shared_ptr<const Matrix> hmo;              // coeff_^T * hcore * coeff_
+  std::shared_ptr<const Matrix> fock_d0sa_mo;     // coeff_^T * Fock(D0SA) * coeff_
+  std::shared_ptr<const Matrix> rdm1_occ;         // ref_->rdm1_mat()
+
+  // Cached reference-only GradInt / Effective-density quantities (single rank)
+  std::shared_ptr<const DFFullDist> qij;          // halfjj->compute_second_transform(ocoeff)
+  std::shared_ptr<const DFFullDist> qijd2;        // qij->apply_2rdm(rdm2_av, rdm1_av) or closed
+  std::shared_ptr<const Matrix> d0mo;             // d0occ^T * ocoeff
+  std::shared_ptr<const VectorB> cd0;             // df->compute_cd(d0ao)
+
+  // Per-target handoff from Y5 -> Effective densities
+  const DFFullDist* last_fullks_ptr = nullptr;
+  std::shared_ptr<const DFHalfDist> last_dfback;
+
+  // Shared Z-CASSCF context across targets (lifetime bound to halfj_)
+  std::shared_ptr<CPCASSCFSharedContext> z_ctx;
+};
+
+namespace {
+struct Registry {
+  std::mutex mu;
+  std::unordered_map<const DFHalfDist*, std::shared_ptr<TargetCache>> entries;
+};
+
+std::shared_ptr<Registry> get_registry() {
+  static auto reg = std::make_shared<Registry>();
+  return reg;
+}
+}  // namespace
+
+std::shared_ptr<TargetCache> find(const DFHalfDist* halfj_key) {
+  if (!halfj_key) return nullptr;
+  auto reg = get_registry();
+  std::lock_guard<std::mutex> lk(reg->mu);
+  auto it = reg->entries.find(halfj_key);
+  return (it != reg->entries.end()) ? it->second : nullptr;
+}
+
+}  // namespace caspt2grad_cache
+}  // namespace bagel
+
+namespace {
+
+shared_ptr<DFHalfDist> apply_J_half_fast_grad(const shared_ptr<const DFHalfDist>& in) {
+  if (mpi__->size() == 1 && in && in->block().size() == 1 && in->df() && in->df()->data2()) {
+    const auto& src = in->block(0);
+    const size_t naux = in->naux();
+    const size_t ncols = src->b1size() * src->b2size();
+    const auto data2 = in->df()->data2();
+    if (src->asize() == naux && src->astart() == 0 && data2->ndim() == naux && data2->mdim() == naux &&
+        naux <= static_cast<size_t>(numeric_limits<int>::max()) &&
+        ncols <= static_cast<size_t>(numeric_limits<int>::max())) {
+      auto out = make_shared<DFHalfDist>(in->df(), static_cast<int>(in->nocc()));
+      auto blk = make_shared<DFBlock>(src->adist_now(), src->adist_now(),
+                                      naux, src->b1size(), src->b2size(),
+                                      static_cast<int>(src->astart()), static_cast<int>(src->b1start()),
+                                      static_cast<int>(src->b2start()), src->averaged());
+      if (naux > 0 && ncols > 0) {
+        dgemm_("T", "N", static_cast<int>(naux), static_cast<int>(ncols), static_cast<int>(naux),
+               1.0, data2->data(), static_cast<int>(naux),
+               src->data(), static_cast<int>(naux),
+               0.0, blk->data(), static_cast<int>(naux));
+      }
+      out->add_block(blk);
+      return out;
+    }
+  }
+  return in->apply_J();
+}
+
+shared_ptr<Matrix> form_aux_2index_fast_grad(const shared_ptr<const ParallelDF>& a,
+                                             const shared_ptr<const ParallelDF>& b,
+                                             const double fac) {
+  if (mpi__->size() == 1 && a && b && a->block().size() == 1 && b->block().size() == 1 &&
+      a->block(0)->asize() == a->naux() && b->block(0)->asize() == b->naux() &&
+      a->block(0)->b1size() == b->block(0)->b1size() &&
+      a->block(0)->b2size() == b->block(0)->b2size()) {
+    return a->block(0)->form_aux_2index(b->block(0), fac);
+  }
+  return a->form_aux_2index(b, fac);
+}
+
+}  // namespace
 
 CASPT2Grad::CASPT2Grad(shared_ptr<const PTree> inp, shared_ptr<const Geometry> geom, shared_ptr<const Reference> ref)
   : Method(inp, geom, ref), opt_cfg_(smith_opt::parse_config(inp)) {
@@ -317,9 +417,29 @@ tuple<shared_ptr<const DFHalfDist>, shared_ptr<const DFHalfDist>, shared_ptr<con
   // target-independent (depends only on the reference orbitals), so build once and cache
   if (!half_) {
     const MatView ocoeff = coeff_->slice(0, ref_->nocc());
-    half_   = ref_->geom()->df()->compute_half_transform(ocoeff);
-    halfj_  = half_->apply_J();
-    halfjj_ = halfj_->apply_J();
+    half_ = ref_->geom()->df()->compute_half_transform(ocoeff);
+    auto raw_halfj = apply_J_half_fast_grad(half_);
+    halfjj_ = apply_J_half_fast_grad(raw_halfj);
+
+    // Pair a lifetime-bound TargetCache with halfj_ via a custom deleter so all
+    // cross-target caches (Yrs transforms, GradInt intermediates, Z-CASSCF shared
+    // context & recycled Krylov subspace) are freed immediately when CASPT2Grad dies.
+    auto reg = caspt2grad_cache::get_registry();
+    const DFHalfDist* raw_key = raw_halfj.get();
+    auto entry = make_shared<caspt2grad_cache::TargetCache>();
+    entry->z_ctx = CPCASSCF::create_shared_context();
+    shared_ptr<const DFHalfDist> wrapped(raw_key, [raw_halfj, reg, raw_key](const DFHalfDist*) mutable {
+      {
+        std::lock_guard<std::mutex> lk(reg->mu);
+        reg->entries.erase(raw_key);
+      }
+      raw_halfj.reset();
+    });
+    {
+      std::lock_guard<std::mutex> lk(reg->mu);
+      reg->entries[raw_key] = std::move(entry);
+    }
+    halfj_ = std::move(wrapped);
   }
   return make_tuple(half_, halfj_, halfjj_);
 }
@@ -400,6 +520,7 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
   // compute Yrs (the reference DF half-transforms are target-independent and cached)
   shared_ptr<const DFHalfDist> half, halfj, halfjj;
   tie(half, halfj, halfjj) = task_->half_transforms();
+  shared_ptr<caspt2grad_cache::TargetCache> tcache = caspt2grad_cache::find(halfj.get());
   shared_ptr<Matrix> yrs;
   shared_ptr<const DFFullDist> fulld1; // (gamma| ir) D(ir,js)
   tie(yrs, fulld1) = task_->compute_Y(half, halfj, halfjj, /*nacme=*/(jobtitle=="nacme"));
@@ -442,9 +563,20 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
     civec->data(0)->element(0,0) = 1.0;
     civector = civec;
   }
+  shared_ptr<CPCASSCFSharedContext> z_ctx;
+  if (tcache) {
+    shared_ptr<const DFFullDist> fullo_seed;
+    {
+      lock_guard<mutex> lk(tcache->mu);
+      z_ctx = tcache->z_ctx;
+      fullo_seed = tcache->fullo;
+    }
+    if (z_ctx && fullo_seed)
+      CPCASSCF::seed_shared_fullb(z_ctx, halfj, coeff, fullo_seed);
+  }
   Timer ztimer;
   casopt::ScopedConfigGuard casopt_guard(task_->idata());
-  auto cp = make_shared<CPCASSCF>(grad, civector, halfj, ref, fci, ncore, task_->smith()->algo()->info()->shift_imag(), coeff);
+  auto cp = make_shared<CPCASSCF>(grad, civector, halfj, ref, fci, ncore, task_->smith()->algo()->info()->shift_imag(), coeff, halfjj, z_ctx);
   ztimer.tick_print("Z-CASSCF object construction");
   shared_ptr<const Matrix> zmat, xmat, smallz;
   shared_ptr<const Dvec> zvec;
@@ -507,7 +639,19 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
 
   // two-body part
   // first make occ-occ part (copy-and-paste from src/casscf/supercigrad.cc)
-  shared_ptr<const DFFullDist> qij  = halfjj->compute_second_transform(ocoeff);
+  shared_ptr<const DFFullDist> qij, qijd2;
+  if (tcache && mpi__->size() == 1) {
+    lock_guard<mutex> lk(tcache->mu);
+    qij = tcache->qij;
+    qijd2 = tcache->qijd2;
+  }
+  if (!qij) {
+    qij = halfjj->compute_second_transform(ocoeff);
+    if (tcache && mpi__->size() == 1) {
+      lock_guard<mutex> lk(tcache->mu);
+      tcache->qij = qij;
+    }
+  }
   shared_ptr<DFHalfDist> qri;
   {
     shared_ptr<const Matrix> ztrans = make_shared<Matrix>(*coeff * zmat->slice(0,nocc));
@@ -527,15 +671,27 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
       qijd->ax_plus_y(2.0, halfjj->compute_second_transform(ztrans)->apply_2rdm(*ref->rdm2_av(), *ref->rdm1_av(), nclosed, nact));
       qri = qijd->back_transform(ocoeff);
 
-      shared_ptr<const DFFullDist> qijd2 = qij->apply_2rdm(*ref->rdm2_av(), *ref->rdm1_av(), nclosed, nact);
+      if (!qijd2) {
+        qijd2 = qij->apply_2rdm(*ref->rdm2_av(), *ref->rdm1_av(), nclosed, nact);
+        if (tcache && mpi__->size() == 1) {
+          lock_guard<mutex> lk(tcache->mu);
+          tcache->qijd2 = qijd2;
+        }
+      }
       qri->ax_plus_y(2.0, qijd2->back_transform(ztrans));
 
     } else {
-      shared_ptr<DFFullDist> qijd = qij->apply_closed_2RDM();
+      if (!qijd2) {
+        qijd2 = qij->apply_closed_2RDM();
+        if (tcache && mpi__->size() == 1) {
+          lock_guard<mutex> lk(tcache->mu);
+          tcache->qijd2 = qijd2;
+        }
+      }
+      shared_ptr<DFFullDist> qijd = qijd2->copy();
       qijd->ax_plus_y(2.0, halfjj->compute_second_transform(ztrans)->apply_closed_2RDM());
       qri = qijd->back_transform(ocoeff);
 
-      shared_ptr<const DFFullDist> qijd2 = qij->apply_closed_2RDM();
       qri->ax_plus_y(2.0, qijd2->back_transform(ztrans));
     }
   }
@@ -552,21 +708,48 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
     hfcc.compute();
   }
 
-  // D1 part. 2.0 seems to come from the difference between smith and bagel (?)
-  qri->ax_plus_y(2.0, fulld1->apply_J()->back_transform(coeff));
+  // D1 part. Reuse dfback already computed in compute_Y Y5 when available!
+  {
+    shared_ptr<const DFHalfDist> dfback_d1;
+    if (tcache) {
+      lock_guard<mutex> lk(tcache->mu);
+      if (tcache->last_fullks_ptr == fulld1.get() && tcache->last_dfback) {
+        dfback_d1 = std::move(tcache->last_dfback);
+        tcache->last_fullks_ptr = nullptr;
+      }
+    }
+    if (!dfback_d1)
+      dfback_d1 = fulld1->apply_J()->back_transform(coeff);
+    qri->ax_plus_y(2.0, dfback_d1);
+  }
 
   // contributions from non-separable part
-  shared_ptr<Matrix> qq  = qri->form_aux_2index(halfjj, 1.0);
+  shared_ptr<Matrix> qq = form_aux_2index_fast_grad(qri, halfjj, 1.0);
 
   // separable part: see Gyorffy appendix
+  // Strictly linear in d1bas, so combine d1 + smallz into a single pass when smallz is present!
   vector<shared_ptr<const Matrix>> da;
   vector<shared_ptr<const VectorB>> ca;
 
   auto separable_pair = [&,this](shared_ptr<const Matrix> d0occ, shared_ptr<const Matrix> d1bas) {
-    shared_ptr<const Matrix> d0mo = make_shared<Matrix>(*d0occ ^ ocoeff);
-    shared_ptr<const Matrix> d0ao = make_shared<Matrix>(ocoeff * *d0mo);
-    shared_ptr<const Matrix> d1ao = make_shared<Matrix>(*coeff * *d1bas ^ *coeff);
-    shared_ptr<const VectorB> cd0 = geom_->df()->compute_cd(d0ao);
+    shared_ptr<const Matrix> d0mo;
+    shared_ptr<const VectorB> cd0;
+    if (tcache && mpi__->size() == 1 && nact > 0) {
+      lock_guard<mutex> lk(tcache->mu);
+      d0mo = tcache->d0mo;
+      cd0 = tcache->cd0;
+    }
+    if (!d0mo || !cd0) {
+      d0mo = make_shared<Matrix>(*d0occ ^ ocoeff);
+      shared_ptr<const Matrix> d0ao = make_shared<Matrix>(ocoeff * *d0mo);
+      cd0 = geom_->df()->compute_cd(d0ao);
+      if (tcache && mpi__->size() == 1 && nact > 0) {
+        lock_guard<mutex> lk(tcache->mu);
+        tcache->d0mo = d0mo;
+        tcache->cd0 = cd0;
+      }
+    }
+    shared_ptr<const Matrix> d1ao = make_shared<Matrix>((*coeff * *d1bas) ^ *coeff);
     shared_ptr<const VectorB> cd1 = geom_->df()->compute_cd(d1ao);
     ca.push_back(cd0);
     da.push_back(d1ao);
@@ -578,14 +761,13 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
     qri->add_direct_product(cd1, d0mo, 1.0);
 
     *qq += (*cd0 ^ *cd1) * 2.0;
-    *qq += *halfjj->form_aux_2index(sepd, -1.0);
+    *qq += *form_aux_2index_fast_grad(halfjj, sepd, -1.0);
     return make_tuple(cd0, d1ao);
   };
 
-  separable_pair(d0sa->get_submatrix(0,0,nocc,nocc), d1);
-
-  if (smallz)
-    separable_pair(d0sa->get_submatrix(0,0,nocc,nocc), smallz);
+  shared_ptr<const Matrix> d0occ = d0sa->get_submatrix(0, 0, nocc, nocc);
+  shared_ptr<const Matrix> d1_combined = smallz ? make_shared<Matrix>(*d1 + *smallz) : d1;
+  separable_pair(d0occ, d1_combined);
 
   // back transform the rest
   shared_ptr<DFDist> qrs = qri->back_transform(ocoeff);

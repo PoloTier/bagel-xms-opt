@@ -39,6 +39,9 @@ namespace bagel {
 
 struct ZKHContext;
 class NativeZAction;
+struct ZOrbitalCache;
+struct ZOrbitalWork;
+struct CPCASSCFSharedContext;
 
 struct ZTrialProfile {
   bool timed = false;
@@ -77,6 +80,11 @@ class CPCASSCF {
 
     // half transformed DF integrals (closed+act, J^-1/2 multiplied)
     std::shared_ptr<const DFHalfDist> halfj_;
+    // optional precomputed J^-1 half-transform (closed+act) and cross-target shared cache
+    std::shared_ptr<const DFHalfDist> halfjj_;
+    std::shared_ptr<CPCASSCFSharedContext> shared_ctx_;
+    mutable const ZOrbitalCache* active_zorb_cache_ = nullptr;
+    mutable ZOrbitalWork* active_zorb_work_ = nullptr;
     std::shared_ptr<const Qvec> qvec_;
     std::shared_ptr<const Matrix> fock_;
     std::shared_ptr<const Matrix> fockinact_;
@@ -109,10 +117,21 @@ class CPCASSCF {
                                          const ZResponseDensity* response) const;
     std::shared_ptr<Matrix> compute_amat_from_rdms(std::shared_ptr<RDM<1>> one, std::shared_ptr<RDM<2>> two) const;
     std::tuple<std::shared_ptr<Matrix>,std::shared_ptr<Matrix>,std::shared_ptr<Matrix>> compute_orb_denom_and_fock() const;
+    std::shared_ptr<Matrix> compute_gzcore_occ(const std::shared_ptr<const Matrix>& zcore,
+                                               const std::shared_ptr<const DFHalfDist>& halfjj) const;
 
   public:
     CPCASSCF(std::shared_ptr<const PairFile<Matrix, Dvec>> grad, std::shared_ptr<const Dvec> c, std::shared_ptr<const DFHalfDist> halfj,
-             std::shared_ptr<const Reference> g, std::shared_ptr<FCI_base> f, const int ncore = 0, const bool imag = false, std::shared_ptr<const Matrix> coeff = nullptr);
+             std::shared_ptr<const Reference> g, std::shared_ptr<FCI_base> f, const int ncore = 0, const bool imag = false,
+             std::shared_ptr<const Matrix> coeff = nullptr,
+             std::shared_ptr<const DFHalfDist> halfjj = nullptr,
+             std::shared_ptr<CPCASSCFSharedContext> shared_ctx = nullptr);
+
+    static std::shared_ptr<CPCASSCFSharedContext> create_shared_context();
+    static void seed_shared_fullb(const std::shared_ptr<CPCASSCFSharedContext>& ctx,
+                                  const std::shared_ptr<const DFHalfDist>& halfj,
+                                  const std::shared_ptr<const Matrix>& coeff,
+                                  const std::shared_ptr<const DFFullDist>& fullb);
 
     // tuple of Z, z, and X.
     std::tuple<std::shared_ptr<const Matrix>, std::shared_ptr<const Dvec>, std::shared_ptr<const Matrix>, std::shared_ptr<const Matrix>>
