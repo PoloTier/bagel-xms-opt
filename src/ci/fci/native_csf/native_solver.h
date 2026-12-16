@@ -39,8 +39,9 @@ inline std::vector<double> hamiltonian_diagonal(const csf_rdm4::Table& table, co
   const double* v=jop.mo2e_ptr();
   std::vector<double> result(rows);
   struct Link { size_t column, pair; double value; };
+  const int wt = ::bagel::thread_budget::worker_threads();
 #ifdef _OPENMP
-  #pragma omp parallel if (!omp_in_parallel() && rows>=1024)
+  #pragma omp parallel num_threads(wt) if (wt > 1 && rows>=1024)
 #endif
   {
     std::vector<Link> links;

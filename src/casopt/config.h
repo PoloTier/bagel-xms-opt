@@ -29,17 +29,22 @@ struct CasOptConfig {
   std::string hessian = "native";        // "native" | "df_projected" | "thc"
 
   // Macro optimizer model
-  std::string optimizer_model = "orbital_ah"; // "orbital_ah" | "so_sci_lbfgs" | "relaxed_ah" | "riemannian_lbfgs"
+  std::string optimizer_model = "orbital_ah"; // "auto" | "orbital_ah" | "so_sci_lbfgs" | "relaxed_ah" | "riemannian_lbfgs"
   bool adaptive_micro = false;
-  double micro_eta_min = 0.05;
-  double micro_eta_max = 0.50;
-  int micro_early_budget = 6;
+  double micro_eta_min = 0.02;
+  double micro_eta_max = 0.15;
+  int micro_early_budget = 8;
   double trust_radius = 0.4;
-  double trust_radius_max = 0.6;
+  double trust_radius_max = 0.8;
   double trust_accept = 0.10;
   int lbfgs_memory = 10;
   int ci_dense_limit = 1500;
+  int ci_csf_limit = 25000;
   double ci_gap_floor = 1.0e-6;
+  double ci_schur_grad_thresh = 1.0e-2;
+  double ci_krylov_rtol = 1.0e-5;
+  int ci_krylov_maxiter = 30;
+  int ci_krylov_recycle = 32;
   bool exact_final = true;
 
   // ISDF/THC micro-Hessian & Z-preconditioner settings
@@ -73,9 +78,11 @@ struct CasOptConfig {
   bool z_response_cache = false;
   bool z_kh_cache = false;
   bool z_allow_unconverged = false;
-  // Opt-in multi-root batched CSF sigma; default false keeps per-root working
+  // Opt-in multi-root flat batched CSF sigma; default false keeps per-root working
   // sets L3-resident while reusing csf_sigma::cached_operator(table).
   bool csf_sigma_batch = false;
+  // L3-resident team-parallel multi-root NativeCSF sigma (active when csf_sigma_batch=false).
+  bool csf_sigma_team = true;
 };
 
 inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idata) {
@@ -96,17 +103,22 @@ inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idat
 
   cfg.denominator = sub->get<std::string>("denominator", "exact_batched");
   cfg.hessian = sub->get<std::string>("hessian", "df_projected");
-  cfg.optimizer_model = sub->get<std::string>("optimizer_model", "orbital_ah");
-  cfg.adaptive_micro = sub->get<bool>("adaptive_micro", false);
-  cfg.micro_eta_min = sub->get<double>("micro_eta_min", 0.05);
-  cfg.micro_eta_max = sub->get<double>("micro_eta_max", 0.50);
-  cfg.micro_early_budget = std::max(1, sub->get<int>("micro_early_budget", 6));
+  cfg.optimizer_model = sub->get<std::string>("optimizer_model", "auto");
+  cfg.adaptive_micro = sub->get<bool>("adaptive_micro", true);
+  cfg.micro_eta_min = sub->get<double>("micro_eta_min", 0.02);
+  cfg.micro_eta_max = sub->get<double>("micro_eta_max", 0.15);
+  cfg.micro_early_budget = std::max(1, sub->get<int>("micro_early_budget", 8));
   cfg.trust_radius = sub->get<double>("trust_radius", 0.4);
-  cfg.trust_radius_max = sub->get<double>("trust_radius_max", 0.6);
+  cfg.trust_radius_max = sub->get<double>("trust_radius_max", 0.8);
   cfg.trust_accept = sub->get<double>("trust_accept", 0.10);
   cfg.lbfgs_memory = std::max(2, sub->get<int>("lbfgs_memory", 10));
   cfg.ci_dense_limit = std::max(16, sub->get<int>("ci_dense_limit", 1500));
+  cfg.ci_csf_limit = std::max(16, sub->get<int>("ci_csf_limit", 25000));
   cfg.ci_gap_floor = sub->get<double>("ci_gap_floor", 1.0e-6);
+  cfg.ci_schur_grad_thresh = sub->get<double>("ci_schur_grad_thresh", 1.0e-2);
+  cfg.ci_krylov_rtol = sub->get<double>("ci_krylov_rtol", 1.0e-5);
+  cfg.ci_krylov_maxiter = std::max(4, sub->get<int>("ci_krylov_maxiter", 30));
+  cfg.ci_krylov_recycle = std::max(0, sub->get<int>("ci_krylov_recycle", 32));
   cfg.exact_final = sub->get<bool>("exact_final", true);
 
   cfg.thc_rank = std::max(1, sub->get<int>("thc_rank", 5));
@@ -142,6 +154,7 @@ inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idat
   cfg.z_kh_cache = sub->get<bool>("z_kh_cache", true);
   cfg.z_allow_unconverged = sub->get<bool>("z_allow_unconverged", false);
   cfg.csf_sigma_batch = sub->get<bool>("csf_sigma_batch", false);
+  cfg.csf_sigma_team = sub->get<bool>("csf_sigma_team", true);
 
   // Strict enum validation
   if (cfg.df_store != "native" && cfg.df_store != "packed_whitened")
@@ -150,9 +163,13 @@ inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idat
     throw std::invalid_argument("casscf_opt.denominator invalid: " + cfg.denominator);
   if (cfg.hessian != "native" && cfg.hessian != "df_projected" && cfg.hessian != "thc")
     throw std::invalid_argument("casscf_opt.hessian invalid: " + cfg.hessian);
-  if (cfg.optimizer_model != "orbital_ah" && cfg.optimizer_model != "so_sci_lbfgs" &&
+  if (cfg.optimizer_model != "auto" && cfg.optimizer_model != "orbital_ah" && cfg.optimizer_model != "so_sci_lbfgs" &&
       cfg.optimizer_model != "relaxed_ah" && cfg.optimizer_model != "riemannian_lbfgs")
     throw std::invalid_argument("casscf_opt.optimizer_model invalid: " + cfg.optimizer_model);
+  if (!(cfg.ci_krylov_rtol > 0.0 && cfg.ci_krylov_rtol < 1.0))
+    throw std::invalid_argument("casscf_opt.ci_krylov_rtol must be in (0, 1)");
+  if (!(cfg.ci_schur_grad_thresh >= 0.0))
+    throw std::invalid_argument("casscf_opt.ci_schur_grad_thresh must be >= 0");
   if (cfg.optimizer_model == "riemannian_lbfgs")
     throw std::invalid_argument("casscf_opt.optimizer_model='riemannian_lbfgs' is not implemented");
   if (cfg.z_operator != "native" && cfg.z_operator != "df_cached")

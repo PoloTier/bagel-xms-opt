@@ -318,31 +318,39 @@ class TrustRegionAugHess {
     }
 };
 
-// Eisenstat-Walker adaptive micro-iteration stopping tolerance & early cap.
+// Basin-safe Eisenstat-Walker adaptive micro-iteration stopping tolerance & budget.
+// Never loosens the micro solve on macro 0, during large early steps (grad_rms >= 1e-3),
+// or when clamped on the trust-region boundary, preventing multi-state basin jumping
+// (e.g. Stilbene SA5) while eliminating wasted micro-iterations inside the converged basin.
 struct AdaptiveMicroControl {
   double prev_grad_norm = 0.0;
   bool has_prev = false;
 
   double compute_tol(const CasOptConfig& cfg, const double grad_norm, const double grad_rms,
                      const double base_thresh_micro, const double base_thresh_microstep,
-                     const double stepsize) const {
+                     const double stepsize, const double tr_radius = 1.0,
+                     const int miter = 10) const {
     const double native_tol = std::max(base_thresh_micro, stepsize * base_thresh_microstep);
     if (!cfg.adaptive_micro) return native_tol;
-    // Near the stationary point, seamlessly restore tight native tolerance for quadratic tail
-    if (grad_rms < 1.0e-4) return native_tol;
+    // Keep exact tight micro solve during basin selection (macro 0, large gradient,
+    // trust-region boundary steps, or first 3 Krylov steps) and in the quadratic endgame.
+    if (!has_prev || grad_rms >= 1.0e-3 || grad_rms < 1.0e-4) return native_tol;
+    if (stepsize >= 0.85 * tr_radius || miter < 3) return native_tol;
     double eta = cfg.micro_eta_max;
-    if (has_prev && prev_grad_norm > 1.0e-30) {
-      eta = 0.5 * std::sqrt(grad_norm / prev_grad_norm);
+    if (prev_grad_norm > 1.0e-30) {
+      eta = 0.25 * std::sqrt(grad_norm / prev_grad_norm);
       eta = std::max(cfg.micro_eta_min, std::min(cfg.micro_eta_max, eta));
     }
-    return std::max(native_tol, eta * grad_norm);
+    const double adapt_tol = std::min(1.0e-3, eta * grad_norm);
+    return std::max(native_tol, adapt_tol);
   }
 
   int compute_budget(const CasOptConfig& cfg, const double grad_rms,
                      const int max_micro_iter, const bool shrunk_recently) const {
-    if (!cfg.adaptive_micro || shrunk_recently || grad_rms < 1.0e-3)
+    // Only cap micro budget safely inside the moderate basin (never during macro 0 / basin selection).
+    if (!cfg.adaptive_micro || !has_prev || shrunk_recently || grad_rms >= 1.0e-3 || grad_rms < 1.0e-4)
       return max_micro_iter;
-    return std::min(max_micro_iter, std::max(cfg.micro_early_budget, 4));
+    return std::min(max_micro_iter, std::max(cfg.micro_early_budget, 6));
   }
 
   void record(const double grad_norm) {

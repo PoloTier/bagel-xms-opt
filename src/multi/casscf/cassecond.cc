@@ -34,6 +34,7 @@
 #include <src/casopt/df_store.h>
 #include <src/casopt/profile.h>
 #include <src/casopt/relaxed_hessian.h>
+#include <src/casopt/csf_relaxed_hessian.h>
 #include <src/casopt/thc_exchange.h>
 #include <src/casopt/trust_region.h>
 #include <src/prop/hyperfine.h>
@@ -131,9 +132,10 @@ void CASSecond::compute() {
   // Milestone 3 persistent optimizer state
   const bool want_sosci_lbfgs = casopt_cfg.enabled && single_rank_df && (casopt_cfg.optimizer_model == "so_sci_lbfgs");
   const bool want_relaxed_ah = casopt_cfg.enabled && single_rank_df && (casopt_cfg.optimizer_model == "relaxed_ah");
+  const bool want_auto_opt = casopt_cfg.enabled && single_rank_df && (casopt_cfg.optimizer_model == "auto");
   casopt::SoSciLbfgsState sosci_state(casopt_cfg.trust_radius);
   casopt::AdaptiveMicroControl adapt_ctrl;
-  double tr_radius = (casopt_cfg.enabled && (casopt_cfg.adaptive_micro || want_relaxed_ah || thc_k.ready))
+  double tr_radius = (casopt_cfg.enabled && (casopt_cfg.adaptive_micro || want_relaxed_ah || want_auto_opt || thc_k.ready))
       ? casopt_cfg.trust_radius : 1.0;
   shared_ptr<Coeff> tr_prev_coeff;
   shared_ptr<const Dvec> tr_prev_ci_guess;
@@ -145,6 +147,7 @@ void CASSecond::compute() {
   bool tr_has_prev = false;
   bool tr_shrunk_recently = false;
   bool ci_sym_checked = false;
+  bool basin_locked = false;
   bool converged = false;
 
   auto run_trans_natorb = [&]() -> Matrix {
@@ -235,9 +238,9 @@ void CASSecond::compute() {
       sosci_state.trust_radius = casopt_cfg.trust_radius;
     }
 
-    // Milestone 3: Trust-region ratio check for adaptive_micro / relaxed_ah / thc
+    // Milestone 3: Trust-region ratio check for adaptive_micro / relaxed_ah / auto / thc
     if (!want_sosci_lbfgs && casopt_cfg.enabled &&
-        (casopt_cfg.adaptive_micro || want_relaxed_ah || thc_k.ready) && tr_has_prev) {
+        (casopt_cfg.adaptive_micro || want_relaxed_ah || want_auto_opt || thc_k.ready) && tr_has_prev) {
       // Consume previous step record once so transitioning off trust-region cannot read stale history.
       tr_has_prev = false;
       const double dE = energy_av() - tr_prev_energy;
@@ -499,18 +502,30 @@ void CASSecond::compute() {
       continue;
     }
 
-    // Milestone 3B: Optional small-CAS Explicit CI Schur Complement (relaxed_ah)
+    // Milestone 3B / Wave 3: Coupled Orbital-CI Schur Complement
+    //   - Small active spaces (ndet <= ci_dense_limit): exact dense RelaxedCISchur
+    //   - Large singlet NativeCSF active spaces (ncsf <= ci_csf_limit): exact matrix-free CsfRelaxedCISchur
+    // In "auto" mode, lock basin first (gradient < ci_schur_grad_thresh) before engaging coupled Schur.
+    if (gradient < casopt_cfg.ci_schur_grad_thresh) basin_locked = true;
+    const bool try_coupled_schur = want_relaxed_ah || (want_auto_opt && basin_locked);
     casopt::RelaxedCISchur ci_schur;
+    casopt::CsfRelaxedCISchur csf_ci_schur;
     bool use_ci_schur = false;
-    if (want_relaxed_ah) {
+    bool use_csf_ci_schur = false;
+    if (try_coupled_schur) {
       const double tci0 = do_prof ? casopt::now_sec() : 0.0;
       if (ci_schur.build(fci_, geom_, nstate_, casopt_cfg)) {
         macro_cache.build_pair_caches(*geom_, *coeff_, packed_df.ready ? &packed_df : nullptr);
         macro_cache.build_ci_coupling_factors();
         use_ci_schur = true;
+      } else if (csf_ci_schur.build(fci_, geom_, idata_, nstate_, casopt_cfg)) {
+        macro_cache.build_pair_caches(*geom_, *coeff_, packed_df.ready ? &packed_df : nullptr);
+        macro_cache.build_ci_coupling_factors();
+        use_csf_ci_schur = true;
       }
       if (do_prof) casopt_prof.metric_prep += casopt::now_sec() - tci0;
     }
+    const bool any_ci_schur = use_ci_schur || use_csf_ci_schur;
 
     const double grad_norm = grad->norm();
     if (!thc_latched_exact && thc_k.ready) {
@@ -583,8 +598,8 @@ void CASSecond::compute() {
       }
     }
 
-    // Optional bilinear symmetry audit for RelaxedCISchur on first macro iteration when profiling
-    if (use_ci_schur && do_prof && !ci_sym_checked) {
+    // Optional bilinear symmetry audit for RelaxedCISchur / CsfRelaxedCISchur on first active macro iteration when profiling
+    if (any_ci_schur && do_prof && !ci_sym_checked) {
       ci_sym_checked = true;
       auto k1 = grad->copy();
       k1->normalize();
@@ -592,23 +607,35 @@ void CASSecond::compute() {
       k2->normalize();
       auto s1 = k1->clone();
       auto s2 = k2->clone();
-      ci_schur.add_ci_schur_to_sigma(*k1, *coeff_, *cfock, macro_cache, u_nat, *s1);
-      ci_schur.add_ci_schur_to_sigma(*k2, *coeff_, *cfock, macro_cache, u_nat, *s2);
+      if (use_ci_schur) {
+        ci_schur.add_ci_schur_to_sigma(*k1, *coeff_, *cfock, macro_cache, u_nat, *s1);
+        ci_schur.add_ci_schur_to_sigma(*k2, *coeff_, *cfock, macro_cache, u_nat, *s2);
+      } else {
+        csf_ci_schur.add_ci_schur_to_sigma(*k1, *coeff_, *cfock, macro_cache, u_nat, *s1);
+        csf_ci_schur.add_ci_schur_to_sigma(*k2, *coeff_, *cfock, macro_cache, u_nat, *s2);
+      }
       const double d12 = k1->dot_product(*s2);
       const double d21 = k2->dot_product(*s1);
       const double rel = fabs(d12 - d21) / max(1.0, max(fabs(d12), fabs(d21)));
       muffle_->unmute();
       if (mpi__->rank() == 0) {
-        cout << "    * CASOPT RelaxedCISchur active (ndet=" << ci_schur.ndet
-             << ", nvalid=" << ci_schur.nvalid
-             << ", k1^T dH k2=" << scientific << setprecision(6) << d12
-             << ", sym_rel_err=" << setprecision(2) << rel << ")" << endl;
+        if (use_ci_schur) {
+          cout << "    * CASOPT RelaxedCISchur active (ndet=" << ci_schur.ndet
+               << ", nvalid=" << ci_schur.nvalid
+               << ", k1^T dH k2=" << scientific << setprecision(6) << d12
+               << ", sym_rel_err=" << setprecision(2) << rel << ")" << endl;
+        } else {
+          cout << "    * CASOPT CsfRelaxedCISchur active (ncsf=" << csf_ci_schur.ncsf
+               << ", states=" << csf_ci_schur.nstate
+               << ", k1^T dH k2=" << scientific << setprecision(6) << d12
+               << ", sym_rel_err=" << setprecision(2) << rel << ")" << endl;
+        }
       }
       muffle_->mute();
     }
 
     const bool use_tr_ah = casopt_cfg.enabled &&
-        (casopt_cfg.adaptive_micro || use_ci_schur || use_thc_hess_eff || force_exact_ah_this_step);
+        (casopt_cfg.adaptive_micro || any_ci_schur || use_thc_hess_eff || force_exact_ah_this_step);
     const int eff_micro_budget = use_tr_ah
         ? adapt_ctrl.compute_budget(casopt_cfg, gradient, max_micro_iter_, tr_shrunk_recently)
         : max_micro_iter_;
@@ -651,6 +678,11 @@ void CASSecond::compute() {
       }
       if (use_ci_schur) {
         ci_schur.add_ci_schur_to_sigma(*trot, *coeff_, *cfock, macro_cache, u_nat, *sigma);
+      } else if (use_csf_ci_schur) {
+        if (!csf_ci_schur.add_ci_schur_to_sigma(*trot, *coeff_, *cfock, macro_cache, u_nat, *sigma)) {
+          use_csf_ci_schur = false;
+          if (miter > 0) break;
+        }
       }
       const double tmic1 = do_prof ? casopt::now_sec() : 0.0;
       shared_ptr<RotFile> residual;
@@ -673,7 +705,7 @@ void CASSecond::compute() {
            << setw(8) << fixed << setprecision(2) << mtimer.tick() << endl;
       muffle_->mute();
       const double stop_tol = use_tr_ah
-          ? adapt_ctrl.compute_tol(casopt_cfg, grad_norm, gradient, thresh_micro_, thresh_microstep_, stepsize)
+          ? adapt_ctrl.compute_tol(casopt_cfg, grad_norm, gradient, thresh_micro_, thresh_microstep_, stepsize, tr_radius, miter)
           : max(thresh_micro_, stepsize * thresh_microstep_);
       if (err < stop_tol)
         break;

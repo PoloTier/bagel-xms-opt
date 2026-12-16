@@ -24,6 +24,7 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
     throw std::invalid_argument("incompatible CSF reference guess dimensions");
   auto op = csf_sigma::cached_operator(table);
   const bool use_batch = casopt::active_config().csf_sigma_batch;
+  const bool use_team = !use_batch && casopt::active_config().csf_sigma_team;
   std::vector<double> c(rows), pairs, work, image;
   csf_sigma::BatchScratch batch_scratch;
   const auto diagonal=hamiltonian_diagonal(*table,jop);
@@ -45,7 +46,7 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
       return diagonal[a]==diagonal[b] ? a<b : diagonal[a]<diagonal[b];
     });
     Matrix model(m,m,true);
-    if (use_batch && m > 1) {
+    if ((use_batch || use_team) && m > 1) {
       std::vector<std::vector<double>> unit_vecs(m, std::vector<double>(rows, 0.0));
       std::vector<std::vector<double>> unit_imgs(m, std::vector<double>(rows, 0.0));
       std::vector<const double*> t_ptrs(m);
@@ -55,7 +56,8 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
         t_ptrs[j] = unit_vecs[j].data();
         s_ptrs[j] = unit_imgs[j].data();
       }
-      op->apply_batch(jop, t_ptrs, s_ptrs, batch_scratch);
+      if (use_batch) op->apply_batch(jop, t_ptrs, s_ptrs, batch_scratch);
+      else op->apply_team_batch(jop, t_ptrs, s_ptrs);
       for (size_t j = 0; j < m; ++j)
         for (size_t i = 0; i < m; ++i)
           model.element(i, j) = unit_imgs[j][order[i]];
@@ -89,7 +91,7 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
   std::cout<<"  === FCI iteration ==="<<std::endl<<std::endl;
   for (int iter=0; iter<maxiter; ++iter) {
     const auto start=std::chrono::steady_clock::now();
-    if (use_batch) {
+    if (use_batch || use_team) {
       std::vector<const double*> active_trials;
       std::vector<double*> active_sigmas;
       active_trials.reserve(states);
@@ -102,7 +104,8 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
         active_sigmas.push_back(sigma->data());
         images[s] = sigma;
       }
-      op->apply_batch(jop, active_trials, active_sigmas, batch_scratch);
+      if (use_batch) op->apply_batch(jop, active_trials, active_sigmas, batch_scratch);
+      else op->apply_team_batch(jop, active_trials, active_sigmas);
     } else {
       for (int s=0; s<states; ++s) {
         images[s].reset();
@@ -140,7 +143,7 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
     // Reapply H after the final subspace rotation. This independent audit is
     // also valid for a one-step solve when the model spans the singlet space.
     double max_rms=0.;
-    if (use_batch && states > 1) {
+    if ((use_batch || use_team) && states > 1) {
       std::vector<const double*> root_ptrs(states);
       std::vector<std::vector<double>> root_imgs(states, std::vector<double>(rows, 0.0));
       std::vector<double*> img_ptrs(states);
@@ -148,7 +151,8 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
         root_ptrs[s] = roots[s]->data();
         img_ptrs[s] = root_imgs[s].data();
       }
-      op->apply_batch(jop, root_ptrs, img_ptrs, batch_scratch);
+      if (use_batch) op->apply_batch(jop, root_ptrs, img_ptrs, batch_scratch);
+      else op->apply_team_batch(jop, root_ptrs, img_ptrs);
       for (int s = 0; s < states; ++s) {
         const double* vec = roots[s]->data();
         double square = 0.0;

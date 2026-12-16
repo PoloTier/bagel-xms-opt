@@ -18,6 +18,277 @@
 namespace bagel {
 namespace casopt {
 
+namespace ci_schur_detail {
+
+// Helper: symmetric pair index 0 <= i <= j < a
+inline int pair_idx(int i, int j) {
+  if (i > j) std::swap(i, j);
+  return i + j * (j + 1) / 2;
+}
+
+// Rotate symmetric 2-index (a x a) matrix M: out = U * M * U^T (if forward=true) or U^T * M * U (if forward=false)
+inline void rotate_mat2(const int a, const double* U, const double* M, double* out, const bool forward) {
+  std::vector<double> tmp(static_cast<size_t>(a) * a);
+  if (forward) {
+    dgemm_("N", "N", a, a, a, 1.0, U, a, M, a, 0.0, tmp.data(), a);
+    dgemm_("N", "T", a, a, a, 1.0, tmp.data(), a, U, a, 0.0, out, a);
+  } else {
+    dgemm_("T", "N", a, a, a, 1.0, U, a, M, a, 0.0, tmp.data(), a);
+    dgemm_("N", "N", a, a, a, 1.0, tmp.data(), a, U, a, 0.0, out, a);
+  }
+}
+
+// Rotate 4-index (a x a x a x a) tensor T along all 4 modes by U
+// (forward: pre = U * nat * U^T, backward: nat = U^T * pre * U)
+inline void rotate_ten4(const int a, const double* U, const double* T_in, double* T_out, const bool forward) {
+  const int a2 = a * a;
+  const int a3 = a2 * a;
+  const char* trL = forward ? "N" : "T";
+  const char* trR = forward ? "T" : "N";
+  std::vector<double> buf1(static_cast<size_t>(a2) * a2);
+  dgemm_(trL, "N", a, a3, a, 1.0, U, a, T_in, a, 0.0, buf1.data(), a);
+  std::vector<double> buf2(static_cast<size_t>(a2) * a2);
+  for (int kl = 0; kl < a2; ++kl) {
+    dgemm_("N", trR, a, a, a, 1.0,
+           buf1.data() + static_cast<size_t>(kl) * a2, a,
+           U, a, 0.0,
+           buf2.data() + static_cast<size_t>(kl) * a2, a);
+  }
+  for (int kl = 0; kl < a2; ++kl)
+    for (int ij = 0; ij < a2; ++ij)
+      buf1[kl + static_cast<size_t>(a2) * ij] = buf2[ij + static_cast<size_t>(a2) * kl];
+  dgemm_(trL, "N", a, a3, a, 1.0, U, a, buf1.data(), a, 0.0, buf2.data(), a);
+  for (int ij = 0; ij < a2; ++ij) {
+    dgemm_("N", trR, a, a, a, 1.0,
+           buf2.data() + static_cast<size_t>(ij) * a2, a,
+           U, a, 0.0,
+           buf1.data() + static_cast<size_t>(ij) * a2, a);
+  }
+  for (int kl = 0; kl < a2; ++kl)
+    for (int ij = 0; ij < a2; ++ij)
+      T_out[ij + static_cast<size_t>(a2) * kl] = buf1[kl + static_cast<size_t>(a2) * ij];
+}
+
+// Forward Steps 1 & 2: orbital trial trot (in A_nat) -> packed pre-natural KH integral derivatives (dhp, dg_pq).
+inline void compute_pre_integral_deriv(
+    const RotFile& trot,
+    const Matrix& coeff,
+    const Matrix& cfock,
+    const MacroDFCache& cache,
+    const Matrix& u_nat,
+    std::vector<double>& dhp,
+    std::vector<double>& dg_pq) {
+  const int n = cache.n;
+  const int c = cache.c;
+  const int a = cache.a;
+  const int v = cache.v;
+  const int nocc = c + a;
+  const int a2 = a * a;
+  const int npair = a * (a + 1) / 2;
+
+  const auto va = trot.va_mat();
+  const auto ca = c ? trot.ca_mat() : nullptr;
+  const auto vc = c ? trot.vc_mat() : nullptr;
+  const MatView ccoeff = coeff.slice(0, c);
+  const MatView acoeff = coeff.slice(c, nocc);
+  const MatView vcoeff = coeff.slice(nocc, nocc + v);
+
+  const Matrix Ta = c ? (vcoeff * *va - ccoeff * *ca) : (vcoeff * *va);
+  const Matrix Tc = c ? (vcoeff * *vc + acoeff * *ca->transpose()) : Matrix(n, 0);
+
+  std::vector<double> dh_nat(static_cast<size_t>(a2), 0.0);
+  {
+    const auto fcva = cfock.get_submatrix(nocc, c, v, a);
+    Matrix m_aa = (*va) % (*fcva);
+    if (c > 0) {
+      const auto fcca = cfock.get_submatrix(0, c, c, a);
+      m_aa -= (*ca) % (*fcca);
+    }
+    for (int j = 0; j < a; ++j)
+      for (int i = 0; i < a; ++i)
+        dh_nat[i + a * j] = m_aa(i, j) + m_aa(j, i);
+  }
+  if (c > 0) {
+    std::vector<double> Tc_T(static_cast<size_t>(c) * n);
+    for (int mu = 0; mu < n; ++mu)
+      for (int k = 0; k < c; ++k)
+        Tc_T[k + static_cast<size_t>(c) * mu] = Tc(mu, k);
+    std::vector<double> dfc_aa(static_cast<size_t>(a2), 0.0);
+    dgemv_("T", c * n, a2, 1.0, cache.B_coup.data(), c * n, Tc_T.data(), 1, 0.0, dfc_aa.data(), 1);
+    for (int i = 0; i < a; ++i)
+      for (int j = 0; j < a; ++j)
+        dh_nat[i + a * j] += dfc_aa[j + a * i];
+  }
+
+  std::vector<double> M_4(static_cast<size_t>(a2) * a2, 0.0);
+  {
+    std::vector<double> tmp_ji(static_cast<size_t>(a2));
+    const size_t an = static_cast<size_t>(a) * n;
+    for (int lk = 0; lk < a2; ++lk) {
+      const double* Q_col = cache.Q_coup.data() + static_cast<size_t>(lk) * an;
+      dgemm_("N", "N", a, a, n, 1.0, Q_col, a, Ta.data(), n, 0.0, tmp_ji.data(), a);
+      const int l = lk % a;
+      const int k = lk / a;
+      for (int i = 0; i < a; ++i)
+        for (int j = 0; j < a; ++j)
+          M_4[i + a * (j + a * (k + a * l))] = tmp_ji[j + a * i];
+    }
+  }
+  std::vector<double> dg_nat(static_cast<size_t>(a2) * a2, 0.0);
+  for (int l = 0; l < a; ++l)
+    for (int k = 0; k < a; ++k)
+      for (int j = 0; j < a; ++j)
+        for (int i = 0; i < a; ++i) {
+          const size_t idx = i + a * (j + a * (k + a * l));
+          dg_nat[idx] = M_4[i + a * (j + a * (k + a * l))]
+                      + M_4[j + a * (i + a * (k + a * l))]
+                      + M_4[k + a * (l + a * (i + a * j))]
+                      + M_4[l + a * (k + a * (i + a * j))];
+        }
+
+  std::vector<double> dh_pre(static_cast<size_t>(a2));
+  std::vector<double> dg_pre(static_cast<size_t>(a2) * a2);
+  rotate_mat2(a, u_nat.data(), dh_nat.data(), dh_pre.data(), /*forward=*/true);
+  rotate_ten4(a, u_nat.data(), dg_nat.data(), dg_pre.data(), /*forward=*/true);
+
+  dg_pq.assign(static_cast<size_t>(npair) * npair, 0.0);
+  for (int l = 0; l < a; ++l)
+    for (int k = 0; k <= l; ++k) {
+      const int q = pair_idx(k, l);
+      for (int j = 0; j < a; ++j)
+        for (int i = 0; i <= j; ++i) {
+          const int p = pair_idx(i, j);
+          dg_pq[p + static_cast<size_t>(npair) * q] = dg_pre[i + a * (j + a * (k + a * l))];
+        }
+    }
+  dhp.assign(static_cast<size_t>(npair), 0.0);
+  for (int j = 0; j < a; ++j)
+    for (int i = 0; i <= j; ++i) {
+      const int p = pair_idx(i, j);
+      double val = dh_pre[i + a * j];
+      for (int k = 0; k < a; ++k)
+        val -= 0.5 * dg_pre[i + a * (k + a * (k + a * j))];
+      dhp[p] = val;
+    }
+}
+
+// Unpack symmetric S_p pair transition RDMs (g1_p, g2_pq) into full (g1_pre, g2_pre) with KH shift fold.
+inline void accumulate_transition_rdms_from_pair_grams(
+    const int a,
+    const int npair,
+    const double ws,
+    const double* g1_p,
+    const double* g2_pq,
+    std::vector<double>& g1_pre,
+    std::vector<double>& g2_pre) {
+  const int a2 = a * a;
+  std::vector<double> g1_s(static_cast<size_t>(a2), 0.0);
+  for (int j = 0; j < a; ++j)
+    for (int i = 0; i <= j; ++i) {
+      const int p = pair_idx(i, j);
+      if (i == j) {
+        g1_s[i + a * i] = g1_p[p];
+      } else {
+        g1_s[i + a * j] = g1_s[j + a * i] = 0.5 * g1_p[p];
+      }
+    }
+  for (int idx = 0; idx < a2; ++idx) g1_pre[idx] += ws * g1_s[idx];
+
+  for (int l = 0; l < a; ++l)
+    for (int k = 0; k < a; ++k) {
+      const int q = pair_idx(k, l);
+      const double mq = (k == l) ? 1.0 : 2.0;
+      for (int j = 0; j < a; ++j)
+        for (int i = 0; i < a; ++i) {
+          const int p = pair_idx(i, j);
+          const double mp = (i == j) ? 1.0 : 2.0;
+          const double g2_sym = 0.5 * (g2_pq[p + static_cast<size_t>(npair) * q] +
+                                       g2_pq[q + static_cast<size_t>(npair) * p]) / (mp * mq);
+          double kh_shift = 0.0;
+          if (j == k) kh_shift += g1_s[i + a * l];
+          if (i == k) kh_shift += g1_s[j + a * l];
+          if (j == l) kh_shift += g1_s[i + a * k];
+          if (i == l) kh_shift += g1_s[j + a * k];
+          g2_pre[i + a * (j + a * (k + a * l))] += ws * (g2_sym - 0.25 * kh_shift);
+        }
+    }
+}
+
+// Adjoint Steps 4 & 5: rotate (g1_pre, g2_pre) to A_nat and add -2 * X^T z into sigma_out.
+inline void apply_adjoint_rdms_to_sigma(
+    const int a,
+    const Matrix& coeff,
+    const Matrix& cfock,
+    const MacroDFCache& cache,
+    const Matrix& u_nat,
+    const std::vector<double>& g1_pre,
+    const std::vector<double>& g2_pre,
+    RotFile& sigma_out) {
+  const int n = cache.n;
+  const int c = cache.c;
+  const int v = cache.v;
+  const int nocc = c + a;
+  const int a2 = a * a;
+  const MatView ccoeff = coeff.slice(0, c);
+  const MatView acoeff = coeff.slice(c, nocc);
+  const MatView vcoeff = coeff.slice(nocc, nocc + v);
+
+  std::vector<double> g1_nat(static_cast<size_t>(a2));
+  std::vector<double> g2_nat(static_cast<size_t>(a2) * a2);
+  rotate_mat2(a, u_nat.data(), g1_pre.data(), g1_nat.data(), /*forward=*/false);
+  rotate_ten4(a, u_nat.data(), g2_pre.data(), g2_nat.data(), /*forward=*/false);
+
+  Matrix g1_mat(a, a);
+  std::copy_n(g1_nat.data(), a2, g1_mat.data());
+
+  {
+    const auto fcva = cfock.get_submatrix(nocc, c, v, a);
+    sigma_out.ax_plus_y_va(-4.0, (*fcva) * g1_mat);
+    if (c > 0) {
+      const auto fcca = cfock.get_submatrix(0, c, c, a);
+      sigma_out.ax_plus_y_ca(+4.0, (*fcca) * g1_mat);
+    }
+  }
+
+  if (c > 0) {
+    std::vector<double> gc_T(static_cast<size_t>(c) * n, 0.0);
+    dgemv_("N", c * n, a2, 1.0, cache.B_coup.data(), c * n, g1_nat.data(), 1, 0.0, gc_T.data(), 1);
+    Matrix G_c(n, c);
+    for (int mu = 0; mu < n; ++mu)
+      for (int k = 0; k < c; ++k)
+        G_c(mu, k) = gc_T[k + static_cast<size_t>(c) * mu];
+    sigma_out.ax_plus_y_vc(-2.0, vcoeff % G_c);
+    sigma_out.ax_plus_y_ca(-2.0, *(acoeff % G_c).transpose());
+  }
+
+  {
+    Matrix G_a(n, a);
+    G_a.zero();
+    const size_t an = static_cast<size_t>(a) * n;
+    std::vector<double> g2_mat(static_cast<size_t>(a2) * a2);
+    for (int i = 0; i < a; ++i)
+      for (int j = 0; j < a; ++j)
+        for (int k = 0; k < a; ++k)
+          for (int l = 0; l < a; ++l)
+            g2_mat[(l + a * k) + static_cast<size_t>(a2) * (j + a * i)] = g2_nat[i + a * (j + a * (k + a * l))];
+    std::vector<double> R_tmp(an * static_cast<size_t>(a2));
+    dgemm_("N", "N", static_cast<int>(an), a2, a2, 1.0, cache.Q_coup.data(), static_cast<int>(an), g2_mat.data(), a2, 0.0, R_tmp.data(), static_cast<int>(an));
+    for (int i = 0; i < a; ++i) {
+      double* dst = G_a.element_ptr(0, i);
+      for (int j = 0; j < a; ++j) {
+        const double* col = R_tmp.data() + static_cast<size_t>(j + a * i) * an;
+        for (int mu = 0; mu < n; ++mu)
+          dst[mu] += col[j + static_cast<size_t>(a) * mu];
+      }
+    }
+    sigma_out.ax_plus_y_va(-4.0, vcoeff % G_a);
+    if (c > 0)
+      sigma_out.ax_plus_y_ca(+4.0, ccoeff % G_a);
+  }
+}
+
+}  // namespace ci_schur_detail
+
 // Small-CAS Explicit CI Schur Complement for Relaxed Augmented-Hessian CASSCF:
 //   H_relaxed * kappa = H_oo * kappa - 2 * sum_s w_s * X_s^T [Pi_s (H_CI - E_s) Pi_s]^+ X_s * kappa
 // Operates strictly in the pre-natural determinant space of fci_->jop()/civectors(),
@@ -300,6 +571,21 @@ struct RelaxedCISchur {
     }
 
     nvalid = static_cast<int>(kept_cols.size());
+    // Audit B3 exact-math safeguard: reject singular/crossing external response
+    // denominators explicitly instead of silently zeroing out physical directions.
+    for (int s = 0; s < nstate; ++s) {
+      if (weights[s] == 0.0) continue;
+      for (int k = 0; k < nvalid; ++k) {
+        const double denom = eigvals[k] - E_state_act[s];
+        if (std::fabs(denom) <= gap_floor || (equal_weights && denom <= gap_floor)) {
+          if (mpi__->rank() == 0 && cfg.profile) {
+            std::cout << "    * CASOPT RelaxedCISchur skipped this macro-step: near-singular CI gap "
+                      << std::scientific << denom << " <= " << gap_floor << std::endl;
+          }
+          return false;
+        }
+      }
+    }
     V_valid.resize(static_cast<size_t>(ndet) * static_cast<size_t>(nvalid));
     for (int k = 0; k < nvalid; ++k) {
       std::copy_n(H_ci.element_ptr(0, kept_cols[k]), ndet,
@@ -330,117 +616,12 @@ struct RelaxedCISchur {
       const Matrix& u_nat,
       RotFile& sigma_out) const {
     if (!ready || !cache.ci_factors_ready || nvalid == 0) return;
-    const int n = cache.n;
-    const int c = cache.c;
-    const int v = cache.v;
-    const int nocc = c + a;
     const int a2 = a * a;
 
-    const auto va = trot.va_mat();
-    const auto ca = c ? trot.ca_mat() : nullptr;
-    const auto vc = c ? trot.vc_mat() : nullptr;
-    const MatView ccoeff = coeff.slice(0, c);
-    const MatView acoeff = coeff.slice(c, nocc);
-    const MatView vcoeff = coeff.slice(nocc, nocc + v);
+    std::vector<double> dhp, dg_pq;
+    ci_schur_detail::compute_pre_integral_deriv(trot, coeff, cfock, cache, u_nat, dhp, dg_pq);
 
-    const Matrix Ta = c ? (vcoeff * *va - ccoeff * *ca) : (vcoeff * *va);
-    const Matrix Tc = c ? (vcoeff * *vc + acoeff * *ca->transpose()) : Matrix(n, 0);
-
-    // -------------------------------------------------------------------------
-    // Step 1: Forward orbital->integral derivative in post-natural basis A_nat
-    // -------------------------------------------------------------------------
-    std::vector<double> dh_nat(static_cast<size_t>(a2), 0.0);
-    // 1a. (Ta^T Fc A + A^T Fc Ta) = (va^T Fc_va - ca^T Fc_ca) + transpose
-    {
-      const auto fcva = cfock.get_submatrix(nocc, c, v, a);
-      Matrix m_aa = (*va) % (*fcva);
-      if (c > 0) {
-        const auto fcca = cfock.get_submatrix(0, c, c, a);
-        m_aa -= (*ca) % (*fcca);
-      }
-      for (int j = 0; j < a; ++j)
-        for (int i = 0; i < a; ++i)
-          dh_nat[i + a * j] = m_aa(i, j) + m_aa(j, i);
-    }
-    // 1b. (A^T dFc A)_{ij} = sum_{k, mu} Tc(mu, k) * B_coup(k + c*mu, j + a*i)
-    if (c > 0) {
-      std::vector<double> Tc_T(static_cast<size_t>(c) * n);
-      for (int mu = 0; mu < n; ++mu)
-        for (int k = 0; k < c; ++k)
-          Tc_T[k + static_cast<size_t>(c) * mu] = Tc(mu, k);
-      std::vector<double> dfc_aa(static_cast<size_t>(a2), 0.0);
-      dgemv_("T", c * n, a2, 1.0, cache.B_coup.data(), c * n, Tc_T.data(), 1, 0.0, dfc_aa.data(), 1);
-      // B_coup column is j + a*i (symmetric in i,j), add directly!
-      for (int i = 0; i < a; ++i)
-        for (int j = 0; j < a; ++j)
-          dh_nat[i + a * j] += dfc_aa[j + a * i];
-    }
-
-    // 1c. d(ij|kl)^nat from Q_coup(l + a*mu, j + a*i):
-    //     M(i, j, k, l) = sum_mu Ta(mu, i) * Q_coup(j + a*mu, l + a*k)
-    std::vector<double> M_4(static_cast<size_t>(a2) * a2, 0.0);
-    {
-      // For each mu: Ta(mu, i) -> rearrange Q_coup contraction per (k, l):
-      // Reshape Q_coup as (a_j, n_mu, a2_lk) -> for each lk: Q_lk (a_j x n_mu) * Ta (n_mu x a_i) = (a_j x a_i)
-      // Wait: Q_lk(j, mu) * Ta(mu, i) = M(i, j, k, l)!
-      std::vector<double> tmp_ji(static_cast<size_t>(a2));
-      const size_t an = static_cast<size_t>(a) * n;
-      for (int lk = 0; lk < a2; ++lk) {
-        const double* Q_col = cache.Q_coup.data() + static_cast<size_t>(lk) * an;
-        dgemm_("N", "N", a, a, n, 1.0, Q_col, a, Ta.data(), n, 0.0, tmp_ji.data(), a);
-        const int l = lk % a;
-        const int k = lk / a;
-        for (int i = 0; i < a; ++i)
-          for (int j = 0; j < a; ++j)
-            M_4[i + a * (j + a * (k + a * l))] = tmp_ji[j + a * i];
-      }
-    }
-    std::vector<double> dg_nat(static_cast<size_t>(a2) * a2, 0.0);
-    for (int l = 0; l < a; ++l)
-      for (int k = 0; k < a; ++k)
-        for (int j = 0; j < a; ++j)
-          for (int i = 0; i < a; ++i) {
-            const size_t idx = i + a * (j + a * (k + a * l));
-            dg_nat[idx] = M_4[i + a * (j + a * (k + a * l))]
-                        + M_4[j + a * (i + a * (k + a * l))]
-                        + M_4[k + a * (l + a * (i + a * j))]
-                        + M_4[l + a * (k + a * (i + a * j))];
-          }
-
-    // -------------------------------------------------------------------------
-    // Step 2: Rotate (dh_nat, dg_nat) into PRE-natural basis A_pre via U_nat
-    //         Since A_nat = A_pre * U_nat, M_pre = U_nat * M_nat * U_nat^T!
-    // -------------------------------------------------------------------------
-    std::vector<double> dh_pre(static_cast<size_t>(a2));
-    std::vector<double> dg_pre(static_cast<size_t>(a2) * a2);
-    rotate_mat2(a, u_nat.data(), dh_nat.data(), dh_pre.data(), /*forward=*/true);
-    rotate_ten4(a, u_nat.data(), dg_nat.data(), dg_pre.data(), /*forward=*/true);
-
-    // Pack into KH modified (dh'_p, dg_{pq}) for S_p representation
-    std::vector<double> dg_pq(static_cast<size_t>(npair) * npair, 0.0);
-    for (int l = 0; l < a; ++l)
-      for (int k = 0; k <= l; ++k) {
-        const int q = pair_idx(k, l);
-        for (int j = 0; j < a; ++j)
-          for (int i = 0; i <= j; ++i) {
-            const int p = pair_idx(i, j);
-            dg_pq[p + static_cast<size_t>(npair) * q] = dg_pre[i + a * (j + a * (k + a * l))];
-          }
-      }
-    std::vector<double> dhp(static_cast<size_t>(npair), 0.0);
-    for (int j = 0; j < a; ++j)
-      for (int i = 0; i <= j; ++i) {
-        const int p = pair_idx(i, j);
-        double val = dh_pre[i + a * j];
-        for (int k = 0; k < a; ++k)
-          val -= 0.5 * dg_pre[i + a * (k + a * (k + a * j))];
-        dhp[p] = val;
-      }
-
-    // -------------------------------------------------------------------------
-    // Step 3: Solve CI response z_s = A_s^+ (Pi_s dH c^(s)) and accumulate
-    //         state-averaged symmetrized transition RDMs (gamma_pre, Gamma_pre)
-    // -------------------------------------------------------------------------
+    // Step 3: Solve exact target-spin CI response z_s = A_s^{-1} (Pi_s dH c^(s))
     std::vector<double> g1_pre(static_cast<size_t>(a2), 0.0);
     std::vector<double> g2_pre(static_cast<size_t>(a2) * a2, 0.0);
 
@@ -455,14 +636,12 @@ struct RelaxedCISchur {
     for (int s = 0; s < nstate; ++s) {
       const double ws = weights[s];
       if (ws == 0.0) continue;
-      // b_s = D_state[s] * dhp + 0.5 * sum_p S_p * (D_state[s] * dg_pq)_p
       dgemv_("N", ndet, npair, 1.0, D_state[s].data(), ndet, dhp.data(), 1, 0.0, b_s.data(), 1);
       dgemm_("N", "N", ndet, npair, npair, 1.0, D_state[s].data(), ndet, dg_pq.data(), npair, 0.0, W_mat.data(), ndet);
       for (int p = 0; p < npair; ++p) {
         apply_Sp(p, 0.5, W_mat.data() + static_cast<size_t>(ndet) * p, b_s.data());
       }
 
-      // Project out SA states if equal_weights (or current state s if unequal)
       if (equal_weights) {
         for (int r = 0; r < nstate; ++r) {
           const double ov = ddot_(ndet, b_s.data(), 1, C_state[r].data(), 1);
@@ -473,21 +652,13 @@ struct RelaxedCISchur {
         daxpy_(ndet, -ov, C_state[s].data(), 1, b_s.data(), 1);
       }
 
-      // Apply exact target-spin resolvent z_s = V_valid * diag(1/(lambda - E_s)) * V_valid^T * b_s
       dgemv_("T", ndet, nvalid, 1.0, V_valid.data(), ndet, b_s.data(), 1, 0.0, y_eig.data(), 1);
       for (int k = 0; k < nvalid; ++k) {
         const double denom = eigvals[k] - E_state_act[s];
-        if (std::fabs(denom) > gap_floor) {
-          y_eig[k] /= denom;
-        } else {
-          y_eig[k] = 0.0;
-        }
+        y_eig[k] /= denom;
       }
       dgemv_("N", ndet, nvalid, 1.0, V_valid.data(), ndet, y_eig.data(), 1, 0.0, z_s.data(), 1);
 
-      // Transition RDMs in S_p basis:
-      //   g1_p[p] = z_s^T * D_state[s][:, p]
-      //   g2_pq   = (S_p z_s)^T * D_state[s]
       dgemv_("T", ndet, npair, 1.0, D_state[s].data(), ndet, z_s.data(), 1, 0.0, g1_p.data(), 1);
       std::fill(Z_mat.begin(), Z_mat.end(), 0.0);
       for (int p = 0; p < npair; ++p) {
@@ -495,111 +666,11 @@ struct RelaxedCISchur {
       }
       dgemm_("T", "N", npair, npair, ndet, 1.0, Z_mat.data(), ndet, D_state[s].data(), ndet, 0.0, g2_pq.data(), npair);
 
-      // Unpack to full symmetric (a x a) g1_s and normal-ordered (a x a x a x a) g2_s, accumulate with weight ws
-      std::vector<double> g1_s(static_cast<size_t>(a2), 0.0);
-      for (int j = 0; j < a; ++j)
-        for (int i = 0; i <= j; ++i) {
-          const int p = pair_idx(i, j);
-          if (i == j) {
-            g1_s[i + a * i] = g1_p[p];
-          } else {
-            g1_s[i + a * j] = g1_s[j + a * i] = 0.5 * g1_p[p];
-          }
-        }
-      for (int idx = 0; idx < a2; ++idx) g1_pre[idx] += ws * g1_s[idx];
-
-      for (int l = 0; l < a; ++l)
-        for (int k = 0; k < a; ++k) {
-          const int q = pair_idx(k, l);
-          const double mq = (k == l) ? 1.0 : 2.0;
-          for (int j = 0; j < a; ++j)
-            for (int i = 0; i < a; ++i) {
-              const int p = pair_idx(i, j);
-              const double mp = (i == j) ? 1.0 : 2.0;
-              const double g2_sym = 0.5 * (g2_pq[p + static_cast<size_t>(npair) * q] +
-                                           g2_pq[q + static_cast<size_t>(npair) * p]) / (mp * mq);
-              // Fold KH modification -0.5 * sum_{ijk} dg(ik|kj) * g1_s(ij)
-              double kh_shift = 0.0;
-              if (j == k) kh_shift += g1_s[i + a * l];
-              if (i == k) kh_shift += g1_s[j + a * l];
-              if (j == l) kh_shift += g1_s[i + a * k];
-              if (i == l) kh_shift += g1_s[j + a * k];
-              g2_pre[i + a * (j + a * (k + a * l))] += ws * (g2_sym - 0.25 * kh_shift);
-            }
-        }
+      ci_schur_detail::accumulate_transition_rdms_from_pair_grams(
+          a, npair, ws, g1_p.data(), g2_pq.data(), g1_pre, g2_pre);
     }
 
-    // -------------------------------------------------------------------------
-    // Step 4: Rotate state-averaged (g1_pre, g2_pre) back into A_nat via U_nat^T
-    // -------------------------------------------------------------------------
-    std::vector<double> g1_nat(static_cast<size_t>(a2));
-    std::vector<double> g2_nat(static_cast<size_t>(a2) * a2);
-    rotate_mat2(a, u_nat.data(), g1_pre.data(), g1_nat.data(), /*forward=*/false);
-    rotate_ten4(a, u_nat.data(), g2_pre.data(), g2_nat.data(), /*forward=*/false);
-
-    // -------------------------------------------------------------------------
-    // Step 5: Exact adjoint contraction sigma_out += -2 * X^T z
-    // -------------------------------------------------------------------------
-    Matrix g1_mat(a, a);
-    std::copy_n(g1_nat.data(), a2, g1_mat.data());
-
-    // 5a. From (Ta^T Fc A + A^T Fc Ta): X^T z_va += +2 * Fc_va * g1, X^T z_ca += -2 * Fc_ca * g1
-    //     Multiply by -2 -> va: -4.0, ca: +4.0
-    {
-      const auto fcva = cfock.get_submatrix(nocc, c, v, a);
-      sigma_out.ax_plus_y_va(-4.0, (*fcva) * g1_mat);
-      if (c > 0) {
-        const auto fcca = cfock.get_submatrix(0, c, c, a);
-        sigma_out.ax_plus_y_ca(+4.0, (*fcca) * g1_mat);
-      }
-    }
-
-    // 5b. From B_coup: G_c(mu, k) = (B_coup * g1_nat)(k + c*mu)
-    //     X^T z_vc += +V^T G_c, X^T z_ca += +G_c^T A -> multiply by -2 -> vc: -2.0, ca: -2.0
-    if (c > 0) {
-      std::vector<double> gc_T(static_cast<size_t>(c) * n, 0.0);
-      // g1_nat is symmetric so g1_nat(j + a*i) == g1_nat(i + a*j)
-      dgemv_("N", c * n, a2, 1.0, cache.B_coup.data(), c * n, g1_nat.data(), 1, 0.0, gc_T.data(), 1);
-      Matrix G_c(n, c);
-      for (int mu = 0; mu < n; ++mu)
-        for (int k = 0; k < c; ++k)
-          G_c(mu, k) = gc_T[k + static_cast<size_t>(c) * mu];
-      sigma_out.ax_plus_y_vc(-2.0, vcoeff % G_c);
-      sigma_out.ax_plus_y_ca(-2.0, *(acoeff % G_c).transpose());
-    }
-
-    // 5c. From Q_coup: G_a(mu, i) = sum_{j, k, l} Q_coup(j + a*mu, l + a*k) * g2_nat(i, j, k, l)
-    //     X^T z_va += +2 * V^T G_a, X^T z_ca += -2 * C^T G_a -> multiply by -2 -> va: -4.0, ca: +4.0
-    {
-      Matrix G_a(n, a);
-      G_a.zero();
-      const size_t an = static_cast<size_t>(a) * n;
-      // Contract per i: let g2_i(j, l + a*k) = g2_nat(i, j, k, l) -> sum_{j, lk} Q_coup(j + a*mu, lk) * g2_i(j, lk)
-      // Better: flatten (j, lk) -> reshape Q_coup(j, mu, lk) or contract over lk FIRST!
-      // W_q(j + a*mu, j_idx_unused) -> Wait: for each (i, j), v_{ij}(lk) = g2_nat(i, j, k, l) (length a^2)!
-      // Even cleaner: Q_coup is ((a*n) x a^2). Multiply Q_coup * g2_mat(a^2 x a^2) -> R((a*n) x a^2)!
-      // Where g2_mat(l + a*k, j + a*i) = g2_nat(i, j, k, l)!
-      // Then R(j_q + a*mu, j + a*i) summed over j_q == j gives G_a(mu, i)!! ONE DGEMM!
-      std::vector<double> g2_mat(static_cast<size_t>(a2) * a2);
-      for (int i = 0; i < a; ++i)
-        for (int j = 0; j < a; ++j)
-          for (int k = 0; k < a; ++k)
-            for (int l = 0; l < a; ++l)
-              g2_mat[(l + a * k) + static_cast<size_t>(a2) * (j + a * i)] = g2_nat[i + a * (j + a * (k + a * l))];
-      std::vector<double> R_tmp(an * static_cast<size_t>(a2));
-      dgemm_("N", "N", static_cast<int>(an), a2, a2, 1.0, cache.Q_coup.data(), static_cast<int>(an), g2_mat.data(), a2, 0.0, R_tmp.data(), static_cast<int>(an));
-      for (int i = 0; i < a; ++i) {
-        double* dst = G_a.element_ptr(0, i);
-        for (int j = 0; j < a; ++j) {
-          const double* col = R_tmp.data() + static_cast<size_t>(j + a * i) * an;
-          for (int mu = 0; mu < n; ++mu)
-            dst[mu] += col[j + static_cast<size_t>(a) * mu];
-        }
-      }
-      sigma_out.ax_plus_y_va(-4.0, vcoeff % G_a);
-      if (c > 0)
-        sigma_out.ax_plus_y_ca(+4.0, ccoeff % G_a);
-    }
+    ci_schur_detail::apply_adjoint_rdms_to_sigma(a, coeff, cfock, cache, u_nat, g1_pre, g2_pre, sigma_out);
   }
 };
 

@@ -4,6 +4,7 @@
 #include <src/ci/fci/csf_rdm4.h>
 #include <src/ci/fci/mofile.h>
 #include <src/util/f77.h>
+#include <src/util/parallel/thread_budget.h>
 #ifdef HAVE_MKL_H
 #include "mkl_service.h"
 #endif
@@ -12,6 +13,7 @@
 #endif
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <mutex>
 #include <vector>
 
@@ -88,50 +90,58 @@ public:
     table_->expand(c.data(),det);
   }
 
+  size_t rows() const { return rows_; }
+  size_t pairs() const { return pairs_; }
+
   // B is a column-major rows x pairs matrix. The reference-state B may
   // be retained across changes in Htilde. A changing trial may reuse B
   // formed by projecting its ordered excitation columns for the density.
-  void prepare(const std::vector<double>& c, std::vector<double>& b) const {
-    if (c.size()!=rows_) throw std::invalid_argument("incorrect CSF input size");
+  void prepare(const double* c, std::vector<double>& b) const {
     b.resize(rows_*pairs_);
+    const int wt = ::bagel::thread_budget::worker_threads();
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if (!omp_in_parallel() && rows_*pairs_>=16384)
+    #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && rows_*pairs_>=16384)
 #endif
-    for (size_t r=0;r<b.size();++r) b[r]=symmetric_.dot(r,c.data());
+    for (size_t r=0;r<b.size();++r) b[r]=symmetric_.dot(r,c);
   }
 
-  // MOFile has already subtracted the normal-order contraction from h.
-  // B[:,A]=S_A c, W=0.5 B V, Hc=B h + sum_A S_A W[:,A].
-  void apply(const std::vector<double>& b, const MOFile& jop,
-             std::vector<double>& work, std::vector<double>& sigma, size_t tile=128,
-             ApplyTiming* timing=nullptr) const {
+  void prepare(const std::vector<double>& c, std::vector<double>& b) const {
+    if (c.size()!=rows_) throw std::invalid_argument("incorrect CSF input size");
+    prepare(c.data(), b);
+  }
+
+  // Raw integral pointers version: B[:,A]=S_A c, W=0.5 B V, Hc=B h + sum_A S_A W[:,A].
+  void apply_raw(const std::vector<double>& b, const double* h, const double* v_ptr,
+                 std::vector<double>& work, double* sigma, size_t tile=128,
+                 ApplyTiming* timing=nullptr) const {
     if (tile == 0 || tile > size_t(std::numeric_limits<int>::max()))
       throw std::invalid_argument("invalid CSF sigma row tile");
-    if (b.size()!=rows_*pairs_ || jop.hz() || jop.sizeij()!=static_cast<int>(pairs_))
-      throw std::invalid_argument("incompatible CSF sigma pairs or integral layout");
+    if (b.size()!=rows_*pairs_)
+      throw std::invalid_argument("incompatible CSF sigma pairs size");
     work.resize(b.size());
-    sigma.resize(rows_);
     const int nr=static_cast<int>(rows_), np=static_cast<int>(pairs_);
     using Clock = std::chrono::steady_clock;
     const auto start=timing ? Clock::now() : Clock::time_point{};
-    dgemm_("N","N",nr,np,np,0.5,b.data(),nr,jop.mo2e_ptr(),np,0.0,work.data(),nr);
+    dgemm_("N","N",nr,np,np,0.5,b.data(),nr,v_ptr,np,0.0,work.data(),nr);
     const auto after_gemm=timing ? Clock::now() : Clock::time_point{};
-    const double* h=jop.mo1e_ptr();
+    const int wt = ::bagel::thread_budget::worker_threads();
     // Each tile owns a contiguous segment of sigma throughout the reduction.
     // Tiling preserves contiguous pair columns in B, W and CSR row pointers.
+    const size_t n_tiles = (rows_ + tile - 1) / tile;
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if (!omp_in_parallel() && rows_*pairs_>=16384)
+    #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && rows_*pairs_>=16384)
 #endif
-    for (size_t first=0;first<rows_;first+=tile) {
-      const size_t last=std::min(first+tile,rows_);
-      std::fill(sigma.begin()+first,sigma.begin()+last,0.0);
-      for (size_t a=0;a<pairs_;++a) {
+    for (size_t tidx=0; tidx<n_tiles; ++tidx) {
+      const size_t first = tidx * tile;
+      const size_t last = std::min(first + tile, rows_);
+      std::fill(sigma+first, sigma+last, 0.0);
+      for (size_t a=0; a<pairs_; ++a) {
         const size_t base=a*rows_;
         const double* w=work.data()+base;
-        const double* v=b.data()+base;
+        const double* bv=b.data()+base;
         const double coeff=h[a];
-        for (size_t r=first;r<last;++r)
-          sigma[r]+=coeff*v[r]+symmetric_.dot(base+r,w);
+        for (size_t r=first; r<last; ++r)
+          sigma[r]+=coeff*bv[r]+symmetric_.dot(base+r,w);
       }
     }
     if (timing) {
@@ -139,6 +149,103 @@ public:
       timing->gemm_seconds+=std::chrono::duration<double>(after_gemm-start).count();
       timing->reduce_seconds+=std::chrono::duration<double>(Clock::now()-after_gemm).count();
     }
+  }
+
+  // MOFile has already subtracted the normal-order contraction from h.
+  // B[:,A]=S_A c, W=0.5 B V, Hc=B h + sum_A S_A W[:,A].
+  void apply(const std::vector<double>& b, const MOFile& jop,
+             std::vector<double>& work, std::vector<double>& sigma, size_t tile=128,
+             ApplyTiming* timing=nullptr) const {
+    if (jop.hz() || jop.sizeij()!=static_cast<int>(pairs_))
+      throw std::invalid_argument("incompatible CSF sigma pairs or integral layout");
+    sigma.resize(rows_);
+    apply_raw(b, jop.mo1e_ptr(), jop.mo2e_ptr(), work, sigma.data(), tile, timing);
+  }
+
+  // L3-resident team-parallel multi-root H*c for Davidson, residual audits, and coupled CI CG.
+  // Each team owns one compact (b, w) scratch (~12.2 MiB on Oxazole CAS(12,10)) and processes
+  // roots sequentially with inner OpenMP + local MKL threads, eliminating 32c skinny-GEMM and
+  // spin-wait walls while keeping the working set L3-resident.
+  void apply_team_batch_raw(const double* h_ptr, const double* v_ptr,
+                            const std::vector<const double*>& trials,
+                            const std::vector<double*>& sigmas,
+                            size_t tile = 64) const {
+    if (trials.size() != sigmas.size())
+      throw std::invalid_argument("CSF sigma apply_team_batch trial/sigma count mismatch");
+    if (trials.empty()) return;
+    const size_t n_roots = trials.size();
+    const size_t rp = rows_ * pairs_;
+    const int total_p = ::bagel::thread_budget::total_threads();
+    bool in_par = false;
+#ifdef _OPENMP
+    in_par = (omp_in_parallel() != 0);
+#endif
+    if (n_roots == 1 || total_p <= 1 || in_par || rp < 4096) {
+      std::vector<double> b, w;
+      for (size_t idx = 0; idx < n_roots; ++idx) {
+        prepare(trials[idx], b);
+        apply_raw(b, h_ptr, v_ptr, w, sigmas[idx], tile);
+      }
+      return;
+    }
+
+    // Choose L3-resident team count maximizing effective throughput:
+    //   score(t) = (P / t)^0.65 / ceil(n_roots / t)
+    // Subject to per-team private (b + w) total <= 52 MiB (~1 socket L3).
+    const size_t bytes_per_root = std::max<size_t>(1, 16 * rp);
+    const size_t l3_budget = 52ULL * 1024 * 1024;
+    const int l3_cap = std::max(1, static_cast<int>(l3_budget / bytes_per_root));
+    const int max_teams = std::min({static_cast<int>(n_roots), total_p, l3_cap});
+    int best_teams = 1;
+    double best_score = -1.0;
+    for (int t = 1; t <= max_teams; ++t) {
+      const int inner = std::max(1, total_p / t);
+      const int waves = (static_cast<int>(n_roots) + t - 1) / t;
+      const double score = std::pow(static_cast<double>(inner), 0.65) / static_cast<double>(waves);
+      if (score > best_score) {
+        best_score = score;
+        best_teams = t;
+      }
+    }
+    const int inner_threads = std::max(1, total_p / best_teams);
+    if (best_teams <= 1) {
+      std::vector<double> b, w;
+      for (size_t idx = 0; idx < n_roots; ++idx) {
+        prepare(trials[idx], b);
+        apply_raw(b, h_ptr, v_ptr, w, sigmas[idx], tile);
+      }
+      return;
+    }
+
+    ::bagel::thread_budget::ScopedNestedBudget nested(best_teams, inner_threads);
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(best_teams) proc_bind(spread)
+#endif
+    {
+      ::bagel::thread_budget::ScopedWorkerBudget wb(inner_threads);
+      std::vector<double> b, w;
+#ifdef _OPENMP
+      #pragma omp for schedule(dynamic, 1)
+#endif
+      for (size_t idx = 0; idx < n_roots; ++idx) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
+          prepare(trials[idx], b);
+          apply_raw(b, h_ptr, v_ptr, w, sigmas[idx], tile);
+        });
+      }
+    }
+    exc.rethrow_if_any();
+  }
+
+  void apply_team_batch(const MOFile& jop,
+                        const std::vector<const double*>& trials,
+                        const std::vector<double*>& sigmas,
+                        size_t tile = 64) const {
+    if (jop.hz() || jop.sizeij() != static_cast<int>(pairs_))
+      throw std::invalid_argument("incompatible CSF sigma pairs or integral layout");
+    apply_team_batch_raw(jop.mo1e_ptr(), jop.mo2e_ptr(), trials, sigmas, tile);
   }
 
   // Flat-OpenMP batched multi-root H*c for Davidson and final residual audits.
