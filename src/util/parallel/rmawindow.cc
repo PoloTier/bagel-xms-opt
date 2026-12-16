@@ -45,9 +45,9 @@ namespace {
 
 template<typename DataType>
 void zero_local_window(DataType* data, const size_t size) {
-  // Thread startup is not worthwhile for small tensors.  Large SMITH windows
-  // are memory-bandwidth bound and can be first-touched independently.
-  constexpr size_t min_bytes_per_thread = 32lu * 1024lu * 1024lu;
+  // Thread startup is not worthwhile for tiny tensors.  Medium and large SMITH
+  // windows (>= 2 MiB/thread) are memory-bandwidth bound and first-touched in parallel.
+  constexpr size_t min_bytes_per_thread = 2lu * 1024lu * 1024lu;
   constexpr size_t min_elements_per_thread = min_bytes_per_thread / sizeof(DataType);
   const size_t max_threads = static_cast<size_t>(std::max(1, thread_budget::worker_threads()));
   const size_t nthreads = min(max_threads, (size + min_elements_per_thread - 1) / min_elements_per_thread);
@@ -73,6 +73,40 @@ void zero_local_window(DataType* data, const size_t size) {
   for (size_t i = 1; i != nthreads; ++i)
     workers.emplace_back(zero_chunk, i);
   zero_chunk(0);
+  for (auto& worker : workers)
+    worker.join();
+#endif
+}
+
+template<typename DataType>
+void copy_local_window(const DataType* src, DataType* dst, const size_t size) {
+  constexpr size_t min_bytes_per_thread = 2lu * 1024lu * 1024lu;
+  constexpr size_t min_elements_per_thread = min_bytes_per_thread / sizeof(DataType);
+  const size_t max_threads = static_cast<size_t>(std::max(1, thread_budget::worker_threads()));
+  const size_t nthreads = min(max_threads, (size + min_elements_per_thread - 1) / min_elements_per_thread);
+  if (nthreads <= 1) {
+    copy_n(src, size, dst);
+    return;
+  }
+
+  const size_t chunk = (size + nthreads - 1) / nthreads;
+  auto copy_chunk = [src, dst, size, chunk](const size_t thread) {
+    const size_t begin = min(size, thread * chunk);
+    const size_t end = min(size, begin + chunk);
+    if (begin < end)
+      copy_n(src + begin, end - begin, dst + begin);
+  };
+
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(static) num_threads(static_cast<int>(nthreads)) proc_bind(close)
+  for (size_t i = 0; i < nthreads; ++i)
+    copy_chunk(i);
+#else
+  vector<thread> workers;
+  workers.reserve(nthreads - 1);
+  for (size_t i = 1; i != nthreads; ++i)
+    workers.emplace_back(copy_chunk, i);
+  copy_chunk(0);
   for (auto& worker : workers)
     worker.join();
 #endif
@@ -241,13 +275,13 @@ RMAWindow<DataType>& RMAWindow<DataType>::operator=(const RMAWindow<DataType>& o
   assert(loc == o.localsize());
   if (is_local_storage() && o.is_local_storage()) {
     if (loc)
-      copy_n(o.win_base_, loc, win_base_);
+      copy_local_window(o.win_base_, win_base_, loc);
     return *this;
   }
   fence();
   o.fence();
   if (loc)
-    copy_n(o.win_base_, loc, win_base_);
+    copy_local_window(o.win_base_, win_base_, loc);
   fence_local();
   o.fence_local();
   mpi__->barrier();

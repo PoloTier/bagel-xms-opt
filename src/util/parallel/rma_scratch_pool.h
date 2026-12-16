@@ -3,6 +3,7 @@
 
 #include <bagel_config.h>
 #include <src/smith/smith_opt_config.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cinttypes>
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -171,6 +173,75 @@ inline void register_active_locked(PoolState& s,
   }
 }
 
+inline BlockNode* detach_tail_for_limit_locked(PoolState& s, const size_t target_pooled_bytes) noexcept {
+  BlockNode* evicted = nullptr;
+  while (s.pooled_bytes > target_pooled_bytes && s.pool_head) {
+    BlockNode** tail = &s.pool_head;
+    while ((*tail)->next) tail = &(*tail)->next;
+    BlockNode* ev = *tail;
+    *tail = nullptr;
+    s.pooled_bytes -= ev->size;
+    ++s.pool_evictions;
+    ev->next = evicted;
+    evicted = ev;
+  }
+  return evicted;
+}
+
+inline void munmap_detached_list(PoolState& s, BlockNode* evicted) noexcept {
+  if (!evicted) return;
+  const bool record_detail = s.stats_detail_seen.load(std::memory_order_relaxed);
+  double total_ms = 0.0;
+  size_t ncalls = 0;
+  while (evicted) {
+    BlockNode* ev = evicted;
+    evicted = ev->next;
+    const double tm0 = record_detail ? PoolState::now_ms() : 0.0;
+    if (munmap(ev->base, ev->size) != 0) {
+      std::perror("BAGEL_RMA_SCRATCH munmap");
+    } else if (record_detail) {
+      total_ms += PoolState::now_ms() - tm0;
+      ++ncalls;
+    }
+    delete ev;
+  }
+  if (record_detail && ncalls > 0) {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.detail_munmap_ms += total_ms;
+    s.detail_munmap_calls += ncalls;
+  }
+}
+
+inline size_t compute_effective_pool_max_bytes(const smith_opt::SmithOptConfig& cfg,
+                                               const size_t peak_bytes,
+                                               const size_t pooled_bytes,
+                                               const size_t probe_size,
+                                               size_t* avail_out = nullptr) noexcept {
+  const size_t configured = smith_opt::mib_to_bytes_clamped(cfg.rma_scratch_pool_max_mb);
+  if (cfg.rma_scratch_pool_max_mb_set) {
+    if (avail_out) *avail_out = std::numeric_limits<size_t>::max();
+    return configured;
+  }
+  // Zero-syscall fast path whenever keeping/probing fits within the 2 GiB baseline cap.
+  if (pooled_bytes <= configured && probe_size <= configured && pooled_bytes + probe_size <= configured) {
+    if (avail_out) *avail_out = std::numeric_limits<size_t>::max();
+    return configured;
+  }
+  constexpr size_t max_auto_cap = 16ull * 1024 * 1024 * 1024;
+  constexpr size_t min_free_keep = 4ull * 1024 * 1024 * 1024;
+  const size_t avail = thread_budget::available_extra_worker_bytes(0, configured, cfg.rma_scratch_dir);
+  if (avail_out) *avail_out = avail;
+  const size_t total_headroom = (avail <= std::numeric_limits<size_t>::max() - pooled_bytes)
+      ? (avail + pooled_bytes) : std::numeric_limits<size_t>::max();
+  const size_t two_probe = (probe_size <= max_auto_cap / 2) ? (2 * probe_size) : max_auto_cap;
+  const size_t working_target = std::max<size_t>(configured, std::max<size_t>(peak_bytes / 2, two_probe));
+  const size_t headroom_cap = total_headroom / 3;
+  size_t eff = std::min<size_t>(max_auto_cap, std::min<size_t>(working_target, headroom_cap));
+  if (avail >= min_free_keep && eff < configured)
+    eff = configured;
+  return eff;
+}
+
 }  // namespace detail
 
 inline bool try_allocate(const size_t bytes, void*& base_out) {
@@ -189,12 +260,34 @@ inline bool try_allocate(const size_t bytes, void*& base_out) {
   if (detail_on) s.stats_detail_seen.store(true, std::memory_order_relaxed);
 
   // Fast path: reuse an existing pooled BlockNode in a single lock with zero heap allocation.
+  size_t snap_pooled = 0;
+  size_t snap_peak = 0;
   if (pool_on) {
     std::lock_guard<std::mutex> lock(s.mutex);
     if (detail::BlockNode* node = detail::pop_pooled_locked(s, bytes)) {
       detail::register_active_locked(s, node, /*reused=*/true, cfg);
       base_out = node->base;
       return true;
+    }
+    snap_pooled = s.pooled_bytes;
+    snap_peak = s.peak_bytes;
+  }
+
+  // On a large pool miss under auto sizing, proactively trim pooled blocks only if
+  // headroom is getting tight so idle pooled memory never stacks onto a new peak.
+  if (pool_on && !cfg.rma_scratch_pool_max_mb_set && snap_pooled > 0 && bytes >= 64ull * 1024 * 1024) {
+    size_t avail = 0;
+    const size_t eff_cap = detail::compute_effective_pool_max_bytes(cfg, snap_peak, snap_pooled, bytes, &avail);
+    if (snap_pooled > eff_cap || avail < bytes + 1024ull * 1024 * 1024) {
+      const size_t trim_target = (avail < bytes + 1024ull * 1024 * 1024)
+          ? ((snap_pooled > bytes) ? std::min<size_t>(eff_cap, snap_pooled - bytes) : 0)
+          : eff_cap;
+      detail::BlockNode* evicted = nullptr;
+      {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        evicted = detail::detach_tail_for_limit_locked(s, trim_target);
+      }
+      detail::munmap_detached_list(s, evicted);
     }
   }
 
@@ -236,6 +329,8 @@ inline bool release(void* base) noexcept {
   try {
     auto& s = detail::state();
     detail::BlockNode* item = nullptr;
+    size_t snap_pooled = 0;
+    size_t snap_peak = 0;
     {
       std::lock_guard<std::mutex> lock(s.mutex);
       detail::BlockNode** link = &s.active_head;
@@ -244,6 +339,10 @@ inline bool release(void* base) noexcept {
       if (item) {
         *link = item->next;
         item->next = nullptr;
+        s.current_bytes -= item->size;
+        ++s.frees;
+        snap_pooled = s.pooled_bytes;
+        snap_peak = s.peak_bytes;
       }
     }
     if (!item) return false;
@@ -252,61 +351,35 @@ inline bool release(void* base) noexcept {
     const bool pool_on = cfg.enabled && cfg.rma_scratch_enabled && cfg.rma_scratch_pool;
     const bool detail_on = cfg.rma_scratch_stats_detail;
     if (detail_on) s.stats_detail_seen.store(true, std::memory_order_relaxed);
-    const size_t pool_max_bytes = smith_opt::mib_to_bytes_clamped(cfg.rma_scratch_pool_max_mb);
+    // Compute effective pool limit outside the mutex so kernel/cgroup queries never block other threads.
+    const size_t pool_max_bytes = pool_on
+        ? detail::compute_effective_pool_max_bytes(cfg, snap_peak, snap_pooled, item->size)
+        : 0;
 
     bool kept = false;
-    {
-      std::unique_lock<std::mutex> lock(s.mutex);
-      s.current_bytes -= item->size;
-      ++s.frees;
-      if (pool_on && item->size <= pool_max_bytes) {
-        while (s.pooled_bytes + item->size > pool_max_bytes && s.pool_head) {
-          detail::BlockNode** tail = &s.pool_head;
-          while ((*tail)->next) tail = &(*tail)->next;
-          detail::BlockNode* ev = *tail;
-          *tail = nullptr;
-          s.pooled_bytes -= ev->size;
-          ++s.pool_evictions;
-          void* ebase = ev->base;
-          const size_t esize = ev->size;
-          delete ev;
-          const bool record_detail = s.stats_detail_seen.load(std::memory_order_relaxed);
-          lock.unlock();
-          const double tm0 = record_detail ? detail::PoolState::now_ms() : 0.0;
-          if (munmap(ebase, esize) != 0)
-            std::perror("BAGEL_RMA_SCRATCH munmap");
-          const double dtm = record_detail ? (detail::PoolState::now_ms() - tm0) : 0.0;
-          lock.lock();
-          if (record_detail) {
-            s.detail_munmap_ms += dtm;
-            ++s.detail_munmap_calls;
-          }
-        }
-        if (s.pooled_bytes + item->size <= pool_max_bytes) {
-          // Reuse item node directly without heap allocation inside destructor/release (P1-9).
-          item->next = s.pool_head;
-          s.pool_head = item;
-          s.pooled_bytes += item->size;
-          if (s.peak_pooled_bytes < s.pooled_bytes) s.peak_pooled_bytes = s.pooled_bytes;
-          if (s.peak_total_mapped_bytes < s.current_bytes + s.pooled_bytes)
-            s.peak_total_mapped_bytes = s.current_bytes + s.pooled_bytes;
-          kept = true;
-        }
+    detail::BlockNode* evicted = nullptr;
+    if (pool_on && item->size <= pool_max_bytes) {
+      std::lock_guard<std::mutex> lock(s.mutex);
+      if (s.pooled_bytes + item->size > pool_max_bytes) {
+        const size_t keep_budget = pool_max_bytes - item->size;
+        evicted = detail::detach_tail_for_limit_locked(s, keep_budget);
+      }
+      if (s.pooled_bytes + item->size <= pool_max_bytes) {
+        // Reuse item node directly without heap allocation inside destructor/release (P1-9).
+        item->next = s.pool_head;
+        s.pool_head = item;
+        s.pooled_bytes += item->size;
+        if (s.peak_pooled_bytes < s.pooled_bytes) s.peak_pooled_bytes = s.pooled_bytes;
+        if (s.peak_total_mapped_bytes < s.current_bytes + s.pooled_bytes)
+          s.peak_total_mapped_bytes = s.current_bytes + s.pooled_bytes;
+        kept = true;
       }
     }
+    detail::munmap_detached_list(s, evicted);
 
     if (!kept) {
-      const bool record_detail = s.stats_detail_seen.load(std::memory_order_relaxed);
-      const double tm0 = record_detail ? detail::PoolState::now_ms() : 0.0;
-      if (munmap(item->base, item->size) != 0)
-        std::perror("BAGEL_RMA_SCRATCH munmap");
-      if (record_detail) {
-        const double dtm = detail::PoolState::now_ms() - tm0;
-        std::lock_guard<std::mutex> lock(s.mutex);
-        s.detail_munmap_ms += dtm;
-        ++s.detail_munmap_calls;
-      }
-      delete item;
+      item->next = nullptr;
+      detail::munmap_detached_list(s, item);
     }
     return true;
   } catch (...) {

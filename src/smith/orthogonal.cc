@@ -1426,7 +1426,7 @@ void Orthogonal_Basis::transform_to_orthogonal(shared_ptr<const MultiTensor_<dou
           for (auto& i2 : closed_)
             for (auto& i1 : virt_)
               for (auto& i0 : closed_)
-                if (dst->is_local(i0, i1, i2, i3))
+                if (dst->is_local(i0, i1, i2, i3) && src->exists(i0, i1, i2, i3) && src->exists(i0, i3, i2, i1))
                   tiles.push_back(T4{i0.size(), i1.size(), i2.size(), i3.size(),
                       block_offset(*src, i0, i1, i2, i3),
                       block_offset(*src, i0, i3, i2, i1),
@@ -1467,7 +1467,8 @@ void Orthogonal_Basis::transform_to_orthogonal(shared_ptr<const MultiTensor_<dou
           for (auto& i2 : closed_)
             for (auto& i1 : virt_)
               for (auto& i0 : closed_)
-                if (dst->is_local(i0, i1, i2, i3)) tiles.push_back(T4{i0, i1, i2, i3});
+                if (dst->is_local(i0, i1, i2, i3) && src->exists(i0, i1, i2, i3) && src->exists(i0, i3, i2, i1))
+                  tiles.push_back(T4{i0, i1, i2, i3});
         run_parallel_tiles(tiles.size(), [&](size_t idx) {
           const auto& tb = tiles[idx];
           unique_ptr<double[]> data0 = src->get_block(tb.i0, tb.i1, tb.i2, tb.i3);
@@ -1480,7 +1481,7 @@ void Orthogonal_Basis::transform_to_orthogonal(shared_ptr<const MultiTensor_<dou
           for (auto& i2 : closed_)
             for (auto& i1 : virt_)
               for (auto& i0 : closed_) {
-                if (!dst->is_local(i0, i1, i2, i3)) continue;
+                if (!dst->is_local(i0, i1, i2, i3) || !src->exists(i0, i1, i2, i3) || !src->exists(i0, i3, i2, i1)) continue;
                 unique_ptr<double[]> data0 = src->get_block(i0, i1, i2, i3);
                 const unique_ptr<double[]> data1 = src->get_block(i0, i3, i2, i1);
                 sort_indices<0,3,2,1,2,12,1,12>(data1, data0, i0.size(), i3.size(), i2.size(), i1.size());

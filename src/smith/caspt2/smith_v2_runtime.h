@@ -1455,6 +1455,10 @@ inline bool& tls_skip_aibj_output() noexcept {
   static thread_local bool flag = false;
   return flag;
 }
+inline bool& tls_only_aibj_input() noexcept {
+  static thread_local bool flag = false;
+  return flag;
+}
 }  // namespace detail_schur
 
 // Thread-local scope guard instructing the V2 executor to skip writing the
@@ -1473,16 +1477,334 @@ struct ScopedSkipAibjOutput {
   ScopedSkipAibjOutput& operator=(const ScopedSkipAibjOutput&) = delete;
 };
 
+// Thread-local scope guard instructing the V2 executor that input tensor "t2"
+// is non-zero ONLY in its (closed, virt, closed, virt) aibj sector (used for
+// exact A_RD * x_D^(0) evaluation during Schur-complement initialization).
+struct ScopedOnlyAibjInput {
+  bool prev = false;
+  explicit ScopedOnlyAibjInput(const bool enable = true) noexcept
+      : prev(detail_schur::tls_only_aibj_input()) {
+    detail_schur::tls_only_aibj_input() = enable;
+  }
+  ~ScopedOnlyAibjInput() noexcept {
+    detail_schur::tls_only_aibj_input() = prev;
+  }
+  ScopedOnlyAibjInput(const ScopedOnlyAibjInput&) = delete;
+  ScopedOnlyAibjInput& operator=(const ScopedOnlyAibjInput&) = delete;
+};
+
+inline bool should_skip_aibj_output_table(const PlanTable& table,
+                                          const int target_slot,
+                                          const int out_rank,
+                                          const int* out_spaces) noexcept {
+  if (!detail_schur::tls_skip_aibj_output()) return false;
+  if (target_slot != 0 || out_rank != 4 || table.num_outputs <= 0) return false;
+  const char* name = table.tensor_names[0];
+  return name && name[0] == 'r' && name[1] == '\0' &&
+         out_spaces[0] == 0 && out_spaces[1] == 2 &&
+         out_spaces[2] == 0 && out_spaces[3] == 2;
+}
+
 inline bool should_skip_aibj_output(const ExecState& st,
                                     const int target_slot,
                                     const int out_rank,
                                     const int* out_spaces) noexcept {
-  if (!detail_schur::tls_skip_aibj_output()) return false;
-  if (target_slot != 0 || out_rank != 4 || st.table.num_outputs <= 0) return false;
-  const char* name = st.table.tensor_names[0];
-  return name && name[0] == 'r' && name[1] == '\0' &&
-         out_spaces[0] == 0 && out_spaces[1] == 2 &&
-         out_spaces[2] == 0 && out_spaces[3] == 2;
+  return should_skip_aibj_output_table(st.table, target_slot, out_rank, out_spaces);
+}
+
+inline bool build_schur_active_plan(const PlanTable& table,
+                                    const bool diagonal,
+                                    const bool has_weight,
+                                    const bool pair_k40,
+                                    std::vector<uint8_t>& step_live,
+                                    std::vector<uint8_t>& ext_needed) {
+  const bool skip_out = detail_schur::tls_skip_aibj_output();
+  const bool only_in = detail_schur::tls_only_aibj_input();
+  if (!skip_out && !only_in) return false;
+  if (table.num_outputs <= 0 || !table.tensor_names[0]) return false;
+  const char* out0 = table.tensor_names[0];
+  if (!(out0[0] == 'r' && out0[1] == '\0')) return false;
+
+  int t2_slot = -1;
+  if (only_in) {
+    for (int s = table.first_ext; s < table.first_ext + table.num_ext; ++s) {
+      const char* nm = table.tensor_names[s];
+      if (nm && nm[0] == 't' && nm[1] == '2' && nm[2] == '\0') {
+        t2_slot = s;
+        break;
+      }
+    }
+    if (t2_slot < 0) return false;
+  }
+
+  const size_t nslots = static_cast<size_t>(table.num_slots);
+  const size_t nsteps = static_cast<size_t>(table.num_steps);
+  std::vector<uint8_t> slot_nonzero(nslots, 0);
+  for (int s = table.first_ext; s < table.first_ext + table.num_ext; ++s)
+    slot_nonzero[static_cast<size_t>(s)] = 1;
+  if (only_in && t2_slot >= 0)
+    slot_nonzero[static_cast<size_t>(t2_slot)] = 0;  // handled per-sector below
+
+  auto is_aibj_spaces4 = [](const int* sp) noexcept -> bool {
+    return sp[0] == 0 && sp[1] == 2 && sp[2] == 0 && sp[3] == 2;
+  };
+  auto linear_term_reads_aibj_t2 = [&](const LinearTermSpec& lt, const int* view_spaces) noexcept -> bool {
+    if (lt.rank != 4) return false;
+    int src_sp[4] = {-1, -1, -1, -1};
+    for (int p = 0; p < 4; ++p) {
+      const int dst_ax = lt.perm[p];
+      if (dst_ax < 0 || dst_ax >= 4) return false;
+      src_sp[dst_ax] = view_spaces[p];
+    }
+    return is_aibj_spaces4(src_sp);
+  };
+  auto ov_nonzero = [&](const OperandViewDesc& ov) -> bool {
+    if (!ov.is_linear_comb) {
+      if (ov.direct_slot < 0) return false;
+      if (only_in && ov.direct_slot == t2_slot)
+        return ov.rank == 4 && is_aibj_spaces4(ov.spaces);
+      return slot_nonzero[static_cast<size_t>(ov.direct_slot)] != 0;
+    }
+    for (int i = 0; i < ov.n_terms; ++i) {
+      const LinearTermSpec& lt = ov.terms[i];
+      if (!guard_active(lt.guard, diagonal, has_weight)) continue;
+      if (only_in && lt.tensor_slot == t2_slot) {
+        if (linear_term_reads_aibj_t2(lt, ov.spaces)) return true;
+      } else if (slot_nonzero[static_cast<size_t>(lt.tensor_slot)] != 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto gemm_nonzero = [&](const GemmSpec& g) -> bool {
+    if (!guard_active(g.guard, diagonal, has_weight)) return false;
+    if (should_skip_aibj_output_table(table, g.target_slot, g.out_rank, g.out_spaces)) return false;
+    return ov_nonzero(g.opA) && ov_nonzero(g.opB);
+  };
+  auto linear_nonzero = [&](const LinearSpec& ls) -> bool {
+    if (should_skip_aibj_output_table(table, ls.target_slot, ls.out_rank, ls.out_spaces)) return false;
+    for (int i = 0; i < ls.n_terms; ++i) {
+      const LinearTermSpec& lt = ls.terms[i];
+      if (!guard_active(lt.guard, diagonal, has_weight)) continue;
+      if (only_in && lt.tensor_slot == t2_slot) {
+        if (linear_term_reads_aibj_t2(lt, ls.out_spaces)) return true;
+      } else if (slot_nonzero[static_cast<size_t>(lt.tensor_slot)] != 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Pass 1 (Forward): zero propagation & AllocTemp/FreeTemp pairing.
+  std::vector<uint8_t> step_nonzero(nsteps, 0);
+  std::vector<int> cur_alloc_step(nslots, -1);
+  std::vector<int> matching_free_step(nsteps, -1);
+  for (int si = 0; si < table.num_steps; ++si) {
+    const StepRef& sr = table.steps[si];
+    if (sr.kind == 0) {
+      const size_t sl = static_cast<size_t>(sr.sub_idx);
+      slot_nonzero[sl] = 0;
+      cur_alloc_step[sl] = si;
+    } else if (sr.kind == 1) {
+      const size_t sl = static_cast<size_t>(sr.sub_idx);
+      slot_nonzero[sl] = 0;
+      if (cur_alloc_step[sl] >= 0) {
+        matching_free_step[static_cast<size_t>(cur_alloc_step[sl])] = si;
+        cur_alloc_step[sl] = -1;
+      }
+    } else if (sr.kind == 2) {
+      const GemmSpec& g = table.gemms[sr.sub_idx];
+      if (gemm_nonzero(g)) {
+        step_nonzero[static_cast<size_t>(si)] = 1;
+        slot_nonzero[static_cast<size_t>(g.target_slot)] = 1;
+      }
+    } else if (sr.kind == 3) {
+      const LinearSpec& ls = table.linears[sr.sub_idx];
+      if (linear_nonzero(ls)) {
+        step_nonzero[static_cast<size_t>(si)] = 1;
+        slot_nonzero[static_cast<size_t>(ls.target_slot)] = 1;
+      }
+    } else if (sr.kind == 4) {
+      const DdotSpec& d = table.ddots[sr.sub_idx];
+      if (guard_active(d.guard, diagonal, has_weight) &&
+          ov_nonzero(d.opA) && (d.is_unary_trace || ov_nonzero(d.opB))) {
+        step_nonzero[static_cast<size_t>(si)] = 1;
+        slot_nonzero[static_cast<size_t>(d.target_slot)] = 1;
+      }
+    } else if (sr.kind == 5) {
+      const PairedSpec& ps = table.paireds[sr.sub_idx];
+      if (!should_skip_aibj_output_table(table, ps.target_slot, ps.out_rank, ps.out_spaces)) {
+        bool any = false;
+        if (pair_k40) {
+          for (int i = 0; i < ps.hg_count && !any; ++i)
+            if (gemm_nonzero(table.gemms[ps.hg_start + i])) any = true;
+          if (!any && ps.hl_idx >= 0 && linear_nonzero(table.linears[ps.hl_idx])) any = true;
+        } else {
+          for (int i = 0; i < ps.fg_count && !any; ++i)
+            if (gemm_nonzero(table.gemms[ps.fg_start + i])) any = true;
+          if (!any && ps.fl_idx >= 0 && linear_nonzero(table.linears[ps.fl_idx])) any = true;
+        }
+        if (any) {
+          step_nonzero[static_cast<size_t>(si)] = 1;
+          slot_nonzero[static_cast<size_t>(ps.target_slot)] = 1;
+        }
+      }
+    } else if (sr.kind == 6) {
+      const OpaqueSpec& op = table.opaques[sr.sub_idx];
+      if (guard_active(op.guard, diagonal, has_weight)) {
+        step_nonzero[static_cast<size_t>(si)] = 1;
+        if (op.out_slot >= 0) slot_nonzero[static_cast<size_t>(op.out_slot)] = 1;
+      }
+    } else if (sr.kind == 7) {
+      const StreamChainSpec& sc = table.streams[sr.sub_idx];
+      const size_t tsl = static_cast<size_t>(sc.temp_slot);
+      slot_nonzero[tsl] = 0;
+      for (int pi = 0; pi < sc.prod_count; ++pi) {
+        const StreamProdSpec& pr = table.stream_prods[sc.prod_start + pi];
+        const bool nz = (pr.kind == 0)
+            ? gemm_nonzero(table.gemms[pr.op_idx])
+            : linear_nonzero(table.linears[pr.op_idx]);
+        if (nz) slot_nonzero[tsl] = 1;
+      }
+      bool any_sink = false;
+      for (int ski = 0; ski < sc.sink_count; ++ski) {
+        const StreamSinkSpec& sk = table.stream_sinks[sc.sink_start + ski];
+        const bool nz = (sk.kind == 0)
+            ? gemm_nonzero(table.gemms[sk.op_idx])
+            : linear_nonzero(table.linears[sk.op_idx]);
+        if (nz) {
+          any_sink = true;
+          slot_nonzero[static_cast<size_t>(sk.target_slot)] = 1;
+        }
+      }
+      slot_nonzero[tsl] = 0;
+      if (any_sink) step_nonzero[static_cast<size_t>(si)] = 1;
+    }
+  }
+
+  // Pass 2 (Backward): liveness propagation from output slots back to producers & external slots.
+  step_live.assign(nsteps, 0);
+  ext_needed.assign(nslots, 0);
+  std::vector<uint8_t> slot_live(nslots, 0);
+  for (int i = 0; i < table.num_outputs; ++i)
+    slot_live[static_cast<size_t>(i)] = 1;
+
+  auto mark_slot_read = [&](const int sl) {
+    if (sl < 0) return;
+    const size_t u = static_cast<size_t>(sl);
+    if (sl >= table.first_temp) slot_live[u] = 1;
+    else if (sl >= table.first_ext) ext_needed[u] = 1;
+  };
+  auto mark_weight_reads = [&](const WeightExpr& w) {
+    for (int ti = 0; ti < w.n_terms; ++ti)
+      for (int ai = 0; ai < w.terms[ti].n_atoms; ++ai)
+        if (w.terms[ti].atoms[ai].kind == 2)
+          mark_slot_read(w.terms[ti].atoms[ai].id);
+  };
+  auto mark_ov_reads = [&](const OperandViewDesc& ov) {
+    if (!ov.is_linear_comb) {
+      mark_slot_read(ov.direct_slot);
+    } else {
+      for (int i = 0; i < ov.n_terms; ++i) {
+        const LinearTermSpec& lt = ov.terms[i];
+        if (!guard_active(lt.guard, diagonal, has_weight)) continue;
+        mark_slot_read(lt.tensor_slot);
+        mark_weight_reads(lt.weight);
+      }
+    }
+  };
+  auto mark_gemm_reads = [&](const GemmSpec& g) {
+    mark_ov_reads(g.opA);
+    mark_ov_reads(g.opB);
+    mark_weight_reads(g.outer_weight);
+  };
+  auto mark_linear_reads = [&](const LinearSpec& ls) {
+    for (int i = 0; i < ls.n_terms; ++i) {
+      if (!guard_active(ls.terms[i].guard, diagonal, has_weight)) continue;
+      mark_slot_read(ls.terms[i].tensor_slot);
+      mark_weight_reads(ls.terms[i].weight);
+    }
+  };
+
+  for (int si = table.num_steps - 1; si >= 0; --si) {
+    const StepRef& sr = table.steps[si];
+    if (sr.kind == 1) {
+      slot_live[static_cast<size_t>(sr.sub_idx)] = 0;
+      continue;
+    }
+    if (sr.kind == 0) {
+      const size_t sl = static_cast<size_t>(sr.sub_idx);
+      if (slot_live[sl]) {
+        step_live[static_cast<size_t>(si)] = 1;
+        const int fsi = matching_free_step[static_cast<size_t>(si)];
+        if (fsi >= 0) step_live[static_cast<size_t>(fsi)] = 1;
+      }
+      slot_live[sl] = 0;
+      continue;
+    }
+    if (!step_nonzero[static_cast<size_t>(si)]) continue;
+    if (sr.kind == 2) {
+      const GemmSpec& g = table.gemms[sr.sub_idx];
+      if (slot_live[static_cast<size_t>(g.target_slot)]) {
+        step_live[static_cast<size_t>(si)] = 1;
+        mark_gemm_reads(g);
+      }
+    } else if (sr.kind == 3) {
+      const LinearSpec& ls = table.linears[sr.sub_idx];
+      if (slot_live[static_cast<size_t>(ls.target_slot)]) {
+        step_live[static_cast<size_t>(si)] = 1;
+        mark_linear_reads(ls);
+      }
+    } else if (sr.kind == 4) {
+      const DdotSpec& d = table.ddots[sr.sub_idx];
+      if (slot_live[static_cast<size_t>(d.target_slot)]) {
+        step_live[static_cast<size_t>(si)] = 1;
+        mark_ov_reads(d.opA);
+        if (!d.is_unary_trace) mark_ov_reads(d.opB);
+        mark_weight_reads(d.outer_weight);
+      }
+    } else if (sr.kind == 5) {
+      const PairedSpec& ps = table.paireds[sr.sub_idx];
+      if (slot_live[static_cast<size_t>(ps.target_slot)]) {
+        step_live[static_cast<size_t>(si)] = 1;
+        if (pair_k40) {
+          for (int i = 0; i < ps.hg_count; ++i) mark_gemm_reads(table.gemms[ps.hg_start + i]);
+          if (ps.hl_idx >= 0) mark_linear_reads(table.linears[ps.hl_idx]);
+        } else {
+          for (int i = 0; i < ps.fg_count; ++i) mark_gemm_reads(table.gemms[ps.fg_start + i]);
+          if (ps.fl_idx >= 0) mark_linear_reads(table.linears[ps.fl_idx]);
+        }
+      }
+    } else if (sr.kind == 6) {
+      const OpaqueSpec& op = table.opaques[sr.sub_idx];
+      if (op.out_slot < 0 || slot_live[static_cast<size_t>(op.out_slot)]) {
+        step_live[static_cast<size_t>(si)] = 1;
+        for (int i = 0; i < op.n_inputs; ++i) mark_slot_read(op.input_slots[i]);
+      }
+    } else if (sr.kind == 7) {
+      const StreamChainSpec& sc = table.streams[sr.sub_idx];
+      bool any_live = false;
+      for (int ski = 0; ski < sc.sink_count && !any_live; ++ski) {
+        const StreamSinkSpec& sk = table.stream_sinks[sc.sink_start + ski];
+        if (slot_live[static_cast<size_t>(sk.target_slot)]) any_live = true;
+      }
+      if (any_live) {
+        step_live[static_cast<size_t>(si)] = 1;
+        for (int pi = 0; pi < sc.prod_count; ++pi) {
+          const StreamProdSpec& pr = table.stream_prods[sc.prod_start + pi];
+          if (pr.kind == 0) mark_gemm_reads(table.gemms[pr.op_idx]);
+          else mark_linear_reads(table.linears[pr.op_idx]);
+        }
+        for (int ski = 0; ski < sc.sink_count; ++ski) {
+          const StreamSinkSpec& sk = table.stream_sinks[sc.sink_start + ski];
+          if (sk.kind == 0) mark_gemm_reads(table.gemms[sk.op_idx]);
+          else mark_linear_reads(table.linears[sk.op_idx]);
+        }
+        slot_live[static_cast<size_t>(sc.temp_slot)] = 0;
+      }
+    }
+  }
+  return true;
 }
 
 inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
@@ -3001,9 +3323,15 @@ class V2QueueTask final : public Task {
       st.refresh_slot_base(i);
     }
 
+    std::vector<uint8_t> schur_step_live;
+    std::vector<uint8_t> schur_ext_needed;
+    const bool use_schur_filter = build_schur_active_plan(
+        table_, st.diagonal, st.has_weight, st.pair_k40, schur_step_live, schur_ext_needed);
+
     // Eagerly resolve active non-lazy external slots & refresh bases
     for (int i = table_.first_ext; i < table_.first_ext + table_.num_ext; ++i) {
       if (!st.used_any[i]) continue;
+      if (use_schur_filter && !schur_ext_needed[static_cast<size_t>(i)]) continue;
       if (!st.slots[i] && !st.lazy_large_gamma[i]) {
         const int gid = parse_gamma_id(table_.tensor_names[i]);
         if (gid >= 0 && st.resolve_gamma) {
@@ -3032,6 +3360,7 @@ class V2QueueTask final : public Task {
     }
 
     for (int si = 0; si < table_.num_steps; ++si) {
+      if (use_schur_filter && !schur_step_live[static_cast<size_t>(si)]) continue;
       const StepRef& sr = table_.steps[si];
       if (do_trace) {
         std::cerr << "[V2_TRACE] step " << si << " kind=" << sr.kind << " sub=" << sr.sub_idx

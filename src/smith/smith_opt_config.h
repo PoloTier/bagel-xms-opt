@@ -114,6 +114,7 @@ struct SmithOptConfig {
   size_t rma_scratch_min_bytes = 8388608;
   bool rma_scratch_pool = true;
   size_t rma_scratch_pool_max_mb = 2048;
+  bool rma_scratch_pool_max_mb_set = false;
   bool rma_scratch_stats_detail = false;
 
   // General multi-module optimizations (pure-JSON controls)
@@ -363,10 +364,16 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
       throw std::invalid_argument("smith_opt.rma_scratch.min_bytes must be > 0");
     cfg.rma_scratch_min_bytes = static_cast<size_t>(min_b);
     cfg.rma_scratch_pool = rma->get<bool>("pool", true);
-    const long long max_mb = rma->get<long long>("pool_max_mb", 2048LL);
-    if (max_mb < 0)
-      throw std::invalid_argument("smith_opt.rma_scratch.pool_max_mb must be >= 0");
-    cfg.rma_scratch_pool_max_mb = static_cast<size_t>(max_mb);
+    if (rma->get_child_optional("pool_max_mb")) {
+      cfg.rma_scratch_pool_max_mb_set = true;
+      const long long max_mb = rma->get<long long>("pool_max_mb", 2048LL);
+      if (max_mb < 0)
+        throw std::invalid_argument("smith_opt.rma_scratch.pool_max_mb must be >= 0");
+      cfg.rma_scratch_pool_max_mb = static_cast<size_t>(max_mb);
+    } else {
+      cfg.rma_scratch_pool_max_mb = 2048;
+      cfg.rma_scratch_pool_max_mb_set = false;
+    }
     cfg.rma_scratch_stats_detail = rma->get<bool>("stats_detail", false);
   } else {
     cfg.rma_scratch_enabled = true;
@@ -374,6 +381,7 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
     cfg.rma_scratch_min_bytes = 8388608;
     cfg.rma_scratch_pool = true;
     cfg.rma_scratch_pool_max_mb = 2048;
+    cfg.rma_scratch_pool_max_mb_set = false;
     cfg.rma_scratch_stats_detail = false;
   }
 
