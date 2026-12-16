@@ -86,10 +86,10 @@ void CASSecond::compute() {
     if (!casopt_cfg.memory_mib_set) {
       const auto mem_snap = thread_budget::query_memory_snapshot();
       if (mem_snap.available_bytes > 0) {
-        constexpr size_t kMinAutoBytes = 4096ULL * 1024ULL * 1024ULL;
-        constexpr size_t kMaxAutoBytes = 16384ULL * 1024ULL * 1024ULL;
-        const size_t min_bytes = std::min(kMinAutoBytes, mem_snap.available_bytes / 2ULL);
-        budget_bytes = std::max(min_bytes, std::min(kMaxAutoBytes, mem_snap.available_bytes / 4ULL));
+        constexpr size_t kMinAutoBytes = static_cast<size_t>(4096) * 1024 * 1024;
+        constexpr size_t kMaxAutoBytes = static_cast<size_t>(16384) * 1024 * 1024;
+        const size_t min_bytes = std::min<size_t>(kMinAutoBytes, mem_snap.available_bytes / 2);
+        budget_bytes = std::max<size_t>(min_bytes, std::min<size_t>(kMaxAutoBytes, mem_snap.available_bytes / 4));
       }
     }
     if (need_bytes <= budget_bytes) {
