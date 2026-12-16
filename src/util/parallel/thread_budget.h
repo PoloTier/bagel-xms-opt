@@ -11,7 +11,20 @@
 
 #include <bagel_config.h>
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <sstream>
+#include <string>
+#ifdef __linux__
+#include <sys/statvfs.h>
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -63,6 +76,301 @@ inline int worker_threads() {
 #endif
 }
 
+// Thread-safe exception capture for OpenMP parallel regions (P1-1).
+// Prevents exceptions from escaping parallel regions (which would call std::terminate).
+// Usage:
+//   ParallelExceptionSlot exc;
+//   #pragma omp parallel ...
+//   {
+//     std::unique_ptr<Worker> worker;
+//     exc.run([&]() { worker.reset(new Worker(...)); });
+//     #pragma omp for schedule(dynamic, 1)
+//     for (int i = 0; i < n; ++i) {
+//       if (exc.has_exception() || !worker) continue;
+//       exc.run([&]() { ... });
+//     }
+//   }
+//   exc.rethrow_if_any();
+class ParallelExceptionSlot {
+  std::mutex mu_;
+  std::exception_ptr first_;
+  std::atomic<bool> failed_{false};
+ public:
+  ParallelExceptionSlot() = default;
+  ParallelExceptionSlot(const ParallelExceptionSlot&) = delete;
+  ParallelExceptionSlot& operator=(const ParallelExceptionSlot&) = delete;
+
+  bool has_exception() const noexcept {
+    return failed_.load(std::memory_order_acquire);
+  }
+
+  void capture_current() noexcept {
+    std::exception_ptr cur = std::current_exception();
+    if (!cur) return;
+    try {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!first_) {
+        first_ = std::move(cur);
+        failed_.store(true, std::memory_order_release);
+      }
+    } catch (...) {
+      failed_.store(true, std::memory_order_release);
+    }
+  }
+
+  template <typename Fn>
+  bool run(Fn&& fn) noexcept {
+    if (has_exception()) return false;
+    try {
+      fn();
+      return true;
+    } catch (...) {
+      capture_current();
+      return false;
+    }
+  }
+
+  void rethrow_if_any() const {
+    if (first_) std::rethrow_exception(first_);
+  }
+};
+
+struct MemorySnapshot {
+  size_t job_limit_bytes = 0;   // min(cgroup memory limit, host MemTotal)
+  size_t live_bytes = 0;        // current process RSS (or cgroup non-reclaimable usage)
+  size_t available_bytes = 0;   // estimated RAM headroom before safety margin
+  size_t scratch_total_bytes = 0;
+  size_t scratch_avail_bytes = 0;
+};
+
+namespace detail {
+
+inline bool read_u64_file(const std::string& path, size_t& out) noexcept {
+  try {
+    std::ifstream ifs(path);
+    if (!ifs) return false;
+    std::string tok;
+    if (!(ifs >> tok)) return false;
+    if (tok == "max" || tok == "unlimited") return false;
+    char* endp = nullptr;
+    const unsigned long long v = std::strtoull(tok.c_str(), &endp, 10);
+    if (endp == tok.c_str() || (endp && *endp != '\0')) return false;
+    out = static_cast<size_t>(v);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+inline bool read_kb_field(const std::string& path, const char* key, size_t& bytes_out) noexcept {
+  try {
+    std::ifstream ifs(path);
+    if (!ifs) return false;
+    const size_t key_len = std::char_traits<char>::length(key);
+    std::string line;
+    while (std::getline(ifs, line)) {
+      if (line.size() >= key_len && line.compare(0, key_len, key) == 0) {
+        const char* p = line.c_str() + key_len;
+        while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ':')) ++p;
+        char* endp = nullptr;
+        const unsigned long long kb = std::strtoull(p, &endp, 10);
+        if (endp == p) return false;
+        constexpr unsigned long long max_kb = std::numeric_limits<size_t>::max() / 1024ull;
+        bytes_out = (kb >= max_kb) ? std::numeric_limits<size_t>::max() : static_cast<size_t>(kb * 1024ull);
+        return true;
+      }
+    }
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
+inline bool read_key_bytes_file(const std::string& path, const char* key, size_t& out) noexcept {
+  try {
+    std::ifstream ifs(path);
+    if (!ifs) return false;
+    std::string k;
+    unsigned long long v = 0;
+    while (ifs >> k >> v) {
+      if (k == key) {
+        out = static_cast<size_t>(v);
+        return true;
+      }
+    }
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
+}  // namespace detail
+
+// Introspect Linux cgroup v1/v2 memory limits, /proc/meminfo, /proc/self/status,
+// and optional scratch filesystem free space (pure kernel files, zero env vars).
+inline MemorySnapshot query_memory_snapshot(const std::string& scratch_dir = std::string()) noexcept {
+  MemorySnapshot snap;
+#ifdef __linux__
+  try {
+    size_t mem_total = 0;
+    size_t mem_avail = 0;
+    detail::read_kb_field("/proc/meminfo", "MemTotal:", mem_total);
+    if (!detail::read_kb_field("/proc/meminfo", "MemAvailable:", mem_avail)) {
+      detail::read_kb_field("/proc/meminfo", "MemFree:", mem_avail);
+    }
+    size_t vm_rss = 0;
+    detail::read_kb_field("/proc/self/status", "VmRSS:", vm_rss);
+
+    size_t cg_limit = 0;
+    size_t cg_nonreclaim = 0;
+    bool have_cg_limit = false;
+    {
+      std::ifstream cg("/proc/self/cgroup");
+      std::string line;
+      while (cg && std::getline(cg, line)) {
+        const size_t c1 = line.find(':');
+        if (c1 == std::string::npos) continue;
+        const size_t c2 = line.find(':', c1 + 1);
+        if (c2 == std::string::npos) continue;
+        const std::string ctrls = line.substr(c1 + 1, c2 - c1 - 1);
+        std::string rel = line.substr(c2 + 1);
+        if (rel.empty()) rel = "/";
+        if (rel[0] != '/') rel.insert(rel.begin(), '/');
+
+        if (ctrls.empty()) {
+          // cgroup v2 unified hierarchy: walk from leaf up to root for minimum finite memory.max
+          std::string cur = rel;
+          while (true) {
+            const std::string base = (cur == "/") ? "/sys/fs/cgroup" : ("/sys/fs/cgroup" + cur);
+            size_t lim = 0;
+            if (detail::read_u64_file(base + "/memory.max", lim) && lim > 0) {
+              if (!have_cg_limit || lim < cg_limit) {
+                cg_limit = lim;
+                have_cg_limit = true;
+              }
+            }
+            if (cur == "/" || cur.empty()) break;
+            const size_t slash = cur.find_last_of('/');
+            cur = (slash == 0 || slash == std::string::npos) ? "/" : cur.substr(0, slash);
+          }
+          const std::string leaf = (rel == "/") ? "/sys/fs/cgroup" : ("/sys/fs/cgroup" + rel);
+          size_t anon = 0, shmem = 0, cur_bytes = 0;
+          const bool has_anon = detail::read_key_bytes_file(leaf + "/memory.stat", "anon", anon);
+          const bool has_shmem = detail::read_key_bytes_file(leaf + "/memory.stat", "shmem", shmem);
+          if (has_anon || has_shmem) {
+            cg_nonreclaim = anon + shmem;
+          } else if (detail::read_u64_file(leaf + "/memory.current", cur_bytes)) {
+            cg_nonreclaim = cur_bytes;
+          }
+        } else {
+          // cgroup v1: check if "memory" is among comma-separated controllers
+          bool is_mem = false;
+          size_t pos = 0;
+          while (pos < ctrls.size()) {
+            const size_t comma = ctrls.find(',', pos);
+            const std::string tok = (comma == std::string::npos)
+                ? ctrls.substr(pos) : ctrls.substr(pos, comma - pos);
+            if (tok == "memory") { is_mem = true; break; }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+          }
+          if (is_mem) {
+            std::string cur = rel;
+            while (true) {
+              const std::string base = (cur == "/") ? "/sys/fs/cgroup/memory" : ("/sys/fs/cgroup/memory" + cur);
+              size_t lim = 0;
+              if (detail::read_u64_file(base + "/memory.limit_in_bytes", lim) &&
+                  lim > 0 && lim < (1ull << 60)) {
+                if (!have_cg_limit || lim < cg_limit) {
+                  cg_limit = lim;
+                  have_cg_limit = true;
+                }
+              }
+              if (cur == "/" || cur.empty()) break;
+              const size_t slash = cur.find_last_of('/');
+              cur = (slash == 0 || slash == std::string::npos) ? "/" : cur.substr(0, slash);
+            }
+            const std::string leaf = (rel == "/") ? "/sys/fs/cgroup/memory" : ("/sys/fs/cgroup/memory" + rel);
+            size_t rss_v1 = 0, shmem_v1 = 0, usage_v1 = 0;
+            const bool has_rss = detail::read_key_bytes_file(leaf + "/memory.stat", "total_rss", rss_v1) ||
+                                 detail::read_key_bytes_file(leaf + "/memory.stat", "rss", rss_v1);
+            const bool has_sh = detail::read_key_bytes_file(leaf + "/memory.stat", "total_shmem", shmem_v1) ||
+                                detail::read_key_bytes_file(leaf + "/memory.stat", "shmem", shmem_v1);
+            if (has_rss || has_sh) {
+              cg_nonreclaim = rss_v1 + shmem_v1;
+            } else if (detail::read_u64_file(leaf + "/memory.usage_in_bytes", usage_v1)) {
+              cg_nonreclaim = usage_v1;
+            }
+          }
+        }
+      }
+    }
+
+    if (mem_total > 0) {
+      const bool cg_active = have_cg_limit && cg_limit < mem_total;
+      snap.job_limit_bytes = cg_active ? cg_limit : mem_total;
+      snap.live_bytes = cg_active ? std::max(vm_rss, cg_nonreclaim) : vm_rss;
+      size_t avail = mem_avail;
+      if (cg_active) {
+        const size_t cg_avail = (cg_limit > snap.live_bytes) ? (cg_limit - snap.live_bytes) : 0;
+        avail = (avail > 0) ? std::min(avail, cg_avail) : cg_avail;
+      }
+      snap.available_bytes = avail;
+    }
+
+    if (!scratch_dir.empty()) {
+      struct statvfs st;
+      if (statvfs(scratch_dir.c_str(), &st) == 0 && st.f_frsize > 0) {
+        const size_t fr = static_cast<size_t>(st.f_frsize);
+        snap.scratch_total_bytes = static_cast<size_t>(st.f_blocks) * fr;
+        snap.scratch_avail_bytes = static_cast<size_t>(st.f_bavail) * fr;
+      }
+    }
+  } catch (...) {
+    snap = MemorySnapshot{};
+  }
+#else
+  (void)scratch_dir;
+#endif
+  return snap;
+}
+
+// Compute safe extra-worker memory headroom:
+//   B_available = available - safety - reserved_bytes
+// where safety reserves max(20% of job_limit, min(50% of job_limit, 2 GiB)).
+// If scratch_dir is provided (for RMA-window phases using tmpfs scratch), also
+// caps against free scratch space minus a 10% (up to 2 GiB) scratch safety margin.
+// Falls back to fallback_bytes if kernel memory introspection is unavailable.
+inline size_t available_extra_worker_bytes(
+    const size_t reserved_bytes,
+    const size_t fallback_bytes,
+    const std::string& scratch_dir = std::string()) noexcept {
+  const MemorySnapshot snap = query_memory_snapshot(scratch_dir);
+  if (snap.job_limit_bytes == 0) {
+    return fallback_bytes;
+  }
+  const size_t two_gib = 2ull * 1024ull * 1024ull * 1024ull;
+  const size_t ram_safety = std::max<size_t>(
+      snap.job_limit_bytes / 5,
+      std::min<size_t>(snap.job_limit_bytes / 2, two_gib));
+  const size_t ram_need = (reserved_bytes > std::numeric_limits<size_t>::max() - ram_safety)
+      ? std::numeric_limits<size_t>::max()
+      : (ram_safety + reserved_bytes);
+  size_t headroom = (snap.available_bytes > ram_need) ? (snap.available_bytes - ram_need) : 0;
+
+  if (!scratch_dir.empty() && snap.scratch_total_bytes > 0) {
+    const size_t shm_safety = std::min<size_t>(snap.scratch_total_bytes / 10, two_gib);
+    const size_t shm_need = (reserved_bytes > std::numeric_limits<size_t>::max() - shm_safety)
+        ? std::numeric_limits<size_t>::max()
+        : (shm_safety + reserved_bytes);
+    const size_t shm_headroom = (snap.scratch_avail_bytes > shm_need)
+        ? (snap.scratch_avail_bytes - shm_need)
+        : 0;
+    headroom = std::min(headroom, shm_headroom);
+  }
+  return headroom;
+}
+
 struct StateSchedule {
   int outer_teams = 1;
   int inner_threads = 1;
@@ -72,6 +380,9 @@ struct StateSchedule {
 //   outer_teams <= n_jobs
 //   outer_teams * inner_threads <= total_p
 //   (outer_teams - 1) * worker_bytes <= budget_bytes (memory cap for extra workers)
+// Semantics of budget_bytes (P1-2):
+//   - budget_bytes == 0 with worker_bytes > 0 permits ZERO extra workers (mem_cap = 1).
+//   - Explicit req_teams is ALWAYS bounded by mem_cap so memory caps cannot be bypassed.
 inline StateSchedule choose_state_schedule(
     const int n_jobs,
     const int total_p,
@@ -87,12 +398,16 @@ inline StateSchedule choose_state_schedule(
     return out;
   }
   int mem_cap = n_jobs;
-  if (worker_bytes > 0 && budget_bytes > 0) {
+  if (worker_bytes > 0) {
     const size_t extra = budget_bytes / worker_bytes;
-    mem_cap = static_cast<int>(std::min<size_t>(static_cast<size_t>(n_jobs), 1 + extra));
+    const size_t max_teams = (extra >= static_cast<size_t>(n_jobs))
+        ? static_cast<size_t>(n_jobs)
+        : (1 + extra);
+    mem_cap = static_cast<int>(std::min<size_t>(static_cast<size_t>(n_jobs), max_teams));
     if (mem_cap < 1) mem_cap = 1;
   }
-  int teams = (req_teams > 0) ? std::min({req_teams, n_jobs, P}) : std::min({n_jobs, P, mem_cap});
+  int teams = (req_teams > 0) ? std::min({req_teams, n_jobs, P, mem_cap})
+                              : std::min({n_jobs, P, mem_cap});
   if (teams < 1) teams = 1;
   int inner = (req_inner > 0) ? std::min(P, req_inner) : std::max(1, P / teams);
   if (teams * inner > P) {

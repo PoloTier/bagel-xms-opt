@@ -300,6 +300,7 @@ inline void dgemm_mock(const char* transA, const char* transB,
 
 #include <src/smith/caspt2/smith_opt_runtime.h>
 #include <src/smith/caspt2/residual_gamma.h>
+#include <src/util/parallel/thread_budget.h>
 #include <src/util/f77.h>
 
 #endif  // SMITH_V2_MOCK_TENSOR
@@ -1583,14 +1584,19 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
       std::vector<double> b_all(k_dim * total_ext);
       std::vector<double> c_all(M_int * total_ext);
 
+      ::bagel::thread_budget::ParallelExceptionSlot pack_exc;
 #ifdef _OPENMP
       const int nth = std::min<int>(::bagel::thread_budget::worker_threads(), static_cast<int>(nb));
       #pragma omp parallel num_threads(nth) proc_bind(close) if (nth > 1)
 #endif
       {
         auto_rt::AutoWorkspace& ws = st.thread_ws();
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t bi = 0; bi < nb; ++bi) {
+          if (pack_exc.has_exception()) continue;
+          pack_exc.run([&]() {
           Index fake_out[8];
           for (int mi = 0; mi < 3; ++mi) fake_out[g.m_axes[mi]] = x;
           fake_out[ext_ax] = ext_blocks[bi];
@@ -1614,20 +1620,27 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
               for (size_t ie = 0; ie < ne; ++ie) dst_row[ie] = ptrB[ie + ne * ik];
             }
           }
+          });
         }
       }
+      pack_exc.rethrow_if_any();
 
       const int ldA = K_int;
       const int ldB = g.transB ? N_tot : K_int;
       dgemm_(g.transA ? "T" : "N", g.transB ? "T" : "N",
              M_int, N_tot, K_int, 1.0, cached_gamma6, ldA, b_all.data(), ldB, 0.0, c_all.data(), M_int);
 
+      ::bagel::thread_budget::ParallelExceptionSlot scatter_exc;
 #ifdef _OPENMP
       #pragma omp parallel num_threads(nth) proc_bind(close) if (nth > 1)
 #endif
       {
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t bi = 0; bi < nb; ++bi) {
+          if (scatter_exc.has_exception()) continue;
+          scatter_exc.run([&]() {
           Index out_idx[8];
           for (int mi = 0; mi < 3; ++mi) out_idx[g.m_axes[mi]] = x;
           out_idx[ext_ax] = ext_blocks[bi];
@@ -1642,8 +1655,10 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
                               static_cast<size_t>(x.size()), ne, 1, 1, 1, 1};
             scatter_epilogue(st, g, out_idx, mn_e, c_slice, dst_block);
           }
+          });
         }
       }
+      scatter_exc.rethrow_if_any();
       return;
     }
   }
@@ -1656,22 +1671,25 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
   }
   const bool run_serial_small = auto_rt::v2_small_work_enabled() && (est_ops < 65536ULL);
 
-  if (!run_serial_small && out_tiles.size() >= 4) {
+  const int wth =
+#ifndef SMITH_V2_MOCK_TENSOR
+      ::bagel::thread_budget::worker_threads();
+#elif defined(_OPENMP)
+      (!omp_in_parallel() ? omp_get_max_threads() : 1);
+#else
+      1;
+#endif
+
+  if (!run_serial_small &&
+      (out_tiles.size() >= 4 ||
+       (out_tiles.size() >= 2 && wth > 1 && (out_tiles.size() >= static_cast<size_t>(wth) || k_tiles.size() < 2)))) {
     auto_rt::run_parallel_tiles(out_tiles.size(), [&](size_t ti) {
       auto_rt::AutoWorkspace& ws = st.thread_ws();
       const Index* out_idx = out_tiles[ti].data();
       double* dst_block = locate_block_mut(dst_t, dst_base, g.out_rank, out_idx);
       execute_gemm_out_tile(st, g, out_idx, k_tiles, dst_block, ws, false, cached_gamma6);
     });
-  } else if (!run_serial_small && k_tiles.size() >= 2
-#ifdef _OPENMP
-#ifndef SMITH_V2_MOCK_TENSOR
-             && ::bagel::thread_budget::worker_threads() > 1
-#else
-             && !omp_in_parallel()
-#endif
-#endif
-  ) {
+  } else if (!run_serial_small && k_tiles.size() >= 2 && wth > 1) {
     // Dual-level OpenMP fallback: out_tiles < 4 -> parallel reduction over k_tiles!
     for (size_t ti = 0; ti < out_tiles.size(); ++ti) {
       const Index* out_idx = out_tiles[ti].data();
@@ -1684,19 +1702,18 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
       for (int ni = 0; ni < g.nN; ++ni) mn_ext[g.nM + ni] = out_idx[g.n_axes[ni]].size();
 
 #ifdef _OPENMP
-      const int nth = std::min<int>(
-#ifndef SMITH_V2_MOCK_TENSOR
-          ::bagel::thread_budget::worker_threads(),
-#else
-          omp_get_max_threads(),
-#endif
-          static_cast<int>(k_tiles.size()));
+      const int nth = std::min<int>(wth, static_cast<int>(k_tiles.size()));
       if (nth > 1) {
         double* accum_ptr = auto_rt::AutoWorkspace::ensure(st.k_red_accum, static_cast<size_t>(nth) * out_sz);
         std::fill_n(accum_ptr, static_cast<size_t>(nth) * out_sz, 0.0);
+#ifndef SMITH_V2_MOCK_TENSOR
+        ::bagel::thread_budget::ParallelExceptionSlot k_exc;
+#endif
         #pragma omp parallel num_threads(nth) proc_bind(close)
         {
-#ifdef HAVE_MKL_H
+#ifndef SMITH_V2_MOCK_TENSOR
+          ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(1);
+#elif defined(HAVE_MKL_H)
           const int prev_mkl = mkl_set_num_threads_local(1);
 #endif
           const int tid = omp_get_thread_num();
@@ -1704,6 +1721,10 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
           double* tbuf = accum_ptr + static_cast<size_t>(tid) * out_sz;
           #pragma omp for schedule(static)
           for (size_t kt = 0; kt < k_tiles.size(); ++kt) {
+#ifndef SMITH_V2_MOCK_TENSOR
+            if (k_exc.has_exception()) continue;
+            k_exc.run([&]() {
+#endif
             Index k_idx_by_tag[8];
             for (int ki = 0; ki < g.k_rank; ++ki) k_idx_by_tag[g.k_order[ki]] = k_tiles[kt][ki];
             int M = 1, N = 1, K = 1, n_tgtA = 0, n_tgtB = 0;
@@ -1730,11 +1751,17 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
             const int ldB = std::max(1, g.transB ? N : K);
             dgemm_(g.transA ? "T" : "N", g.transB ? "T" : "N",
                    M, N, K, 1.0, ptrA, ldA, ptrB, ldB, 1.0, tbuf, std::max(1, M));
+#ifndef SMITH_V2_MOCK_TENSOR
+            });
+#endif
           }
-#ifdef HAVE_MKL_H
+#if defined(SMITH_V2_MOCK_TENSOR) && defined(HAVE_MKL_H)
           mkl_set_num_threads_local(prev_mkl);
 #endif
         }
+#ifndef SMITH_V2_MOCK_TENSOR
+        k_exc.rethrow_if_any();
+#endif
         auto_rt::AutoWorkspace& ws0 = st.thread_ws();
         double* red = auto_rt::AutoWorkspace::ensure(ws0.obuf, out_sz);
         std::copy_n(accum_ptr, out_sz, red);
@@ -2098,6 +2125,9 @@ inline void run_ddot_step(ExecState& st, const DdotSpec& d) {
   }
 
   double total = 0.0;
+#ifndef SMITH_V2_MOCK_TENSOR
+  ::bagel::thread_budget::ParallelExceptionSlot ddot_exc;
+#endif
 #ifdef _OPENMP
   const int nth = std::min<int>(
 #ifndef SMITH_V2_MOCK_TENSOR
@@ -2110,8 +2140,15 @@ inline void run_ddot_step(ExecState& st, const DdotSpec& d) {
 #endif
   {
     auto_rt::AutoWorkspace& ws = st.thread_ws();
+    double thread_total = 0.0;
+#ifdef _OPENMP
     #pragma omp for schedule(dynamic)
+#endif
     for (size_t kt = 0; kt < k_tiles.size(); ++kt) {
+#ifndef SMITH_V2_MOCK_TENSOR
+      if (ddot_exc.has_exception()) continue;
+      ddot_exc.run([&]() {
+#endif
       Index k_idx[8];
       size_t k_ext[8], k_off[8];
       size_t n_el = 1;
@@ -2134,7 +2171,7 @@ inline void run_ddot_step(ExecState& st, const DdotSpec& d) {
             false, 0, nullptr, k_id_list, ws.b1);
         double loc = 0.0;
         for (size_t i = 0; i < n_el; ++i) loc += ptrA[i] * ptrB[i];
-        total += loc;
+        thread_total += loc;
       } else {
         // Unary trace: sum elements matching diagonal coordinates of k_idx
         const bool need_keig = (d.n_keigs > 0);
@@ -2182,7 +2219,7 @@ inline void run_ddot_step(ExecState& st, const DdotSpec& d) {
               }
             }
           }
-          total += loc;
+          thread_total += loc;
         } else {
           for (int lti = 0; lti < d.opA.n_terms; ++lti) {
             const LinearTermSpec& lt = d.opA.terms[lti];
@@ -2231,12 +2268,19 @@ inline void run_ddot_step(ExecState& st, const DdotSpec& d) {
                 }
               }
             }
-            total += loc;
+            thread_total += loc;
           }
         }
       }
+#ifndef SMITH_V2_MOCK_TENSOR
+      });
+#endif
     }
+    total += thread_total;
   }
+#ifndef SMITH_V2_MOCK_TENSOR
+  ddot_exc.rethrow_if_any();
+#endif
 
   st.add_rank0_delta(d.target_slot, alpha * total);
 }
@@ -2689,11 +2733,16 @@ inline void run_streaming_chain_step(ExecState& st, const StreamChainSpec& sc, c
     }
   };
 
+#ifndef SMITH_V2_MOCK_TENSOR
+  ::bagel::thread_budget::ParallelExceptionSlot stream_exc;
+#endif
 #ifdef _OPENMP
   #pragma omp parallel num_threads(max_nth) proc_bind(close) if (max_nth > 1)
 #endif
   {
-#ifdef HAVE_MKL_H
+#ifndef SMITH_V2_MOCK_TENSOR
+    ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(1);
+#elif defined(HAVE_MKL_H)
     const int prev_mkl = mkl_set_num_threads_local(1);
 #endif
 #ifdef _OPENMP
@@ -2709,6 +2758,10 @@ inline void run_streaming_chain_step(ExecState& st, const StreamChainSpec& sc, c
     #pragma omp for schedule(dynamic)
 #endif
     for (size_t ji = 0; ji < jobs.size(); ++ji) {
+#ifndef SMITH_V2_MOCK_TENSOR
+      if (stream_exc.has_exception()) continue;
+      stream_exc.run([&]() {
+#endif
       const OuterJob& jb = jobs[ji];
       if (jb.is_swap) {
         Index fixed1[8];
@@ -2738,11 +2791,17 @@ inline void run_streaming_chain_step(ExecState& st, const StreamChainSpec& sc, c
           }
         }
       }
+#ifndef SMITH_V2_MOCK_TENSOR
+      });
+#endif
     }
-#ifdef HAVE_MKL_H
+#if defined(SMITH_V2_MOCK_TENSOR) && defined(HAVE_MKL_H)
     mkl_set_num_threads_local(prev_mkl);
 #endif
   }
+#ifndef SMITH_V2_MOCK_TENSOR
+  stream_exc.rethrow_if_any();
+#endif
 
   // Deterministic thread-order merge of private reduction buffers into destination tensors
   for (int pg = 0; pg < sc.n_priv_groups; ++pg) {

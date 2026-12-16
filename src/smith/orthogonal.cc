@@ -351,6 +351,10 @@ void visit_local_pair(RMAWindow<double>& twin, RMAWindow<double>& swin, bool mut
 Orthogonal_Basis::Orthogonal_Basis(shared_ptr<const SMITH_Info<double>> info, const IndexRange c, const IndexRange a, const IndexRange v,
 vector<double> f, vector<double> e0, shared_ptr<const Matrix> fact, shared_ptr<const Denom<double>> d, const bool residual) : closed_(c), active_(a), virt_(v), eig_(f), e0all_(e0) {
   nact_ = info->nact();
+  if (nact_ == 0 || !info->ciwfn() || !d)
+    throw runtime_error("Orthogonal basis / imaginary shift CASPT2 is not supported when nact == 0 "
+                        "(missing active-space CI wavefunction or denominator). "
+                        "Use orthogonal_basis = false (redundant basis) for zero-active-space references.");
   nclosed_ = info->nclosed();
   nvirt_ = info->nvirt();
   nocc_ = nact_ + nclosed_;
@@ -361,7 +365,7 @@ vector<double> f, vector<double> e0, shared_ptr<const Matrix> fact, shared_ptr<c
 
   d_ = d;
 
-  fockact_ = fact->copy();
+  fockact_ = fact ? fact->copy() : make_shared<Matrix>(0, 0);
   sssr_ = info->sssr();
   imag_ = info->shift_imag();
   shift_ = info->shift();
@@ -3962,8 +3966,13 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
 
 
 double Orthogonal_Basis::metric_dot(const Orthogonal_Basis& other, const int istate, const int denom_power) const {
+  if (istate < 0 || static_cast<size_t>(istate) >= data_.size() ||
+      static_cast<size_t>(istate) >= other.data_.size())
+    throw std::out_of_range("Orthogonal_Basis::metric_dot: state index out of range");
   if (!data_[istate] || !other.data_[istate])
-    return 0.0;
+    throw std::logic_error("Orthogonal_Basis::metric_dot: missing orthogonal state amplitude data");
+  if (denom_power < 0 || denom_power > 2)
+    throw std::invalid_argument("Orthogonal_Basis::metric_dot: unsupported denom_power (expected 0, 1, or 2)");
   if (!sssr_ || mpi__->size() != 1)
     throw std::logic_error("Orthogonal_Basis::metric_dot requires SS-SR on single MPI rank");
   const int dpow = imag_ ? denom_power : 0;

@@ -23,6 +23,7 @@
 #include <src/smith/task.h>
 #include <src/smith/tensor.h>
 #include <src/util/parallel/resources.h>
+#include <src/util/parallel/thread_budget.h>
 #include <src/smith/smith_opt_config.h>
 
 namespace bagel {
@@ -171,12 +172,13 @@ class DiagonalFockScaleTask final : public Task {
             if (out_->is_local(o0, o1, o2, o3))
               tiles.push_back(Tile4{o0, o1, o2, o3});
 
-    const int nth = static_cast<int>(resources__->max_num_threads());
+    const int nth = ::bagel::thread_budget::worker_threads();
     const double* eig = fock_->eig.data();
     const double sc = scale_;
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
 
 #ifdef _OPENMP
-    #pragma omp parallel num_threads(nth) if(tiles.size() >= 4 && nth > 1 && !omp_in_parallel())
+    #pragma omp parallel num_threads(nth) proc_bind(close) if(tiles.size() >= 2 && nth > 1)
 #endif
     {
       std::vector<double> ibuf, obuf;
@@ -184,6 +186,8 @@ class DiagonalFockScaleTask final : public Task {
       #pragma omp for schedule(dynamic, 1)
 #endif
       for (size_t idx = 0; idx < tiles.size(); ++idx) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
         const std::array<Index, 4> ob{{tiles[idx].o0, tiles[idx].o1, tiles[idx].o2, tiles[idx].o3}};
         std::array<Index, 4> ib;
         ib[P0] = ob[0];
@@ -235,8 +239,10 @@ class DiagonalFockScaleTask final : public Task {
         size_t rank, off, bsz;
         std::tie(rank, off, bsz) = out_->storage_window().locate(okey);
         out_->storage_window().rma_add(obuf.data(), rank, off, bsz);
+        });
       }
     }
+    exc.rethrow_if_any();
   }
 
 public:
@@ -274,19 +280,23 @@ class DiagonalFockAibjTraceTask final : public Task {
           for (const auto& c1 : rc)
             tiles.push_back(Tile4{c1, a2, c3, a4});
 
-    const int nth = static_cast<int>(resources__->max_num_threads());
+    const int nth = ::bagel::thread_budget::worker_threads();
     const double* eig = fock_->eig.data();
     double total = 0.0;
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
 
 #ifdef _OPENMP
-    #pragma omp parallel num_threads(nth) reduction(+:total) if(tiles.size() >= 4 && nth > 1 && !omp_in_parallel())
+    #pragma omp parallel num_threads(nth) proc_bind(close) reduction(+:total) if(tiles.size() >= 2 && nth > 1)
 #endif
     {
       std::vector<double> tdir, texch, ldir;
+      double thread_total = 0.0;
 #ifdef _OPENMP
       #pragma omp for schedule(dynamic, 1)
 #endif
       for (size_t idx = 0; idx < tiles.size(); ++idx) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
         const Index& c1 = tiles[idx].c1;
         const Index& a2 = tiles[idx].a2;
         const Index& c3 = tiles[idx].c3;
@@ -318,9 +328,12 @@ class DiagonalFockAibjTraceTask final : public Task {
             }
           }
         }
-        total += loc;
+        thread_total += loc;
+        });
       }
+      total += thread_total;
     }
+    exc.rethrow_if_any();
 
     std::unique_ptr<double[]> odata(new double[1]);
     odata[0] = total;
@@ -384,19 +397,20 @@ class FusedDensityVVTask final : public Task {
     const double* l2_base = l2_->storage_window().local_data();
     const double* x_base = x_->storage_window().local_data();
     double* den2_base = const_cast<double*>(den2_->storage_window().local_data());
-    const int nth = static_cast<int>(resources__->max_num_threads());
+    const int nth = ::bagel::thread_budget::worker_threads();
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
 #ifdef _OPENMP
-    #pragma omp parallel num_threads(nth) if(tiles.size() >= 4 && nth > 1 && !omp_in_parallel())
+    #pragma omp parallel num_threads(nth) proc_bind(close) if(tiles.size() >= 2 && nth > 1)
 #endif
     {
-#ifdef HAVE_MKL_H
-      const int old_mkl = mkl_set_num_threads_local(1);
-#endif
+      ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(1);
       std::vector<double> lbuf0_s, lcov1, lcov2, xsort, obuf;
 #ifdef _OPENMP
       #pragma omp for schedule(dynamic, 1)
 #endif
       for (size_t idx = 0; idx < tiles.size(); ++idx) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
         const Index& a_out = tiles[idx].a_out;
         const Index& a4 = tiles[idx].a4;
         const size_t nout = a_out.size(), n4 = a4.size();
@@ -449,11 +463,10 @@ class FusedDensityVVTask final : public Task {
         std::tie(rank, off, bsz) = den2_->storage_window().locate(generate_hash_key(a_out, a4));
         double* dst = den2_base + off;
         for (size_t i = 0; i < bsz; ++i) dst[i] += obuf[i];
+        });
       }
-#ifdef HAVE_MKL_H
-      mkl_set_num_threads_local(old_mkl);
-#endif
     }
+    exc.rethrow_if_any();
   }
 
 public:

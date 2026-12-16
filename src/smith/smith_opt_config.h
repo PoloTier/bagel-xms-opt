@@ -2,6 +2,8 @@
 #define BAGEL_SMITH_SMITH_OPT_CONFIG_H
 
 #include <src/util/input/input.h>
+#include <src/util/parallel/mpi_interface.h>
+#include <src/util/parallel/thread_budget.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -122,8 +124,31 @@ struct SmithOptConfig {
   std::string state_parallel = "off";   // "off" | "check" | "auto"
   int state_teams = 0;                  // 0 = auto
   int state_inner_threads = 0;          // 0 = auto
-  size_t state_memory_mb = 8192;        // extra worker scratch budget (MiB)
+  size_t state_memory_mb = 8192;        // extra worker scratch budget (MiB); 0 = no extra workers
+  bool state_memory_mb_set = false;     // true if state_memory_mb explicitly specified in JSON
+  bool state_memory_auto = true;        // auto-size per phase from cgroup/host headroom when unset
+  size_t pt2_state_memory_mb = 0;       // optional per-phase overrides (MiB)
+  bool pt2_state_memory_mb_set = false;
+  size_t deci_state_memory_mb = 0;
+  bool deci_state_memory_mb_set = false;
+  size_t density_state_memory_mb = 0;
+  bool density_state_memory_mb_set = false;
+  size_t dshift_state_memory_mb = 0;
+  bool dshift_state_memory_mb_set = false;
   bool state_check = false;
+};
+
+enum class StateMemoryPhase {
+  General = 0,
+  Denom,
+  Source,
+  Heff,
+  PT2Solver,
+  PT2Density,
+  Deci,
+  Direct4,
+  DShift,
+  CIContract
 };
 
 namespace detail {
@@ -360,13 +385,129 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
   cfg.state_inner_threads = sub->get<int>("state_inner_threads", 0);
   if (cfg.state_inner_threads < 0)
     throw std::invalid_argument("smith_opt.state_inner_threads must be >= 0");
-  const long long st_mb = sub->get<long long>("state_memory_mb", 8192LL);
-  if (st_mb < 0)
-    throw std::invalid_argument("smith_opt.state_memory_mb must be >= 0");
-  cfg.state_memory_mb = static_cast<size_t>(st_mb);
+  if (sub->get_child_optional("state_memory_mb")) {
+    cfg.state_memory_mb_set = true;
+    const long long st_mb = sub->get<long long>("state_memory_mb", 8192LL);
+    if (st_mb < 0)
+      throw std::invalid_argument("smith_opt.state_memory_mb must be >= 0");
+    cfg.state_memory_mb = static_cast<size_t>(st_mb);
+  }
+  cfg.state_memory_auto = sub->get<bool>("state_memory_auto", true);
+  auto parse_phase_mem = [&](const char* key, size_t& out_mb, bool& out_set) {
+    if (sub->get_child_optional(key)) {
+      const long long v = sub->get<long long>(key, 0LL);
+      if (v < 0)
+        throw std::invalid_argument(std::string("smith_opt.") + key + " must be >= 0");
+      out_mb = static_cast<size_t>(v);
+      out_set = true;
+    }
+  };
+  parse_phase_mem("pt2_state_memory_mb", cfg.pt2_state_memory_mb, cfg.pt2_state_memory_mb_set);
+  parse_phase_mem("deci_state_memory_mb", cfg.deci_state_memory_mb, cfg.deci_state_memory_mb_set);
+  parse_phase_mem("density_state_memory_mb", cfg.density_state_memory_mb, cfg.density_state_memory_mb_set);
+  parse_phase_mem("dshift_state_memory_mb", cfg.dshift_state_memory_mb, cfg.dshift_state_memory_mb_set);
   cfg.state_check = sub->get<bool>("state_check", cfg.state_parallel == "check");
 
   return cfg;
+}
+
+inline size_t mib_to_bytes_clamped(const size_t mb) noexcept {
+  constexpr size_t scale = 1024ull * 1024ull;
+  if (mb >= std::numeric_limits<size_t>::max() / scale)
+    return std::numeric_limits<size_t>::max();
+  return mb * scale;
+}
+
+// Single source of truth for whether newly allocated RMAWindows use local non-MPI storage (P0-2).
+inline bool local_rma_active(const SmithOptConfig& cfg = active_config()) noexcept {
+  return cfg.enabled && cfg.local_rma && mpi__ && mpi__->world_size() == 1 && mpi__->size() == 1;
+}
+
+// Eligibility for pure host-memory state parallelism (no RMAWindow allocation/access inside workers),
+// such as independent local matrix eigenproblems in Denom_SSSR or direct4/CSF contractions.
+inline bool can_parallel_local_states(const SmithOptConfig& cfg, const int n_jobs = 2) noexcept {
+  return cfg.enabled && cfg.state_parallel != "off" && n_jobs > 1 &&
+         mpi__ && mpi__->world_size() == 1 && mpi__->size() == 1;
+}
+
+// Centralized P0-2 eligibility gate for ALL RMAWindow/Tensor-allocating state-parallel paths:
+// requires single world rank, active local_rma (so worker allocations never issue concurrent
+// MPI_Win_create/allocate/free), and all pre-existing shared RMA windows to be local.
+inline bool can_parallel_smith_states(const SmithOptConfig& cfg,
+                                      const bool shared_windows_are_local = true,
+                                      const int n_jobs = 2) noexcept {
+  return can_parallel_local_states(cfg, n_jobs) && cfg.local_rma && shared_windows_are_local;
+}
+
+// Duck-typed shared-window locality predicates for SMITH Tensor / MultiTensor / Vec<Tensor>.
+template <typename TensorPtr>
+inline bool tensor_window_is_local(const TensorPtr& t) {
+  return !t || !t->allocated() || t->storage_window().is_local_storage();
+}
+
+template <typename MultiTensorPtr>
+inline bool multitensor_windows_are_local(const MultiTensorPtr& mt) {
+  if (!mt) return true;
+  for (size_t i = 0; i < mt->nref(); ++i) {
+    if (!tensor_window_is_local(mt->at(i))) return false;
+  }
+  return true;
+}
+
+template <typename VecOfMultiTensorPtr>
+inline bool multitensor_vec_windows_are_local(const VecOfMultiTensorPtr& vec) {
+  for (const auto& mt : vec) {
+    if (!multitensor_windows_are_local(mt)) return false;
+  }
+  return true;
+}
+
+template <typename TensorMapPtr>
+inline bool tensor_map_windows_are_local(const TensorMapPtr& map_ptr) {
+  if (!map_ptr) return true;
+  for (const auto& kv : *map_ptr) {
+    if (!tensor_window_is_local(kv.second)) return false;
+  }
+  return true;
+}
+
+// Phase-specific extra-worker memory budget (B9 / P1-2 / P1-4):
+// 1. Explicit per-phase JSON override (*_state_memory_mb) wins if set.
+// 2. Explicit global state_memory_mb wins if set (0 => strictly 0 extra worker bytes).
+// 3. Otherwise, when enabled && state_memory_auto, uses kernel cgroup/host memory headroom
+//    minus safety margin and (worker_bytes + extra_reserved_bytes), accounting for baseline
+//    worker 0 peak + phase-shared allocations so large systems (Stilbene SA5 PT2, TZ deci/density,
+//    TPE) scale safely without being wrongly blocked by a flat 8 GiB cap or OOMing 128 GiB jobs.
+inline size_t state_memory_budget_bytes(const SmithOptConfig& cfg,
+                                        const StateMemoryPhase phase,
+                                        const size_t worker_bytes = 0,
+                                        const size_t extra_reserved_bytes = 0) noexcept {
+  if (phase == StateMemoryPhase::PT2Solver && cfg.pt2_state_memory_mb_set)
+    return mib_to_bytes_clamped(cfg.pt2_state_memory_mb);
+  if (phase == StateMemoryPhase::Deci && cfg.deci_state_memory_mb_set)
+    return mib_to_bytes_clamped(cfg.deci_state_memory_mb);
+  if (phase == StateMemoryPhase::PT2Density && cfg.density_state_memory_mb_set)
+    return mib_to_bytes_clamped(cfg.density_state_memory_mb);
+  if (phase == StateMemoryPhase::DShift && cfg.dshift_state_memory_mb_set)
+    return mib_to_bytes_clamped(cfg.dshift_state_memory_mb);
+
+  if (cfg.state_memory_mb_set)
+    return mib_to_bytes_clamped(cfg.state_memory_mb);
+
+  const size_t fallback_bytes = mib_to_bytes_clamped(cfg.state_memory_mb);
+  if (!cfg.enabled || !cfg.state_memory_auto)
+    return fallback_bytes;
+
+  const size_t reserved = (worker_bytes > std::numeric_limits<size_t>::max() - extra_reserved_bytes)
+      ? std::numeric_limits<size_t>::max()
+      : (worker_bytes + extra_reserved_bytes);
+  const bool rma_phase =
+      (phase == StateMemoryPhase::General || phase == StateMemoryPhase::Source ||
+       phase == StateMemoryPhase::Heff || phase == StateMemoryPhase::PT2Solver ||
+       phase == StateMemoryPhase::PT2Density || phase == StateMemoryPhase::Deci);
+  const std::string scratch_dir =
+      (rma_phase && cfg.rma_scratch_enabled) ? cfg.rma_scratch_dir : std::string();
+  return ::bagel::thread_budget::available_extra_worker_bytes(reserved, fallback_bytes, scratch_dir);
 }
 
 }  // namespace smith_opt

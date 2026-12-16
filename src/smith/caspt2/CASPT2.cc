@@ -29,12 +29,14 @@
 
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <iomanip>
 #include <cstdlib>
 #include <exception>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <utility>
@@ -241,6 +243,7 @@ CASPT2::CASPT2::CASPT2(const CASPT2& parent, StateWorkerTag) : SpinFreeMethod(pa
   heff_ = parent.heff_;
   t_orthogonal_ = parent.t_orthogonal_;
   l_orthogonal_ = parent.l_orthogonal_;
+  energy_.clear();
   rdm0_.reset();
   rdm1_.reset();
   rdm2_.reset();
@@ -248,6 +251,10 @@ CASPT2::CASPT2::CASPT2(const CASPT2& parent, StateWorkerTag) : SpinFreeMethod(pa
   rdm4_.reset();
   rdm4f_.reset();
   sigma_.reset();
+  t2.reset();
+  r.reset();
+  s.reset();
+  n.reset();
   e0_ = 0.0;
 }
 
@@ -266,46 +273,57 @@ void CASPT2::CASPT2::solve() {
   const double ts0 = iprof ? steady_now_sec() : 0.0;
   // <proj_jst|H|0_K> set to sall in ms-caspt2
   const auto& solve_opt_cfg = ::bagel::smith_opt::active_config();
-  const bool can_solve_state_par = (solve_opt_cfg.state_parallel != "off") && info_->sssr()
-                                   && mpi__ && mpi__->world_size() == 1 && nstates_ > 1;
+  const bool shared_local_src =
+      ::bagel::smith_opt::tensor_window_is_local(h1_) &&
+      ::bagel::smith_opt::tensor_window_is_local(f1_) &&
+      ::bagel::smith_opt::tensor_window_is_local(v2_) &&
+      ::bagel::smith_opt::tensor_map_windows_are_local(rdm0all_) &&
+      ::bagel::smith_opt::tensor_map_windows_are_local(rdm1all_) &&
+      ::bagel::smith_opt::tensor_map_windows_are_local(rdm2all_) &&
+      ::bagel::smith_opt::tensor_map_windows_are_local(rdm3all_) &&
+      ::bagel::smith_opt::multitensor_vec_windows_are_local(sall_);
+  const bool can_solve_state_par =
+      info_->sssr() &&
+      ::bagel::smith_opt::can_parallel_smith_states(solve_opt_cfg, shared_local_src, nstates_);
   const size_t red_bytes_est = (!sall_.empty() && sall_[0]->at(0)) ? sall_[0]->at(0)->size_alloc() * sizeof(double) : 0;
-  const size_t solve_budget_bytes = solve_opt_cfg.state_memory_mb * 1024ull * 1024ull;
+  const size_t src_worker_bytes = std::max<size_t>(32ull * 1024 * 1024, 2 * red_bytes_est);
+  const size_t solve_budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+      solve_opt_cfg, ::bagel::smith_opt::StateMemoryPhase::Source, src_worker_bytes);
   const auto src_sched = can_solve_state_par
       ? ::bagel::thread_budget::choose_state_schedule(
             nstates_, ::bagel::thread_budget::total_threads(),
-            std::max<size_t>(32ull * 1024 * 1024, 2 * red_bytes_est), solve_budget_bytes,
+            src_worker_bytes, solve_budget_bytes,
             solve_opt_cfg.state_teams, solve_opt_cfg.state_inner_threads)
       : ::bagel::thread_budget::StateSchedule{1, ::bagel::thread_budget::total_threads()};
   if (src_sched.outer_teams > 1) {
-    std::exception_ptr first_exc;
-    std::mutex exc_mu;
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
     ::bagel::thread_budget::ScopedNestedBudget nested(src_sched.outer_teams, src_sched.inner_threads);
 #ifdef _OPENMP
     #pragma omp parallel num_threads(src_sched.outer_teams) proc_bind(spread)
 #endif
     {
       ::bagel::thread_budget::ScopedWorkerBudget wb(src_sched.inner_threads);
-      CASPT2 worker(*this, StateWorkerTag{});
+      std::unique_ptr<CASPT2> worker;
+      exc.run([&]() { worker.reset(new CASPT2(*this, StateWorkerTag{})); });
 #ifdef _OPENMP
+      #pragma omp barrier
       #pragma omp for schedule(dynamic, 1)
 #endif
       for (int istate = 0; istate < nstates_; ++istate) {
-        try {
+        if (exc.has_exception() || !worker) continue;
+        exc.run([&]() {
           t2all_[istate]->fac(istate) = 0.0;
           sall_[istate]->fac(istate) = 0.0;
-          worker.set_rdm(istate, istate);
-          worker.s = sall_[istate]->at(istate);
-          shared_ptr<Queue> sourceq = worker.make_sourceq(false, true);
+          worker->set_rdm(istate, istate);
+          worker->s = sall_[istate]->at(istate);
+          shared_ptr<Queue> sourceq = worker->make_sourceq(false, true);
           while (!sourceq->done())
             sourceq->next_compute();
-          worker.s.reset();
-        } catch (...) {
-          std::lock_guard<std::mutex> lock(exc_mu);
-          if (!first_exc) first_exc = std::current_exception();
-        }
+          worker->s.reset();
+        });
       }
     }
-    if (first_exc) std::rethrow_exception(first_exc);
+    exc.rethrow_if_any();
   } else {
     for (int istate = 0; istate != nstates_; ++istate) { //K states
       t2all_[istate]->fac(istate) = 0.0;
@@ -372,7 +390,7 @@ void CASPT2::CASPT2::solve() {
         cout << "ORTHO_NORM_CHECK stage=energy state=" << istate
              << " fast=" << setprecision(12) << norm
              << " ref=" << ref_norm << " diff=" << scientific << setprecision(3) << diff << defaultfloat << endl;
-        if (!(diff <= 1.0e-10 * std::max(1.0, std::abs(ref_norm))))
+        if (!(std::isfinite(norm) && std::isfinite(ref_norm) && diff <= 1.0e-10 * std::max(1.0, std::abs(ref_norm))))
           throw std::runtime_error("ORTHO_NORM_CHECK failed in energy stage");
       }
     } else {
@@ -396,9 +414,23 @@ void CASPT2::CASPT2::solve() {
     if (info_->shift_imag() && info_->shift() != 0.0) {
       if (projected_residual_enabled(*info_) && t_orthogonal_ && is_state_converged(t_orthogonal_.get(), istate)) {
         const double shift2 = info_->shift() * info_->shift();
-        const double cx = (info_->sssr() && mpi__->size() == 1)
-            ? t_orthogonal_->metric_dot(*t_orthogonal_, istate, 1)
-            : detail::real(t_orthogonal_->get_contravariant(istate, true)->dot_product(*t_orthogonal_->data(istate)));
+        const bool use_fast_pow1 = (ortho_norm_mode != "off") && info_->sssr() && mpi__->size() == 1;
+        double cx = 0.0;
+        if (use_fast_pow1) {
+          cx = t_orthogonal_->metric_dot(*t_orthogonal_, istate, 1);
+          if (ortho_norm_mode == "check") {
+            const double ref_cx = detail::real(
+                t_orthogonal_->get_contravariant(istate, true)->dot_product(*t_orthogonal_->data(istate)));
+            const double diff_cx = std::abs(cx - ref_cx);
+            cout << "ORTHO_NORM_CHECK stage=energy_pow1 state=" << istate
+                 << " fast=" << setprecision(12) << cx
+                 << " ref=" << ref_cx << " diff=" << scientific << setprecision(3) << diff_cx << defaultfloat << endl;
+            if (!(std::isfinite(cx) && std::isfinite(ref_cx) && diff_cx <= 1.0e-10 * std::max(1.0, std::abs(ref_cx))))
+              throw std::runtime_error("ORTHO_NORM_CHECK (denom_power=1) failed in energy stage");
+          }
+        } else {
+          cx = detail::real(t_orthogonal_->get_contravariant(istate, true)->dot_product(*t_orthogonal_->data(istate)));
+        }
         pt2energy_[istate] = shifted_energy - shift2 * cx;
         if (istate + 1 == nstates_)
           cout << "PROJECTED_RESIDUAL_REUSE states=" << nstates_
@@ -457,7 +489,13 @@ void CASPT2::CASPT2::solve() {
   if (info_->do_ms() && nstates_ > 1) {
     heff_ = make_shared<Matrix>(nstates_, nstates_);
 
-    bool sssr_heff_fast = can_solve_state_par;
+    const bool shared_local_heff =
+        shared_local_src &&
+        ::bagel::smith_opt::multitensor_vec_windows_are_local(t2all_);
+    const int n_heff_pairs = nstates_ * (nstates_ - 1);
+    bool sssr_heff_fast =
+        info_->sssr() &&
+        ::bagel::smith_opt::can_parallel_smith_states(solve_opt_cfg, shared_local_heff, n_heff_pairs);
     if (sssr_heff_fast) {
       for (int jst = 0; jst != nstates_ && sssr_heff_fast; ++jst) {
         if (!t2all_[jst] || !t2all_[jst]->at(jst)) sssr_heff_fast = false;
@@ -466,55 +504,59 @@ void CASPT2::CASPT2::solve() {
         }
       }
     }
-    if (sssr_heff_fast) {
+    const size_t heff_wbytes = std::max<size_t>(32ull * 1024 * 1024, 2 * red_bytes_est);
+    const size_t heff_budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+        solve_opt_cfg, ::bagel::smith_opt::StateMemoryPhase::Heff, heff_wbytes);
+    const auto heff_sched = sssr_heff_fast
+        ? ::bagel::thread_budget::choose_state_schedule(
+              n_heff_pairs, ::bagel::thread_budget::total_threads(),
+              heff_wbytes, heff_budget_bytes,
+              solve_opt_cfg.state_teams, solve_opt_cfg.state_inner_threads)
+        : ::bagel::thread_budget::StateSchedule{1, ::bagel::thread_budget::total_threads()};
+    if (sssr_heff_fast && heff_sched.outer_teams > 1) {
       for (int ist = 0; ist != nstates_; ++ist)
         (*heff_)(ist, ist) = pt2energy_[ist];
       vector<pair<int, int>> pairs;
-      pairs.reserve(static_cast<size_t>(nstates_) * static_cast<size_t>(nstates_ - 1));
+      pairs.reserve(static_cast<size_t>(n_heff_pairs));
       for (int ist = 0; ist != nstates_; ++ist)
         for (int jst = 0; jst != nstates_; ++jst)
           if (ist != jst) pairs.emplace_back(ist, jst);
-      const size_t heff_wbytes = std::max<size_t>(32ull * 1024 * 1024, 2 * red_bytes_est);
-      const auto heff_sched = ::bagel::thread_budget::choose_state_schedule(
-          static_cast<int>(pairs.size()), ::bagel::thread_budget::total_threads(),
-          heff_wbytes, solve_budget_bytes,
-          solve_opt_cfg.state_teams, solve_opt_cfg.state_inner_threads);
       const double th0 = iprof ? steady_now_sec() : 0.0;
-      std::exception_ptr first_exc;
-      std::mutex exc_mu;
+      ::bagel::thread_budget::ParallelExceptionSlot exc;
       ::bagel::thread_budget::ScopedNestedBudget nested(heff_sched.outer_teams, heff_sched.inner_threads);
 #ifdef _OPENMP
       #pragma omp parallel num_threads(heff_sched.outer_teams) proc_bind(spread)
 #endif
       {
         ::bagel::thread_budget::ScopedWorkerBudget wb(heff_sched.inner_threads);
-        CASPT2 worker(*this, StateWorkerTag{});
+        std::unique_ptr<CASPT2> worker;
+        exc.run([&]() { worker.reset(new CASPT2(*this, StateWorkerTag{})); });
         shared_ptr<Tensor> sbuf;
 #ifdef _OPENMP
+        #pragma omp barrier
         #pragma omp for schedule(dynamic, 1)
 #endif
         for (size_t idx = 0; idx < pairs.size(); ++idx) {
-          try {
+          if (exc.has_exception() || !worker) continue;
+          exc.run([&]() {
             const int ist = pairs[idx].first;
             const int jst = pairs[idx].second;
             shared_ptr<Tensor> st = sall_[ist]->at(jst);
             if (!st) {
-              if (!sbuf) sbuf = worker.init_residual();
-              worker.set_rdm(jst, ist);
-              worker.s = sbuf;
-              shared_ptr<Queue> sourceq = worker.make_sourceq(/*reset=*/true, /*diagonal=*/false);
+              if (!sbuf) sbuf = worker->init_residual();
+              worker->set_rdm(jst, ist);
+              worker->s = sbuf;
+              shared_ptr<Queue> sourceq = worker->make_sourceq(/*reset=*/true, /*diagonal=*/false);
               while (!sourceq->done())
                 sourceq->next_compute();
+              worker->s.reset();
               st = sbuf;
             }
-            (*heff_)(jst, ist) = worker.dot_product_transpose(st, t2all_[jst]->at(jst)) + (*eref_)(jst, ist);
-          } catch (...) {
-            std::lock_guard<std::mutex> lock(exc_mu);
-            if (!first_exc) first_exc = std::current_exception();
-          }
+            (*heff_)(jst, ist) = worker->dot_product_transpose(st, t2all_[jst]->at(jst)) + (*eref_)(jst, ist);
+          });
         }
       }
-      if (first_exc) std::rethrow_exception(first_exc);
+      exc.rethrow_if_any();
       if (iprof) t_heff_src += steady_now_sec() - th0;
     } else {
       for (int ist = 0; ist != nstates_; ++ist) {
@@ -729,7 +771,7 @@ vector<shared_ptr<MultiTensor_<double>>> CASPT2::CASPT2::solve_linear(vector<sha
       print_iteration(iter, energy_[i], error, mtimer.tick());
       conv = error < info_->thresh();
 
-      if (!conv) {
+      if (!conv && iter + 1 < info_->maxiter()) {
         t[i]->zero();
         update_amplitude(t[i], rall_[i]);
       }
@@ -745,6 +787,10 @@ vector<shared_ptr<MultiTensor_<double>>> CASPT2::CASPT2::solve_linear(vector<sha
 
 tuple<shared_ptr<Orthogonal_Basis>,vector<shared_ptr<MultiTensor_<double>>>>
 CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>> s, vector<shared_ptr<MultiTensor_<double>>> t) {
+  if (info_->nact() == 0 || !info_->ciwfn() || !denom_)
+    throw runtime_error("Orthogonal basis / imaginary shift CASPT2 is not supported when nact == 0 "
+                        "(missing active-space CI wavefunction or denominator). "
+                        "Use orthogonal_basis = false (redundant basis) for zero-active-space references.");
   Timer mtimer;
   // ms-caspt2: R_K = <proj_jst| H0 - E0_K |1_ist> + <proj_jst| H |0_K> is set to rall
   // loop over state of interest
@@ -812,8 +858,29 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
   const bool iter_profile = iprof;
 
   const auto& opt_cfg = ::bagel::smith_opt::active_config();
-  const bool can_state_par = (opt_cfg.state_parallel != "off") && info_->sssr()
-                             && mpi__ && mpi__->world_size() == 1 && nstates_ > 1;
+  bool ortho_denom_local = true;
+  if (source->has_materialized_denom()) {
+    for (int i = 0; i < nstates_ && ortho_denom_local; ++i)
+      if (!::bagel::smith_opt::multitensor_windows_are_local(source->denom(i)))
+        ortho_denom_local = false;
+  }
+  const bool shared_local_pt2 =
+      ortho_denom_local &&
+      ::bagel::smith_opt::tensor_window_is_local(h1_) &&
+      ::bagel::smith_opt::tensor_window_is_local(f1_) &&
+      ::bagel::smith_opt::tensor_window_is_local(v2_) &&
+      ::bagel::smith_opt::tensor_map_windows_are_local(rdm0all_) &&
+      ::bagel::smith_opt::tensor_map_windows_are_local(rdm1all_) &&
+      ::bagel::smith_opt::tensor_map_windows_are_local(rdm2all_) &&
+      ::bagel::smith_opt::tensor_map_windows_are_local(rdm3all_) &&
+      ::bagel::smith_opt::tensor_map_windows_are_local(rdm4all_) &&
+      ::bagel::smith_opt::tensor_map_windows_are_local(rdm4fall_) &&
+      ::bagel::smith_opt::multitensor_vec_windows_are_local(s) &&
+      ::bagel::smith_opt::multitensor_vec_windows_are_local(t) &&
+      ::bagel::smith_opt::multitensor_vec_windows_are_local(rall_);
+  const bool can_state_par =
+      info_->sssr() &&
+      ::bagel::smith_opt::can_parallel_smith_states(opt_cfg, shared_local_pt2, nstates_);
   const bool use_dview_all =
       (auto_rt::pt2_denom_mode() >= 2) && info_->sssr() && info_->shift_imag() && info_->shift() != 0.0;
   size_t ortho_elems = 0;
@@ -827,10 +894,11 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
   if (!t.empty() && t[0] && t[0]->at(0)) red_elems = t[0]->at(0)->size_alloc();
   else if (!s.empty() && s[0] && s[0]->at(0)) red_elems = s[0]->at(0)->size_alloc();
   if (ortho_elems == 0) ortho_elems = red_elems;
-  const size_t sub_mult = static_cast<size_t>(std::min(std::max(info_->davidson_subspace(), 4), 10));
+  const size_t sub_mult = static_cast<size_t>(std::max(info_->davidson_subspace(), 1));
   const size_t worker_bytes =
       (3 + 2 * sub_mult) * ortho_elems * sizeof(double) + 2 * red_elems * sizeof(double);
-  const size_t state_budget_bytes = opt_cfg.state_memory_mb * 1024ull * 1024ull;
+  const size_t state_budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+      opt_cfg, ::bagel::smith_opt::StateMemoryPhase::PT2Solver, worker_bytes);
   const auto pt2_sched = can_state_par
       ? ::bagel::thread_budget::choose_state_schedule(
             nstates_, ::bagel::thread_budget::total_threads(),
@@ -880,6 +948,10 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
     return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
   };
 
+  // P0-1: write solved per-state energies into a separate vector and publish to energy_
+  // only after joining the parallel region so worker construction never races with parent energy_.
+  std::vector<double> solved_energy(nstates_, 0.0);
+
   auto solve_one_state = [&](CASPT2& obj,
                              bagel::SMITH::CASPT2::SolverWorkspace& ws,
                              shared_ptr<MultiTensor_<double>>& shared_work,
@@ -887,11 +959,12 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
                              std::ostream& log_out,
                              Timer& stimer,
                              StateProfile& prof,
+                             double& energy_out,
                              bool& conv_out) {
     bool conv = false;
     double error = 0.0;
     obj.e0_ = e0all_[i];
-    energy_[i] = 0.0;
+    energy_out = 0.0;
     const double ti0 = iprof ? now_sec() : 0.0;
     if (use_ws && !source->data(i))
       source->attach_state_data(i, ws.acquire_for_state(*source, i, /*zero_it=*/false));
@@ -1107,12 +1180,12 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
               ? solver->take_civec_and_release([&](std::shared_ptr<const MultiTensor_<double>> m) { ws.release_multitensor(std::move(m)); })
               : solver->civec();
           if (every_iter_energy || conv || iter + 1 == info_->maxiter())
-            energy_[i] = amplitude->print_convergence(source, residual, i, iter, error, stimer.tick(), &log_out);
+            energy_out = amplitude->print_convergence(source, residual, i, iter, error, stimer.tick(), &log_out);
           else
             log_out << setw(8) << iter << setw(93) << "" << setw(11) << setprecision(7) << error
                     << setw(7) << setprecision(2) << stimer.tick() << endl;
           t6_pc = iter_profile ? now_sec() : 0.0;
-          if (!conv) {
+          if (!conv && iter + 1 < info_->maxiter()) {
             if (use_ws)
               carried_amp_norm = amplitude->update_overwrite_with_norm(residual, i);
             else {
@@ -1134,14 +1207,14 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
                 [&](std::shared_ptr<const MultiTensor_<double>> m) { ws.release_multitensor(std::move(m)); });
           else
             amplitude->data(i) = solver->take_civec();
-          energy_[i] = amplitude->print_convergence(source, residual, i, iter, error, stimer.tick(), &log_out);
+          energy_out = amplitude->print_convergence(source, residual, i, iter, error, stimer.tick(), &log_out);
           t6_pc = iter_profile ? now_sec() : 0.0;
           t6_upd = t6_pc;
         } else if (every_iter_energy || iter + 1 == info_->maxiter()) {
           residual->data(i) = std::move(step.residual);
           auto ctmp = solver->civec();
           amplitude->data(i) = ctmp;
-          energy_[i] = amplitude->print_convergence(source, residual, i, iter, error, stimer.tick(), &log_out);
+          energy_out = amplitude->print_convergence(source, residual, i, iter, error, stimer.tick(), &log_out);
           t6_pc = iter_profile ? now_sec() : 0.0;
           if (iter + 1 < info_->maxiter()) {
             amplitude->data(i) = std::move(step.next_amp);
@@ -1202,14 +1275,14 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
         t6 = iter_profile ? now_sec() : 0.0;
 
         if (every_iter_energy || conv || iter + 1 == info_->maxiter()) {
-          energy_[i] = amplitude->print_convergence(source, residual, i, iter, error, stimer.tick(), &log_out);
+          energy_out = amplitude->print_convergence(source, residual, i, iter, error, stimer.tick(), &log_out);
         } else {
           log_out << setw(8) << iter << setw(93) << "" << setw(11) << setprecision(7) << error
                   << setw(7) << setprecision(2) << stimer.tick() << endl;
         }
         t6_pc = iter_profile ? now_sec() : 0.0;
 
-        if (!conv) {
+        if (!conv && iter + 1 < info_->maxiter()) {
           if (fused_rm) {
             if (!amplitude->data(i)) {
               amplitude->data(i) = solver->take_recycled_or_empty();
@@ -1239,7 +1312,9 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
       }
       const double t6_sd = iter_profile ? now_sec() : 0.0;
       state_conv[i] = conv ? 1 : 0;
-      if (conv) {
+      // P1-7: finalize redundant amplitude from the last variational civec both on convergence
+      // and on the final iteration when nonconverged (convergence_throw=false).
+      if (conv || iter + 1 == info_->maxiter()) {
         t[i] = fuse_red_b05
             ? amplitude->scale_and_transform_to_redundant_reuse(i, 1.0, std::move(t[i]))
             : (fused_rm ? amplitude->transform_to_redundant_reuse(i, std::move(t[i]))
@@ -1272,6 +1347,12 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
         prof.pt_save_diag += t6_sd - t6_upd;
       }
     }
+    if (!conv && info_->maxiter() == 0 && amplitude->data(i)) {
+      t[i] = fuse_red_b05
+          ? amplitude->scale_and_transform_to_redundant_reuse(i, 1.0, std::move(t[i]))
+          : (fused_rm ? amplitude->transform_to_redundant_reuse(i, std::move(t[i]))
+                      : amplitude->transform_to_redundant(i));
+    }
     if (use_ws) {
       if (solver) {
         solver->release_all_to([&](std::shared_ptr<const MultiTensor_<double>> m) {
@@ -1299,36 +1380,38 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
     vector<StateProfile> state_profs(nstates_);
     vector<uint8_t> state_ok(nstates_, 0);
     const auto cout_flags = cout.flags();
-    std::exception_ptr first_exc;
-    std::mutex exc_mu;
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
     ::bagel::thread_budget::ScopedNestedBudget nested(pt2_sched.outer_teams, pt2_sched.inner_threads);
 #ifdef _OPENMP
     #pragma omp parallel num_threads(pt2_sched.outer_teams) proc_bind(spread)
 #endif
     {
       ::bagel::thread_budget::ScopedWorkerBudget wb(pt2_sched.inner_threads);
-      CASPT2 worker(*this, StateWorkerTag{});
-      bagel::SMITH::CASPT2::SolverWorkspace worker_ws(info_->davidson_subspace());
+      std::unique_ptr<CASPT2> worker;
+      std::unique_ptr<bagel::SMITH::CASPT2::SolverWorkspace> worker_ws;
+      exc.run([&]() {
+        worker.reset(new CASPT2(*this, StateWorkerTag{}));
+        worker_ws.reset(new bagel::SMITH::CASPT2::SolverWorkspace(info_->davidson_subspace()));
+      });
       shared_ptr<MultiTensor_<double>> worker_shared_work;
 #ifdef _OPENMP
+      #pragma omp barrier
       #pragma omp for schedule(dynamic, 1)
 #endif
       for (int i = 0; i < nstates_; ++i) {
-        try {
+        if (exc.has_exception() || !worker || !worker_ws) continue;
+        exc.run([&]() {
           std::ostringstream oss;
           oss.flags(cout_flags);
           Timer stimer;
           bool ok = false;
-          solve_one_state(worker, worker_ws, worker_shared_work, i, oss, stimer, state_profs[i], ok);
+          solve_one_state(*worker, *worker_ws, worker_shared_work, i, oss, stimer, state_profs[i], solved_energy[i], ok);
           state_ok[i] = ok ? 1 : 0;
           state_logs[i] = oss.str();
-        } catch (...) {
-          std::lock_guard<std::mutex> lock(exc_mu);
-          if (!first_exc) first_exc = std::current_exception();
-        }
+        });
       }
     }
-    if (first_exc) std::rethrow_exception(first_exc);
+    exc.rethrow_if_any();
     for (int i = 0; i < nstates_; ++i) {
       cout << state_logs[i];
       converged &= (state_ok[i] != 0);
@@ -1339,11 +1422,12 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
     shared_ptr<MultiTensor_<double>> shared_work;
     for (int i = 0; i != nstates_; ++i) {
       bool ok = false;
-      solve_one_state(*this, ws, shared_work, i, cout, mtimer, total_prof, ok);
+      solve_one_state(*this, ws, shared_work, i, cout, mtimer, total_prof, solved_energy[i], ok);
       converged &= ok;
     }
     shared_work.reset();
   }
+  energy_ = std::move(solved_energy);
   if (iter_profile) {
     const double tot = total_prof.pt_zero_norm + total_prof.pt_to_red + total_prof.pt_make_q
                      + total_prof.pt_exec_q + total_prof.pt_diag + total_prof.pt_to_orth
@@ -1825,8 +1909,8 @@ void CASPT2::CASPT2::solve_gradient(const int targetJ, const int targetI, shared
           cout << "ORTHO_NORM_CHECK stage=grad state=" << istate
                << " diff_tl=" << scientific << setprecision(3) << diff_tl
                << " diff_tt=" << diff_tt << defaultfloat << endl;
-          if (!(diff_tl <= 1.0e-10 * std::max(1.0, std::abs(ref_tl)))
-              || !(diff_tt <= 1.0e-10 * std::max(1.0, std::abs(ref_tt))))
+          if (!(std::isfinite(tmp) && std::isfinite(ref_tl) && diff_tl <= 1.0e-10 * std::max(1.0, std::abs(ref_tl)))
+              || !(std::isfinite(tmp2) && std::isfinite(ref_tt) && diff_tt <= 1.0e-10 * std::max(1.0, std::abs(ref_tt))))
             throw std::runtime_error("ORTHO_NORM_CHECK failed in gradient stage");
         }
       } else {

@@ -64,7 +64,7 @@ void zero_local_window(DataType* data, const size_t size) {
   };
 
 #ifdef _OPENMP
-  #pragma omp parallel for schedule(static) num_threads(nthreads)
+  #pragma omp parallel for schedule(static) num_threads(static_cast<int>(nthreads)) proc_bind(close)
   for (size_t i = 0; i < nthreads; ++i)
     zero_chunk(i);
 #else
@@ -122,7 +122,7 @@ void RMAWindow<DataType>::initialize(const bool zero_data) {
 #ifdef HAVE_MPI_H
   assert(!initialized_);
   const size_t nbytes = localsize() * sizeof(DataType);
-  const bool use_local_backend = mpi__ && mpi__->world_size() == 1 && smith_opt::active_config().local_rma;
+  const bool use_local_backend = smith_opt::local_rma_active();
   if (use_local_backend) {
     void* scratch_base = nullptr;
     if (nbytes == 0) {
@@ -144,8 +144,16 @@ void RMAWindow<DataType>::initialize(const bool zero_data) {
     return;
   }
   // allocate a window (using native JSON-configured RMA scratch pool when eligible on rank=1)
+  struct ScopedScratchGuard {
+    void* ptr = nullptr;
+    ~ScopedScratchGuard() noexcept {
+      if (ptr) rma_scratch::release(ptr);
+    }
+    void release() noexcept { ptr = nullptr; }
+  } scratch_guard;
   void* scratch_base = nullptr;
   if (mpi__->size() == 1 && rma_scratch::try_allocate(nbytes, scratch_base)) {
+    scratch_guard.ptr = scratch_base;
     win_base_ = static_cast<DataType*>(scratch_base);
     MPI_Win_create(win_base_, nbytes, sizeof(DataType), MPI_INFO_NULL, mpi__->mpi_comm(), &win_);
   } else {
@@ -153,6 +161,7 @@ void RMAWindow<DataType>::initialize(const bool zero_data) {
   }
   MPI_Win_lock_all(MPI_MODE_NOCHECK, win_);
   storage_kind_ = StorageKind::MPIWindow;
+  scratch_guard.release();
 
   initialized_ = true;
   if (zero_data)
@@ -165,20 +174,24 @@ template<typename DataType>
 RMAWindow<DataType>::~RMAWindow() {
 #ifdef HAVE_MPI_H
   if (!initialized_) return;
+  initialized_ = false;
   if (storage_kind_ == StorageKind::LocalScratch) {
     rma_scratch::release(win_base_);
     win_base_ = nullptr;
+    storage_kind_ = StorageKind::Uninitialized;
     return;
   }
   if (storage_kind_ == StorageKind::LocalHeap) {
     std::free(win_base_);
     win_base_ = nullptr;
+    storage_kind_ = StorageKind::Uninitialized;
     return;
   }
   MPI_Win_unlock_all(win_);
   MPI_Win_free(&win_);
   rma_scratch::release(win_base_);
   win_base_ = nullptr;
+  storage_kind_ = StorageKind::Uninitialized;
 #endif
 }
 
@@ -424,9 +437,12 @@ void RMAWindow<DataType>::rma_add(const DataType* dat, const size_t rank, const 
   // single-process fast path: all data is local, so bypass the MPI RMA round-trip to self
   if (is_local_storage() || mpi__->size() == 1) {
     if (!size) return;
-    // striped per-block lock: concurrent subtasks may accumulate into the same output
-    // block; serialize same-block adds (keyed by window base + offset) while different blocks
-    // and different worker windows proceed in parallel.
+    // Striped per-block lock: concurrent subtasks may accumulate into the same canonical
+    // block; serialize same-block adds (keyed by window base + starting offset) while
+    // different blocks and different worker windows proceed in parallel.
+    // API invariant: concurrent rma_add calls must target either disjoint ranges or identical
+    // canonical block starting offsets; reads, puts, and visit_local require phase separation
+    // from concurrent rma_add operations.
     static std::array<std::mutex, 1024> stripes;
     const uint64_t h = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(win_base_)) ^ static_cast<uint64_t>(off)) * 11400714819323198485ull;
     std::lock_guard<std::mutex> guard(stripes[h >> 54]);
