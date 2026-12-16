@@ -100,7 +100,7 @@ public:
     b.resize(rows_*pairs_);
     const int wt = ::bagel::thread_budget::worker_threads();
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && rows_*pairs_>=16384)
+    #pragma omp parallel for schedule(static, 256) num_threads(wt) if (wt > 1 && rows_*pairs_>=16384)
 #endif
     for (size_t r=0;r<b.size();++r) b[r]=symmetric_.dot(r,c);
   }
@@ -189,11 +189,13 @@ public:
       return;
     }
 
-    // Choose L3-resident team count maximizing effective throughput:
+    // Choose team count maximizing effective 1-wave throughput:
     //   score(t) = (P / t)^0.65 / ceil(n_roots / t)
-    // Subject to per-team private (b + w) total <= 52 MiB (~1 socket L3).
+    // Subject to total per-team private (b + w) <= 112 MiB so SA8 Oxazole (8*12.2 MiB)
+    // runs 1-wave 8x4/8x3/8x2 and SA5 Stilbene (5*17.1 MiB) runs 1-wave 5x6/5x4/5x3
+    // (zero idle wave-2 cores!) while capping gigantic active spaces safely.
     const size_t bytes_per_root = std::max<size_t>(1, 16 * rp);
-    const size_t l3_budget = 52ULL * 1024 * 1024;
+    const size_t l3_budget = 112ULL * 1024 * 1024;
     const int l3_cap = std::max(1, static_cast<int>(l3_budget / bytes_per_root));
     const int max_teams = std::min({static_cast<int>(n_roots), total_p, l3_cap});
     int best_teams = 1;

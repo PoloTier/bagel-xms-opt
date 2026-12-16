@@ -38,6 +38,7 @@ class FCI : public FCI_base {
   protected:
     std::shared_ptr<Dvec> cc_;
     std::shared_ptr<Dvec> next_guess_;
+    std::shared_ptr<const Matrix> csf_roots_;
     std::shared_ptr<Civec> denom_;
     std::shared_ptr<DavidsonDiag<Civec>> davidson_;
 
@@ -103,6 +104,7 @@ class FCI : public FCI_base {
     void set_next_guess(std::shared_ptr<const Dvec> guess) override {
       next_guess_ = guess ? guess->copy() : nullptr;
     }
+    std::shared_ptr<const Matrix> csf_roots() const override { return csf_roots_; }
 
     virtual void update(std::shared_ptr<const Matrix>) = 0;
 

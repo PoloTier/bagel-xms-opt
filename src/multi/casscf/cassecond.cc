@@ -74,8 +74,9 @@ void CASSecond::compute() {
   const double t_cas_all0 = casopt_cfg.profile ? casopt::now_sec() : 0.0;
   const bool single_rank_df = (mpi__->size() == 1 && geom_->df() && geom_->df()->block().size() == 1);
 
-  // Milestone 2: Geometry-lifetime packed upper-triangle whitened DF store (freed before CASPT2/grad!)
+  // Milestone 2: Geometry-lifetime packed upper-triangle whitened DF store & reusable micro scratch (freed before CASPT2/grad!)
   casopt::PackedWhitenedDF packed_df;
+  casopt::CasMicroScratch micro_scratch;
   if (casopt_cfg.enabled && casopt_cfg.df_store == "packed_whitened" && single_rank_df) {
     const int q_df = static_cast<int>(geom_->df()->block(0)->asize());
     const int n_df = static_cast<int>(geom_->df()->block(0)->b1size());
@@ -153,6 +154,7 @@ void CASSecond::compute() {
   bool prev_ah_valid = false;
   double prev_ah_energy = 0.0;
   double prev_ah_step_norm = 1.0e9;
+  double prev_ah_step_max = 1.0e9;
   double prev_ah_lambda = 1.0e9;
   bool converged = false;
 
@@ -307,6 +309,7 @@ void CASSecond::compute() {
     const bool use_macro_cache = casopt_cfg.enabled && single_rank_df &&
         (casopt_cfg.active_cache || casopt_cfg.hessian != "native" || casopt_cfg.optimizer_model != "orbital_ah");
     casopt::MacroDFCache macro_cache;
+    macro_cache.micro_scratch = &micro_scratch;
     shared_ptr<const Matrix> afockao;
     shared_ptr<const Matrix> qxr_mat;
     if (use_macro_cache) {
@@ -512,16 +515,17 @@ void CASSecond::compute() {
     // Milestone 3B / Wave 3: Coupled Orbital-CI Schur Complement
     //   - Small active spaces (ndet <= ci_dense_limit): exact dense RelaxedCISchur
     //   - Large singlet NativeCSF active spaces (ncsf <= ci_csf_limit): exact matrix-free CsfRelaxedCISchur
-    // Scale-invariant basin-lock guard: wait for at least 2 exact upstream AugHess steps
-    // AND small gradient + small unclamped step size + small |dE| before switching from
-    // upstream AugHess to coupled Schur / TrustRegionAugHess (immune to O(n_a) gradient
-    // scaling on weakly-correlated single-state active spaces like SS1 H2O).
+    // Scale-invariant & size-invariant basin-lock guard: wait for at least 2 exact upstream
+    // AugHess steps AND small gradient + small max elementwise rotation angle (independent of
+    // molecule size N_rot!) + small unclamped step norm + small |dE| before switching from
+    // upstream AugHess to coupled Schur / TrustRegionAugHess.
     const double prev_dE = prev_ah_valid ? fabs(energy_av() - prev_ah_energy) : 1.0e9;
     if (!basin_locked && iter >= 2 && prev_ah_valid &&
         gradient < casopt_cfg.ci_schur_grad_thresh &&
-        prev_ah_step_norm < 0.05 &&
+        prev_ah_step_max < 0.05 &&
+        prev_ah_step_norm < 0.25 &&
         prev_ah_lambda <= 1.0 + 1.0e-9 &&
-        prev_dE < 1.0e-3) {
+        prev_dE < 5.0e-3) {
       basin_locked = true;
       tr_radius = min(casopt_cfg.trust_radius, 0.25);
     }
@@ -532,6 +536,7 @@ void CASSecond::compute() {
     bool use_csf_ci_schur = false;
     if (try_coupled_schur) {
       const double tci0 = do_prof ? casopt::now_sec() : 0.0;
+      if (do_prof) muffle_->unmute();
       if (ci_schur.build(fci_, geom_, nstate_, casopt_cfg)) {
         macro_cache.build_pair_caches(*geom_, *coeff_, packed_df.ready ? &packed_df : nullptr);
         macro_cache.build_ci_coupling_factors();
@@ -541,6 +546,7 @@ void CASSecond::compute() {
         macro_cache.build_ci_coupling_factors();
         use_csf_ci_schur = true;
       }
+      if (do_prof) muffle_->mute();
       if (do_prof) casopt_prof.metric_prep += casopt::now_sec() - tci0;
     }
     const bool any_ci_schur = use_ci_schur || use_csf_ci_schur;
@@ -788,9 +794,15 @@ void CASSecond::compute() {
 
     const double tupd0 = do_prof ? casopt::now_sec() : 0.0;
     const double step_norm_now = sol->norm();
+    double step_max_now = 0.0;
+    for (int i = 0; i < sol->size(); ++i) {
+      const double a_i = fabs(sol->data(i));
+      if (a_i > step_max_now) step_max_now = a_i;
+    }
     prev_ah_valid = true;
     prev_ah_energy = energy_av();
     prev_ah_step_norm = step_norm_now;
+    prev_ah_step_max = step_max_now;
     prev_ah_lambda = final_lambda;
     adapt_ctrl.record(grad_norm);
     if (final_use_tr_ah) {
@@ -850,8 +862,9 @@ void CASSecond::compute() {
     fci_->compute_rdm12();
   }
 
-  // Explicitly release PackedWhitenedDF & SymmetricAOTHCK before returning to CASPT2 / Z-CASSCF!
+  // Explicitly release PackedWhitenedDF, CasMicroScratch & SymmetricAOTHCK before returning to CASPT2 / Z-CASSCF!
   packed_df.release();
+  micro_scratch.release();
   thc_k.release();
 
   if (nstate_ == 1) {

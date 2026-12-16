@@ -27,14 +27,151 @@
 
 #include <src/smith/denom.h>
 #include <src/smith/smith_opt_config.h>
+#include <src/util/f77.h>
 #include <src/util/parallel/mpi_interface.h>
 #include <src/util/parallel/thread_budget.h>
 #include <src/util/prim_op.h>
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+extern "C" void dsyevd_(const char*, const char*, const int*, double*, const int*,
+                        double*, double*, const int*, int*, const int*, int*);
 
 using namespace std;
 using namespace bagel;
 using namespace SMITH;
 using namespace btas;
+
+namespace {
+
+bool dsyevd_inplace(double* a, const int ni, double* w) {
+  int lwork = -1;
+  int liwork = -1;
+  int info = 0;
+  double wq = 0.0;
+  int iwq = 0;
+  dsyevd_("V", "L", &ni, a, &ni, w, &wq, &lwork, &iwq, &liwork, &info);
+  if (info != 0) return false;
+  lwork = std::max(1, static_cast<int>(wq) + 1);
+  liwork = std::max(1, iwq);
+  std::vector<double> work(static_cast<size_t>(lwork));
+  std::vector<int> iwork(static_cast<size_t>(liwork));
+  dsyevd_("V", "L", &ni, a, &ni, w, work.data(), &lwork, iwork.data(), &liwork, &info);
+  return (info == 0);
+}
+
+// Exact canonical orthogonalization + reduced-rank divide-and-conquer (dsyevd_) for real Denom_SSSR:
+//   S = U_+ D_+ U_+^T (d_k > thresh), X = U_+ D_+^{-1/2} (n x r),
+//   M_r = X^T W X = Q diag(eig_m) Q^T (r x r), Y = X Q (n x r),
+//   shalf_out = [Y_neg^T ; 0_{(n-r) x n} ; Y_pos^T], denom_out = [eig_neg ; 0 ; eig_pos].
+// Mathematically identical to S^{-1/2} W S^{-1/2} = V diag(denom) V^T, shalf = V^T S^{-1/2},
+// while eliminating null-space noise and replacing two (n x n) dsyev_ calls with one (n x n) dsyevd_
+// + one reduced (r x r) dsyevd_!
+void solve_denom_job_exact(shared_ptr<Matrix>& shalf_ptr, const shared_ptr<Matrix>& work_ptr,
+                           VectorB& denom_out, const size_t n, const double thresh) {
+  if (n == 0) return;
+  auto fallback = [&]() {
+    Matrix s(n, n, true);
+    Matrix w(n, n, true);
+    std::copy_n(shalf_ptr->data(), n * n, s.data());
+    std::copy_n(work_ptr->data(), n * n, w.data());
+    s.inverse_half(thresh);
+    Matrix tmp(s % w * s);
+    tmp.diagonalize(denom_out);
+    shalf_ptr = make_shared<Matrix>(tmp % s);
+  };
+  if (n < 32) {
+    fallback();
+    return;
+  }
+
+  const int ni = static_cast<int>(n);
+  std::vector<double> s_buf(n * n);
+  std::copy_n(shalf_ptr->data(), n * n, s_buf.data());
+  std::vector<double> eig_s(n);
+  if (!dsyevd_inplace(s_buf.data(), ni, eig_s.data())) {
+    fallback();
+    return;
+  }
+
+  std::vector<size_t> active;
+  active.reserve(n);
+  for (size_t k = 0; k < n; ++k) {
+    if (eig_s[k] > thresh) active.push_back(k);
+  }
+  const size_t r = active.size();
+  auto out_shalf = make_shared<Matrix>(n, n, true);
+  out_shalf->zero();
+  denom_out.zero();
+  if (r == 0) {
+    shalf_ptr = out_shalf;
+    return;
+  }
+
+  // X = U_+ D_+^{-1/2}  (n x r)
+  std::vector<double> X(n * r);
+  for (size_t j = 0; j < r; ++j) {
+    const size_t k = active[j];
+    const double scale = 1.0 / std::sqrt(eig_s[k]);
+    const double* src = s_buf.data() + k * n;
+    double* dst = X.data() + j * n;
+    for (size_t mu = 0; mu < n; ++mu) dst[mu] = scale * src[mu];
+  }
+
+  // WX = W * X (n x r), M_r = X^T * WX (r x r)
+  const int ri = static_cast<int>(r);
+  std::vector<double> WX(n * r);
+  dgemm_("N", "N", ni, ri, ni, 1.0, work_ptr->data(), ni, X.data(), ni, 0.0, WX.data(), ni);
+  std::vector<double> M_r(r * r);
+  dgemm_("T", "N", ri, ri, ni, 1.0, X.data(), ni, WX.data(), ni, 0.0, M_r.data(), ri);
+  for (size_t j = 0; j < r; ++j) {
+    for (size_t i = 0; i < j; ++i) {
+      const double sym = 0.5 * (M_r[i + r * j] + M_r[j + r * i]);
+      M_r[i + r * j] = M_r[j + r * i] = sym;
+    }
+  }
+
+  std::vector<double> eig_m(r);
+  if (!dsyevd_inplace(M_r.data(), ri, eig_m.data())) {
+    fallback();
+    return;
+  }
+
+  // Y = X * Q  (n x r)
+  std::vector<double> Y(n * r);
+  dgemm_("N", "N", ni, ri, ri, 1.0, X.data(), ni, M_r.data(), ri, 0.0, Y.data(), ni);
+
+  // Place active eigenpairs + (n - r) exact zero eigenvalues in ascending order
+  size_t n_neg = 0;
+  while (n_neg < r && eig_m[n_neg] < 0.0) ++n_neg;
+  const size_t n_zero = n - r;
+  for (size_t j = 0; j < n_neg; ++j) denom_out(j) = eig_m[j];
+  for (size_t j = n_neg; j < r; ++j) denom_out(j + n_zero) = eig_m[j];
+
+  double* out_data = out_shalf->data();
+  for (size_t mu = 0; mu < n; ++mu) {
+    double* col = out_data + mu * n;
+    for (size_t j = 0; j < n_neg; ++j) col[j] = Y[mu + n * j];
+    for (size_t j = n_neg; j < r; ++j) col[j + n_zero] = Y[mu + n * j];
+  }
+  shalf_ptr = out_shalf;
+}
+
+void solve_denom_job_exact(shared_ptr<ZMatrix>& shalf_ptr, const shared_ptr<ZMatrix>& work_ptr,
+                           VectorB& denom_out, const size_t n, const double thresh) {
+  if (n == 0) return;
+  ZMatrix s(n, n, true);
+  ZMatrix w(n, n, true);
+  std::copy_n(shalf_ptr->data(), n * n, s.data());
+  std::copy_n(work_ptr->data(), n * n, w.data());
+  s.inverse_half(thresh);
+  ZMatrix tmp(s % w * s);
+  tmp.diagonalize(denom_out);
+  shalf_ptr = make_shared<ZMatrix>(tmp % s);
+}
+
+}  // namespace
 
 template<typename DataType>
 Denom<DataType>::Denom(shared_ptr<const MatType> fock, const int nstates, const double th) : fock_(fock), thresh_(th), nstates_(nstates) {
@@ -573,15 +710,7 @@ void Denom_SSSR<DataType>::compute() {
       size_t dim;
     };
     auto solve_job = [this](DenomJob& job) {
-      const size_t n = job.dim;
-      MatType s(n, n, true);
-      MatType w(n, n, true);
-      std::copy_n((*job.shalf)->data(), n * n, s.data());
-      std::copy_n((*job.work)->data(), n * n, w.data());
-      s.inverse_half(thresh_);
-      MatType tmp(s % w * s);
-      tmp.diagonalize(*job.denom);
-      *job.shalf = make_shared<MatType>(tmp % s);
+      solve_denom_job_exact(*job.shalf, *job.work, *job.denom, job.dim, thresh_);
     };
 
     // Split heavy nact^3 sectors ("xxh", "xhh") from light sectors ("xh", "xx", "hh", "x", "h")
@@ -615,7 +744,7 @@ void Denom_SSSR<DataType>::compute() {
     const int total_p = ::bagel::thread_budget::total_threads();
     auto run_group = [&](vector<DenomJob>& jobs, const size_t max_dim) {
       if (jobs.empty()) return;
-      const size_t worker_bytes = 3ull * max_dim * max_dim * sizeof(DataType) + 4ull * 1024ull * 1024ull;
+      const size_t worker_bytes = 5ull * max_dim * max_dim * sizeof(DataType) + 4ull * 1024ull * 1024ull;
       const size_t budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
           opt_cfg, ::bagel::smith_opt::StateMemoryPhase::Denom, worker_bytes);
       const auto sched = ::bagel::thread_budget::choose_state_schedule(

@@ -34,12 +34,65 @@ inline std::vector<double> hamiltonian_diagonal(const csf_rdm4::Table& table, co
   const size_t n=table.norb(), rows=table.ncsf(), pairs=n*(n+1)/2;
   if (jop.hz() || jop.sizeij()!=static_cast<int>(pairs))
     throw std::invalid_argument("native CSF diagonal requires real packed spatial integrals");
-  const auto& ops=table.excitations();
   const double* h=jop.mo1e_ptr();
   const double* v=jop.mo2e_ptr();
   std::vector<double> result(rows);
-  struct Link { size_t column, pair; double value; };
   const int wt = ::bagel::thread_budget::worker_threads();
+
+  const auto& plan = table.diagonal_plan();
+  if (plan.fast_exact) {
+    const size_t off_pairs = plan.off_pairs;
+    std::vector<double> h_diag(n);
+    std::vector<double> v_dd(n);
+    std::vector<double> v_d_off(off_pairs);
+    std::vector<double> v_off(off_pairs);
+    for (size_t p = 0; p < n; ++p) {
+      const size_t pp = p * (p + 1) / 2 + p;
+      h_diag[p] = h[pp];
+      v_dd[p] = 0.5 * v[pairs * pp + pp];
+    }
+    size_t oidx = 0;
+    for (size_t q = 1; q < n; ++q) {
+      const size_t qq = q * (q + 1) / 2 + q;
+      for (size_t p = 0; p < q; ++p, ++oidx) {
+        const size_t pp = p * (p + 1) / 2 + p;
+        const size_t pq = q * (q + 1) / 2 + p;
+        v_d_off[oidx] = v[pairs * qq + pp];
+        v_off[oidx] = v[pairs * pq + pq];
+      }
+    }
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && rows >= 1024)
+#endif
+    for (size_t row = 0; row < rows; ++row) {
+      const double* occ = plan.diag_occ.data() + row * n;
+      const double* off = plan.off_v_coeff.data() + row * off_pairs;
+      double val = 0.0;
+      for (size_t p = 0; p < n; ++p) {
+        const double np = occ[p];
+        val += np * (h_diag[p] + np * v_dd[p]);
+      }
+      size_t k = 0;
+      for (size_t q = 1; q < n; ++q) {
+        const double nq = occ[q];
+        for (size_t p = 0; p < q; ++p, ++k) {
+          val += occ[p] * nq * v_d_off[k];
+        }
+      }
+      double off_sum = 0.0;
+#ifdef _OPENMP
+      #pragma omp simd reduction(+:off_sum)
+#endif
+      for (size_t idx = 0; idx < off_pairs; ++idx) {
+        off_sum += off[idx] * v_off[idx];
+      }
+      result[row] = val + off_sum;
+    }
+    return result;
+  }
+
+  const auto& ops=table.excitations();
+  struct Link { size_t column, pair; double value; };
 #ifdef _OPENMP
   #pragma omp parallel num_threads(wt) if (wt > 1 && rows>=1024)
 #endif

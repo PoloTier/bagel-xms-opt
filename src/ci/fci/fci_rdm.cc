@@ -76,6 +76,31 @@ vector<double> reference_singles(const csf_rdm4::Table& table,const Civec& state
   return ordered;
 }
 
+tuple<shared_ptr<RDM<1>>,shared_ptr<RDM<2>>> reference_rdm12_diag_csf(
+      const csf_rdm4::Table& table, const double* csf_vec, vector<double>& singles_buf) {
+  const int n = static_cast<int>(table.norb());
+  const int p = n * n;
+  const int rows = static_cast<int>(table.ncsf());
+  singles_buf.resize(static_cast<size_t>(rows) * static_cast<size_t>(p));
+  table.first(csf_vec, singles_buf.data());
+  auto one = make_shared<RDM<1>>(n);
+  auto two = make_shared<RDM<2>>(n);
+  Matrix gram(p, p, true);
+  dgemv_("T", rows, p, 1.0, singles_buf.data(), rows, csf_vec, 1, 0.0, one->data(), 1);
+  const double alpha = 1.0;
+  const double beta = 0.0;
+  dsyrk_("U", "T", &p, &rows, &alpha, singles_buf.data(), &rows, &beta, gram.data(), &p);
+  for (int j = 0; j < p; ++j)
+    for (int i = 0; i < j; ++i)
+      gram.element(j, i) = gram.element(i, j);
+  for (int l = 0; l < n; ++l)
+    for (int k = 0; k < n; ++k)
+      for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i)
+          two->element(i, j, k, l) = gram.element(j + i * n, k + l * n) - (j == k ? one->element(i, l) : 0.0);
+  return make_tuple(one, two);
+}
+
 tuple<shared_ptr<RDM<1>>,shared_ptr<RDM<2>>> reference_rdm12(const csf_rdm4::Table& table,
       const Civec& bra,const Civec& ket) {
   const int n=table.norb(), p=n*n, rows=table.ncsf();
@@ -225,12 +250,65 @@ void FCI::compute_rdm12() {
     rdm2_av_->zero();
   }
   // we need expanded lists
-  if (!native_rdm_table(idata_,*det_)) {
+  if (auto table = native_rdm_table(idata_, *det_)) {
+    const size_t rows = table->ncsf();
+    const size_t p = static_cast<size_t>(norb_) * static_cast<size_t>(norb_);
+    const bool have_csf_roots = csf_roots_ && csf_roots_->ndim() == rows && csf_roots_->mdim() == nstate_;
+    vector<shared_ptr<RDM<1>>> ones(static_cast<size_t>(nstate_));
+    vector<shared_ptr<RDM<2>>> twos(static_cast<size_t>(nstate_));
+    const int total_p = ::bagel::thread_budget::total_threads();
+    const size_t bytes_per_state = std::max<size_t>(1, rows * p * sizeof(double));
+    const int l3_cap = std::max(1, static_cast<int>((112ULL * 1024 * 1024) / bytes_per_state));
+    const int n_teams = (nstate_ > 1 && total_p > 1 && rows * p >= 4096)
+        ? std::min({nstate_, total_p, l3_cap}) : 1;
+    const int inner_t = std::max(1, total_p / n_teams);
+
+    auto do_state = [&](const int i, vector<double>& cbuf, vector<double>& singles_buf) {
+      const double* cptr = nullptr;
+      if (have_csf_roots) {
+        cptr = csf_roots_->element_ptr(0, i);
+      } else {
+        cbuf.resize(rows);
+        table->compress(cc_->data(i)->data(), cbuf.data());
+        cptr = cbuf.data();
+      }
+      tie(ones[static_cast<size_t>(i)], twos[static_cast<size_t>(i)]) =
+          reference_rdm12_diag_csf(*table, cptr, singles_buf);
+    };
+
+    if (n_teams > 1) {
+      ::bagel::thread_budget::ScopedNestedBudget nested(n_teams, inner_t);
+      ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(n_teams) proc_bind(spread)
+#endif
+      {
+        ::bagel::thread_budget::ScopedWorkerBudget wb(inner_t);
+        vector<double> cbuf, singles_buf;
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int i = 0; i < nstate_; ++i) {
+          if (exc.has_exception()) continue;
+          exc.run([&]() { do_state(i, cbuf, singles_buf); });
+        }
+      }
+      exc.rethrow_if_any();
+    } else {
+      vector<double> cbuf, singles_buf;
+      for (int i = 0; i < nstate_; ++i) do_state(i, cbuf, singles_buf);
+    }
+
+    for (int i = 0; i < nstate_; ++i) {
+      rdm1_->emplace(i, i, ones[static_cast<size_t>(i)]);
+      rdm2_->emplace(i, i, twos[static_cast<size_t>(i)]);
+    }
+  } else {
     auto detex=make_shared<Determinants>(norb_,nelea_,neleb_,false,true);
     cc_->set_det(detex);
+    for (int i = 0; i != nstate_; ++i)
+      compute_rdm12(i, i);
   }
-  for (int i = 0; i != nstate_; ++i)
-    compute_rdm12(i, i);
 
   // calculate state averaged RDMs
   if (nstate_ != 1) {

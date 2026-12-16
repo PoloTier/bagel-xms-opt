@@ -96,6 +96,105 @@ struct CSR {
 class Table {
   uint64_t header_[6]; // norb, nalpha, nbeta, ndet, ncsf, number of E entries
   CSR transform_, expansion_, excitations_;
+
+public:
+  struct DiagonalPlan {
+    bool fast_exact = false;
+    size_t n = 0;
+    size_t rows = 0;
+    size_t off_pairs = 0;
+    std::vector<double> diag_occ;     // rows * n
+    std::vector<double> off_v_coeff;  // rows * off_pairs
+  };
+
+private:
+  mutable std::once_flag diag_plan_once_;
+  mutable DiagonalPlan diag_plan_;
+
+  void build_diagonal_plan_() const {
+    const size_t n = norb();
+    const size_t rows = ncsf();
+    const size_t off_pairs = n * (n - 1) / 2;
+    diag_plan_.n = n;
+    diag_plan_.rows = rows;
+    diag_plan_.off_pairs = off_pairs;
+    diag_plan_.diag_occ.assign(rows * n, 0.0);
+    diag_plan_.off_v_coeff.assign(rows * off_pairs, 0.0);
+
+    int exact_ok = 1;
+    const int wt = ::bagel::thread_budget::worker_threads();
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(wt) reduction(&:exact_ok) if (wt > 1 && rows >= 1024)
+#endif
+    {
+      std::vector<uint32_t> off_cols;
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t row = 0; row < rows; ++row) {
+        if (!exact_ok) continue;
+        off_cols.clear();
+        double* occ_row = diag_plan_.diag_occ.data() + row * n;
+        double* off_row = diag_plan_.off_v_coeff.data() + row * off_pairs;
+        bool row_ok = true;
+        // Diagonal p == q: must hit col == row only.
+        for (size_t p = 0; p < n && row_ok; ++p) {
+          const size_t op_row = (p + n * p) * rows + row;
+          const auto k0 = excitations_.offsets[op_row];
+          const auto k1 = excitations_.offsets[op_row + 1];
+          double sum_diag = 0.0;
+          for (auto k = k0; k < k1; ++k) {
+            if (excitations_.columns[k] != row) {
+              row_ok = false;
+              break;
+            }
+            sum_diag += excitations_.values[k];
+          }
+          occ_row[p] = sum_diag;
+        }
+        // Off-diagonal p < q: sum 0.5 * (E_pq^2 + E_qp^2) and verify unique col != row.
+        size_t oidx = 0;
+        for (size_t q = 1; q < n && row_ok; ++q) {
+          for (size_t p = 0; p < q && row_ok; ++p, ++oidx) {
+            double sq = 0.0;
+            const size_t op1 = (p + n * q) * rows + row;
+            for (auto k = excitations_.offsets[op1]; k < excitations_.offsets[op1 + 1]; ++k) {
+              const uint32_t col = excitations_.columns[k];
+              if (col == row) { row_ok = false; break; }
+              const double v = excitations_.values[k];
+              sq += 0.5 * v * v;
+              off_cols.push_back(col);
+            }
+            const size_t op2 = (q + n * p) * rows + row;
+            for (auto k = excitations_.offsets[op2]; k < excitations_.offsets[op2 + 1] && row_ok; ++k) {
+              const uint32_t col = excitations_.columns[k];
+              if (col == row) { row_ok = false; break; }
+              const double v = excitations_.values[k];
+              sq += 0.5 * v * v;
+              off_cols.push_back(col);
+            }
+            off_row[oidx] = sq;
+          }
+        }
+        if (row_ok && off_cols.size() > 1) {
+          std::sort(off_cols.begin(), off_cols.end());
+          for (size_t i = 1; i < off_cols.size(); ++i) {
+            if (off_cols[i] == off_cols[i - 1]) {
+              row_ok = false;
+              break;
+            }
+          }
+        }
+        if (!row_ok) exact_ok = 0;
+      }
+    }
+    diag_plan_.fast_exact = (exact_ok != 0);
+    if (!diag_plan_.fast_exact) {
+      std::vector<double>().swap(diag_plan_.diag_occ);
+      std::vector<double>().swap(diag_plan_.off_v_coeff);
+    }
+  }
+
 public:
   Table(const std::string& path, size_t norb, size_t na, size_t nb, size_t ndet) {
     Reader file(path);
@@ -120,6 +219,10 @@ public:
   size_t ndet() const { return header_[3]; }
   size_t ncsf() const { return header_[4]; }
   const CSR& excitations() const { return excitations_; }
+  const DiagonalPlan& diagonal_plan() const {
+    std::call_once(diag_plan_once_, [this]() { build_diagonal_plan_(); });
+    return diag_plan_;
+  }
 
   void compress(const double* det, double* csf) const {
     const size_t rows=ncsf();

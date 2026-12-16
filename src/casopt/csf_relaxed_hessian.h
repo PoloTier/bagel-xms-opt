@@ -191,23 +191,31 @@ struct CsfRelaxedCISchur {
     if (!equal_weights) return false;
 
     const auto civecs = fci->civectors();
+    const auto cached_roots = fci->csf_roots();
+    const bool have_cached_roots = cached_roots &&
+        cached_roots->ndim() == ncsf && cached_roots->mdim() == nstate;
     C_csf.resize(static_cast<size_t>(nstate));
     B_ref.resize(static_cast<size_t>(nstate));
-    for (int s = 0; s < nstate; ++s) {
-      C_csf[s].resize(ncsf);
-      table->compress(civecs->data(s)->data(), C_csf[s].data());
-    }
 
-    // Build cached B_ref[s] = S_p C_csf[s] and verify exact eigen-residual ||H c^(s) - E_s c^(s)|| <= 1e-6.
+    // Build cached B_ref[s] = S_p C_csf[s] and verify exact determinant-RMS eigen-residual
+    // ||H c^(s) - E_s c^(s)||_2 / sqrt(ndet) <= max(1e-6, 100 * fci->thresh()),
+    // matching native_csf::reference_roots convergence metric!
     std::vector<double> max_res_s(static_cast<size_t>(nstate), 0.0);
     const int total_p = ::bagel::thread_budget::total_threads();
     const size_t bytes_per_state = std::max<size_t>(1, 16 * ncsf * static_cast<size_t>(npair));
-    const int l3_cap = std::max(1, static_cast<int>((52ULL * 1024 * 1024) / bytes_per_state));
+    const int l3_cap = std::max(1, static_cast<int>((112ULL * 1024 * 1024) / bytes_per_state));
     const int n_teams = (nstate > 1 && total_p > 1 && ncsf * static_cast<size_t>(npair) >= 4096)
         ? std::min({nstate, total_p, l3_cap}) : 1;
     const int inner_t = std::max(1, total_p / n_teams);
+    const double inv_sqrt_ndet = 1.0 / std::sqrt(static_cast<double>(std::max<size_t>(1, table->ndet())));
 
     auto init_one_state = [&](const int s, std::vector<double>& work, std::vector<double>& hc) {
+      C_csf[s].resize(ncsf);
+      if (have_cached_roots) {
+        std::copy_n(cached_roots->element_ptr(0, s), ncsf, C_csf[s].data());
+      } else {
+        table->compress(civecs->data(s)->data(), C_csf[s].data());
+      }
       op->prepare(C_csf[s], B_ref[s]);
       hc.resize(ncsf);
       op->apply_raw(B_ref[s], jop->mo1e_ptr(), jop->mo2e_ptr(), work, hc.data(), 64);
@@ -216,7 +224,7 @@ struct CsfRelaxedCISchur {
         const double d = hc[i] - E_state_act[s] * C_csf[s][i];
         res2 += d * d;
       }
-      max_res_s[s] = std::sqrt(res2);
+      max_res_s[s] = std::sqrt(res2) * inv_sqrt_ndet;
     };
 
     if (n_teams > 1) {
@@ -244,10 +252,11 @@ struct CsfRelaxedCISchur {
 
     double max_res = 0.0;
     for (int s = 0; s < nstate; ++s) max_res = std::max(max_res, max_res_s[s]);
-    if (!std::isfinite(max_res) || max_res > 1.0e-6) {
+    const double res_limit = std::max(1.0e-6, 100.0 * fci->thresh());
+    if (!std::isfinite(max_res) || max_res > res_limit) {
       if (mpi__->rank() == 0 && cfg.profile) {
-        std::cout << "    * CASOPT CsfRelaxedCISchur skipped: H_CI eigen-residual "
-                  << std::scientific << max_res << " > 1e-6" << std::endl;
+        std::cout << "    * CASOPT CsfRelaxedCISchur skipped: H_CI eigen-residual_rms "
+                  << std::scientific << max_res << " > " << res_limit << std::endl;
       }
       return false;
     }
@@ -282,7 +291,7 @@ struct CsfRelaxedCISchur {
     std::vector<std::vector<double>> b_vec(static_cast<size_t>(nstate), std::vector<double>(ncsf, 0.0));
     const int total_p = ::bagel::thread_budget::total_threads();
     const size_t bytes_per_state = std::max<size_t>(1, 16 * ncsf * static_cast<size_t>(npair));
-    const int l3_cap = std::max(1, static_cast<int>((52ULL * 1024 * 1024) / bytes_per_state));
+    const int l3_cap = std::max(1, static_cast<int>((112ULL * 1024 * 1024) / bytes_per_state));
     const int state_teams = (nstate > 1 && total_p > 1 && ncsf * static_cast<size_t>(npair) >= 4096)
         ? std::min({nstate, total_p, l3_cap}) : 1;
     const int state_inner = std::max(1, total_p / state_teams);

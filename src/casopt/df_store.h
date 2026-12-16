@@ -151,6 +151,10 @@ struct PackedWhitenedDF {
              1.0, L_tri.data() + static_cast<size_t>(q) * p_start, q,
              W_white, q,
              0.0, tile_S.data(), np);
+      const int nt_sc = std::min(static_cast<int>(resources__->max_num_threads()), nw);
+#ifdef _OPENMP
+      #pragma omp parallel for schedule(static) num_threads(nt_sc) if (nt_sc > 1 && !omp_in_parallel())
+#endif
       for (int j = 0; j < nw; ++j) {
         double* Sj = S_out_all + static_cast<size_t>(j) * n2;
         const double* col = tile_S.data() + static_cast<size_t>(j) * static_cast<size_t>(np);

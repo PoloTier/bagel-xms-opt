@@ -7,6 +7,7 @@
 #include <src/multi/casscf/rotfile.h>
 #include <src/util/f77.h>
 #include <src/util/math/matrix.h>
+#include <src/util/parallel/thread_budget.h>
 
 #include <algorithm>
 #include <cmath>
@@ -46,24 +47,57 @@ inline void rotate_ten4(const int a, const double* U, const double* T_in, double
   const char* trL = forward ? "N" : "T";
   const char* trR = forward ? "T" : "N";
   std::vector<double> buf1(static_cast<size_t>(a2) * a2);
-  dgemm_(trL, "N", a, a3, a, 1.0, U, a, T_in, a, 0.0, buf1.data(), a);
   std::vector<double> buf2(static_cast<size_t>(a2) * a2);
-  for (int kl = 0; kl < a2; ++kl) {
-    dgemm_("N", trR, a, a, a, 1.0,
-           buf1.data() + static_cast<size_t>(kl) * a2, a,
-           U, a, 0.0,
-           buf2.data() + static_cast<size_t>(kl) * a2, a);
+  const int wt = std::min(::bagel::thread_budget::worker_threads(), std::max(1, a2));
+  const bool use_omp = (wt > 1 && a2 >= 16);
+  {
+    // Avoid 32-thread MKL barrier storms on tiny (a x a x a) GEMMs (e.g. a=10).
+    LocalMKLSerialGuard guard(a <= 16);
+    dgemm_(trL, "N", a, a3, a, 1.0, U, a, T_in, a, 0.0, buf1.data(), a);
   }
-  for (int kl = 0; kl < a2; ++kl)
-    for (int ij = 0; ij < a2; ++ij)
+#ifdef _OPENMP
+  #pragma omp parallel num_threads(wt) if (use_omp)
+#endif
+  {
+    LocalMKLSerialGuard guard(use_omp || a <= 16);
+#ifdef _OPENMP
+    #pragma omp for schedule(static)
+#endif
+    for (int kl = 0; kl < a2; ++kl) {
+      dgemm_("N", trR, a, a, a, 1.0,
+             buf1.data() + static_cast<size_t>(kl) * a2, a,
+             U, a, 0.0,
+             buf2.data() + static_cast<size_t>(kl) * a2, a);
+    }
+  }
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(static) num_threads(wt) if (use_omp)
+#endif
+  for (int ij = 0; ij < a2; ++ij)
+    for (int kl = 0; kl < a2; ++kl)
       buf1[kl + static_cast<size_t>(a2) * ij] = buf2[ij + static_cast<size_t>(a2) * kl];
-  dgemm_(trL, "N", a, a3, a, 1.0, U, a, buf1.data(), a, 0.0, buf2.data(), a);
-  for (int ij = 0; ij < a2; ++ij) {
-    dgemm_("N", trR, a, a, a, 1.0,
-           buf2.data() + static_cast<size_t>(ij) * a2, a,
-           U, a, 0.0,
-           buf1.data() + static_cast<size_t>(ij) * a2, a);
+  {
+    LocalMKLSerialGuard guard(a <= 16);
+    dgemm_(trL, "N", a, a3, a, 1.0, U, a, buf1.data(), a, 0.0, buf2.data(), a);
   }
+#ifdef _OPENMP
+  #pragma omp parallel num_threads(wt) if (use_omp)
+#endif
+  {
+    LocalMKLSerialGuard guard(use_omp || a <= 16);
+#ifdef _OPENMP
+    #pragma omp for schedule(static)
+#endif
+    for (int ij = 0; ij < a2; ++ij) {
+      dgemm_("N", trR, a, a, a, 1.0,
+             buf2.data() + static_cast<size_t>(ij) * a2, a,
+             U, a, 0.0,
+             buf1.data() + static_cast<size_t>(ij) * a2, a);
+    }
+  }
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(static) num_threads(wt) if (use_omp)
+#endif
   for (int kl = 0; kl < a2; ++kl)
     for (int ij = 0; ij < a2; ++ij)
       T_out[ij + static_cast<size_t>(a2) * kl] = buf1[kl + static_cast<size_t>(a2) * ij];
@@ -122,16 +156,28 @@ inline void compute_pre_integral_deriv(
 
   std::vector<double> M_4(static_cast<size_t>(a2) * a2, 0.0);
   {
-    std::vector<double> tmp_ji(static_cast<size_t>(a2));
     const size_t an = static_cast<size_t>(a) * n;
-    for (int lk = 0; lk < a2; ++lk) {
-      const double* Q_col = cache.Q_coup.data() + static_cast<size_t>(lk) * an;
-      dgemm_("N", "N", a, a, n, 1.0, Q_col, a, Ta.data(), n, 0.0, tmp_ji.data(), a);
-      const int l = lk % a;
-      const int k = lk / a;
-      for (int i = 0; i < a; ++i)
-        for (int j = 0; j < a; ++j)
-          M_4[i + a * (j + a * (k + a * l))] = tmp_ji[j + a * i];
+    const int wt = std::min(::bagel::thread_budget::worker_threads(), std::max(1, a2));
+    const bool use_omp = (wt > 1 && a2 >= 16);
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(wt) if (use_omp)
+#endif
+    {
+      LocalMKLSerialGuard guard(use_omp || a <= 16);
+      std::vector<double> tmp_ji(static_cast<size_t>(a2));
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (int lk = 0; lk < a2; ++lk) {
+        const double* Q_col = cache.Q_coup.data() + static_cast<size_t>(lk) * an;
+        dgemm_("N", "N", a, a, n, 1.0, Q_col, a, Ta.data(), n, 0.0, tmp_ji.data(), a);
+        const int l = lk % a;
+        const int k = lk / a;
+        double* dst_kl = M_4.data() + static_cast<size_t>(a2) * static_cast<size_t>(k + a * l);
+        for (int i = 0; i < a; ++i)
+          for (int j = 0; j < a; ++j)
+            dst_kl[i + a * j] = tmp_ji[j + a * i];
+      }
     }
   }
   std::vector<double> dg_nat(static_cast<size_t>(a2) * a2, 0.0);
@@ -518,12 +564,13 @@ struct RelaxedCISchur {
         const double d = hc_tmp[I] - E_state_act[s] * C_state[s][I];
         res2 += d * d;
       }
-      max_res = std::max(max_res, std::sqrt(res2));
+      max_res = std::max(max_res, std::sqrt(res2 / static_cast<double>(std::max(1, ndet))));
     }
-    if (max_res > 1.0e-6) {
+    const double res_limit = std::max(1.0e-6, 100.0 * fci->thresh());
+    if (!std::isfinite(max_res) || max_res > res_limit) {
       if (mpi__->rank() == 0) {
-        std::cout << "    * CASOPT RelaxedCISchur skipped: H_CI eigen-residual "
-                  << std::scientific << max_res << " > 1e-6" << std::endl;
+        std::cout << "    * CASOPT RelaxedCISchur skipped: H_CI eigen-residual_rms "
+                  << std::scientific << max_res << " > " << res_limit << std::endl;
       }
       return false;
     }

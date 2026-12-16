@@ -102,6 +102,7 @@ class FCI_base : public Method {
     int ncore() const { return ncore_; }
     double core_energy() const { return jop_->core_energy(); }
     double weight(const int i) const { return weight_.at(i); }
+    double thresh() const { return thresh_; }
 
     virtual void update(std::shared_ptr<const Matrix>) = 0;
 
@@ -160,6 +161,7 @@ class FCI_base : public Method {
     virtual void rotate_next_guess(std::shared_ptr<const Matrix> trans) { (void)trans; }
     virtual std::shared_ptr<const Dvec> next_guess() const { return nullptr; }
     virtual void set_next_guess(std::shared_ptr<const Dvec> guess) { (void)guess; }
+    virtual std::shared_ptr<const Matrix> csf_roots() const { return nullptr; }
 
     virtual std::shared_ptr<const CIWfn> conv_to_ciwfn() const = 0;
     virtual std::shared_ptr<const Reference> conv_to_ref() const = 0;

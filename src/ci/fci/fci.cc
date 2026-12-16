@@ -32,7 +32,11 @@
 #include <src/ci/fci/modelci.h>
 #include <src/util/combination.hpp>
 #include <src/util/exception.h>
+#include <src/util/parallel/thread_budget.h>
 #include <src/prop/multipole.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 using namespace std;
 using namespace bagel;
@@ -326,32 +330,61 @@ void FCI::rotate_next_guess(shared_ptr<const Matrix> trans) {
 
 void FCI::compute() {
   Timer pdebug(3);
+  csf_roots_.reset();
 
   if (idata_ && native_csf::requested(idata_)) {
     if (mpi__->size()!=1 || nelea_!=neleb_ || norb_==0 || jop_->hz())
       throw invalid_argument("ci_basis=csf requires real singlets, the spatial Knowles-Handy integral layout and one MPI rank");
     const auto path=idata_->get<string>("csf_table");
     const auto table=csf_rdm4::load(path.c_str(),norb_,nelea_,neleb_,det_->size());
+    const int total_p = ::bagel::thread_budget::total_threads();
+    const int st_teams = (nstate_ > 1 && total_p > 1 && table->ncsf() >= 512)
+        ? std::min(nstate_, total_p) : 1;
+    const int st_inner = std::max(1, total_p / st_teams);
+
+    auto compress_dvec_par = [&](const Dvec& src, Matrix& dst) -> bool {
+      const size_t nrows = table->ncsf();
+      std::vector<uint8_t> ok_state(static_cast<size_t>(nstate_), 1);
+      auto do_one = [&](const int s) {
+        double* col = dst.element_ptr(0, s);
+        table->compress(src.data(s)->data(), col);
+        double sq = 0.0;
+        for (size_t i = 0; i < nrows; ++i) sq += col[i] * col[i];
+        if (!std::isfinite(sq) || sq < 0.25) ok_state[static_cast<size_t>(s)] = 0;
+      };
+      if (st_teams > 1) {
+        ::bagel::thread_budget::ScopedNestedBudget nested(st_teams, st_inner);
+        ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+        #pragma omp parallel num_threads(st_teams) proc_bind(spread)
+#endif
+        {
+          ::bagel::thread_budget::ScopedWorkerBudget wb(st_inner);
+#ifdef _OPENMP
+          #pragma omp for schedule(static)
+#endif
+          for (int s = 0; s < nstate_; ++s) {
+            if (exc.has_exception()) continue;
+            exc.run([&]() { do_one(s); });
+          }
+        }
+        exc.rethrow_if_any();
+      } else {
+        for (int s = 0; s < nstate_; ++s) do_one(s);
+      }
+      for (int s = 0; s < nstate_; ++s)
+        if (!ok_state[static_cast<size_t>(s)]) return false;
+      return true;
+    };
+
     shared_ptr<Matrix> previous;
     const auto guess_dvec = next_guess_ ? next_guess_ : cc_;
     if (guess_dvec) {
       const size_t nrows = table->ncsf();
       previous=make_shared<Matrix>(nrows,nstate_,true);
-      bool ok = true;
-      for (int s=0;s<nstate_;++s) {
-        double* col = previous->element_ptr(0,s);
-        table->compress(guess_dvec->data(s)->data(), col);
-        double sq = 0.0;
-        for (size_t i = 0; i < nrows; ++i) sq += col[i] * col[i];
-        if (!std::isfinite(sq) || sq < 0.25) {
-          ok = false;
-          break;
-        }
-      }
-      if (!ok) {
+      if (!compress_dvec_par(*guess_dvec, *previous)) {
         if (next_guess_ && cc_) {
-          for (int s=0;s<nstate_;++s)
-            table->compress(cc_->data(s)->data(),previous->element_ptr(0,s));
+          compress_dvec_par(*cc_, *previous);
         } else {
           previous.reset();
         }
@@ -361,9 +394,29 @@ void FCI::compute() {
     const double core=geom_->nuclear_repulsion()+jop_->core_energy();
     const auto roots=native_csf::reference_roots(table,*jop_,nstate_,max_iter_,davidson_subspace_,nguess_,thresh_,core,previous);
     energy_=roots.energies;
+    csf_roots_=roots.coefficients;
     cc_=make_shared<Dvec>(det_,nstate_);
-    for (int s=0;s<nstate_;++s)
-      table->expand(roots.coefficients->element_ptr(0,s),cc_->data(s)->data());
+    if (st_teams > 1) {
+      ::bagel::thread_budget::ScopedNestedBudget nested(st_teams, st_inner);
+      ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(st_teams) proc_bind(spread)
+#endif
+      {
+        ::bagel::thread_budget::ScopedWorkerBudget wb(st_inner);
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int s = 0; s < nstate_; ++s) {
+          if (exc.has_exception()) continue;
+          exc.run([&]() { table->expand(roots.coefficients->element_ptr(0, s), cc_->data(s)->data()); });
+        }
+      }
+      exc.rethrow_if_any();
+    } else {
+      for (int s=0;s<nstate_;++s)
+        table->expand(roots.coefficients->element_ptr(0,s),cc_->data(s)->data());
+    }
 #ifndef DISABLE_SERIALIZATION
     if (restart_) {
       OArchive archive("fci_native_converged");

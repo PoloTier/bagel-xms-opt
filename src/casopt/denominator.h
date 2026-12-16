@@ -86,6 +86,10 @@ inline void contract_raw_df_sources_batched(
   auto flush_tile = [&](int np) {
     if (np <= 0) return;
     dgemm_("T", "N", np, nw, q, 1.0, tile_B.data(), q, W_raw, q, 0.0, tile_S.data(), np);
+    const int nt_sc = std::min(static_cast<int>(resources__->max_num_threads()), nw);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(nt_sc) if (nt_sc > 1 && !omp_in_parallel())
+#endif
     for (int j = 0; j < nw; ++j) {
       double* Sj = S_out_all + static_cast<size_t>(j) * n2;
       const double* col = tile_S.data() + static_cast<size_t>(j) * static_cast<size_t>(np);
@@ -187,11 +191,21 @@ inline std::shared_ptr<RotFile> compute_denom_exact_batched(
              1.0, LC_ptr, static_cast<int>(qc),
              V_ptr + static_cast<size_t>(v0) * ldC, ldC,
              0.0, tile.data(), static_cast<int>(qc));
-      for (int dv = 0; dv < cur; ++dv) {
-        const double* col = tile.data() + static_cast<size_t>(dv) * qc;
-        for (int i = 0; i < nclosed; ++i) {
-          const double* qi = col + static_cast<size_t>(i) * q;
-          denom->ele_vc(v0 + dv, i) += 12.0 * ddot_(q, qi, 1, qi, 1);
+      const int nt_vc = std::min(static_cast<int>(resources__->max_num_threads()), cur);
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(nt_vc) if (nt_vc > 1 && !omp_in_parallel() && cur * nclosed >= 64)
+#endif
+      {
+        LocalMKLSerialGuard guard(nt_vc > 1);
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int dv = 0; dv < cur; ++dv) {
+          const double* col = tile.data() + static_cast<size_t>(dv) * qc;
+          for (int i = 0; i < nclosed; ++i) {
+            const double* qi = col + static_cast<size_t>(i) * q;
+            denom->ele_vc(v0 + dv, i) += 12.0 * ddot_(q, qi, 1, qi, 1);
+          }
         }
       }
     }
@@ -251,9 +265,19 @@ inline std::shared_ptr<RotFile> compute_denom_exact_batched(
            1.0, LA_ptr, static_cast<int>(qa), V_ptr, ldC,
            0.0, L_AV.data(), static_cast<int>(qa));
     Matrix g_av(na2, nvirt);
-    for (int v = 0; v < nvirt; ++v) {
-      const double* slice = L_AV.data() + static_cast<size_t>(v) * qa;
-      dgemm_("T", "N", nact, nact, q, 1.0, slice, q, slice, q, 0.0, g_av.element_ptr(0, v), nact);
+    const int nt_av = std::min(static_cast<int>(resources__->max_num_threads()), std::max(1, nvirt));
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nt_av) if (nt_av > 1 && !omp_in_parallel() && nvirt >= 8)
+#endif
+    {
+      LocalMKLSerialGuard guard(nt_av > 1);
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (int v = 0; v < nvirt; ++v) {
+        const double* slice = L_AV.data() + static_cast<size_t>(v) * qa;
+        dgemm_("T", "N", nact, nact, q, 1.0, slice, q, slice, q, 0.0, g_av.element_ptr(0, v), nact);
+      }
     }
     // (rdmk^T * g_av)^T is (nvirt x nact)
     Matrix tmp_va(nvirt, nact);
@@ -268,12 +292,22 @@ inline std::shared_ptr<RotFile> compute_denom_exact_batched(
            1.0, LA_ptr, static_cast<int>(qa), C_ptr, ldC,
            0.0, L_AC.data(), static_cast<int>(qa));
     Matrix mcaa(nclosed, na2);
-    std::vector<double> gram_i(static_cast<size_t>(na2));
-    for (int i = 0; i < nclosed; ++i) {
-      const double* slice = L_AC.data() + static_cast<size_t>(i) * qa;
-      dgemm_("T", "N", nact, nact, q, 1.0, slice, q, slice, q, 0.0, gram_i.data(), nact);
-      for (int p = 0; p < na2; ++p)
-        mcaa(i, p) = gram_i[p];
+    const int nt_ac = std::min(static_cast<int>(resources__->max_num_threads()), std::max(1, nclosed));
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nt_ac) if (nt_ac > 1 && !omp_in_parallel() && nclosed >= 4)
+#endif
+    {
+      LocalMKLSerialGuard guard(nt_ac > 1);
+      std::vector<double> gram_i(static_cast<size_t>(na2));
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (int i = 0; i < nclosed; ++i) {
+        const double* slice = L_AC.data() + static_cast<size_t>(i) * qa;
+        dgemm_("T", "N", nact, nact, q, 1.0, slice, q, slice, q, 0.0, gram_i.data(), nact);
+        for (int p = 0; p < na2; ++p)
+          mcaa(i, p) = gram_i[p];
+      }
     }
     denom->ax_plus_y_ca(2.0, mcaa * rdmk);
     Matrix mcaad(mcaa);
@@ -380,6 +414,10 @@ inline std::shared_ptr<RotFile> compute_denom_exact_batched(
         dgemm_("T", "N", np, cur, q,
                1.0, L_tri_packed + static_cast<size_t>(q) * p_start, q,
                W_cur, q, 0.0, tile_S.data(), np);
+        const int nt_sc = std::min(static_cast<int>(resources__->max_num_threads()), cur);
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) num_threads(nt_sc) if (nt_sc > 1 && !omp_in_parallel())
+#endif
         for (int j = 0; j < cur; ++j) {
           double* Sj = S_chunk.data() + static_cast<size_t>(j) * n2;
           const double* col = tile_S.data() + static_cast<size_t>(j) * static_cast<size_t>(np);
@@ -407,8 +445,12 @@ inline std::shared_ptr<RotFile> compute_denom_exact_batched(
       contract_raw_df_sources_batched(B_raw, q, nao, W_raw.data() + static_cast<size_t>(w0) * q, cur, cfg.df_pair_tile, S_chunk.data());
     }
 
-    // Copy S_Qpp if requested
+    // Copy S_Qpp if requested (parallel across columns to avoid serial multi-tens-of-MB memcpy)
     if (out_S_Qpp) {
+      const int nt_cp = std::min(static_cast<int>(resources__->max_num_threads()), cur);
+#ifdef _OPENMP
+      #pragma omp parallel for schedule(static) num_threads(nt_cp) if (nt_cp > 1 && !omp_in_parallel())
+#endif
       for (int dj = 0; dj < cur; ++dj) {
         const int j = w0 + dj;
         if (j >= nclosed && j < nclosed + na2) {
