@@ -342,8 +342,7 @@ bool can_reuse_native_kh(const shared_ptr<KnowlesHandy>& kh,
   if (civector) {
     const auto kh_ci = kh->civectors();
     if (!kh_ci || kh_ci->ij() != civector->ij() || !kh_ci->det() || !civector->det() ||
-        kh_ci->det()->size() != civector->det()->size() ||
-        kh_ci->det()->compress() != civector->det()->compress())
+        kh_ci->det()->size() != civector->det()->size())
       return false;
     if (kh_ci.get() != civector.get()) {
       for (int s = 0; s < nstate; ++s) {
@@ -1082,6 +1081,7 @@ struct bagel::CPCASSCFSharedContext {
 
   // Constructor-level reference objects
   shared_ptr<FCI> fci;
+  shared_ptr<const Dvec> civector; // decoupled compressed copy (never aliased to fci->cc_)
   shared_ptr<const Matrix> qvec;
   shared_ptr<const Determinants> detex;
 
@@ -1136,6 +1136,7 @@ struct bagel::CPCASSCFSharedContext {
     fci_native_key = fci_native;
     civector_key = civector;
     fci.reset();
+    civector.reset();
     qvec.reset();
     detex.reset();
     fullb.reset();
@@ -1803,6 +1804,20 @@ CPCASSCF::CPCASSCF(shared_ptr<const PairFile<Matrix, Dvec>> grad, shared_ptr<con
     }
     fci_ = shared_ctx_->fci;
     qvec_ = shared_ctx_->qvec;
+    // Decouple civector_ from fci_->civectors() and ensure compressed Determinants:
+    // FCI::conv_to_ciwfn() aliases cc_, and FCI::rdm1deriv() mutates cc_->set_det(detex)
+    // without restoring det_ (compress=true), which would otherwise break KH form_sigma_cached.
+    // Storing the decoupled copy on shared_ctx_ preserves pointer identity for det_kh_cache across targets.
+    if (fci_ && fci_->det() && fci_->civectors())
+      fci_->civectors()->set_det(fci_->det());
+    if (civector_ && fci_ && fci_->det()) {
+      if (!shared_ctx_->civector) {
+        auto cv = civector_->copy();
+        cv->set_det(fci_->det());
+        shared_ctx_->civector = cv;
+      }
+      civector_ = shared_ctx_->civector;
+    }
   }
 }
 
@@ -2509,6 +2524,9 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
           for (int j = 0; j != nact; ++j)
             source->second()->data(istate)->ax_plus_y(gzcore_occ->element(j+nclosed, i+nclosed), rdm1deriv->data(j+nact*i));
       }
+      // Restore compressed det_ on fci_->civectors() after FCI::rdm1deriv() mutated it to detex.
+      if (fci_->civectors() && fci_->det())
+        fci_->civectors()->set_det(fci_->det());
     }
   }
   // antisymmetrize
@@ -2713,6 +2731,8 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
       kh.cache = shared_ctx_->det_kh_cache;
     }
     if (!kh.cache) {
+      if (civector_ && fci_->det() && (!civector_->det() || !civector_->det()->compress()))
+        civector_->set_det(fci_->det());
       const auto& native = static_cast<const KnowlesHandy&>(*fci_);
       kh.cache = make_shared<KHReferenceExcitations>(native.cache_excitations(civector_));
       lock_guard<mutex> lk(shared_ctx_->mu);
