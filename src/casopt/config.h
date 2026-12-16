@@ -20,6 +20,7 @@ struct CasOptConfig {
   int df_aux_tile = 32;
   int df_pair_tile = 2048;
   int memory_mib = 8192;
+  bool memory_mib_set = false;
   bool active_cache = false;
 
   // Denominator
@@ -100,7 +101,13 @@ inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idat
   cfg.df_store = sub->get<std::string>("df_store", "packed_whitened");
   cfg.df_aux_tile = std::max(1, sub->get<int>("df_aux_tile", 32));
   cfg.df_pair_tile = std::max(64, sub->get<int>("df_pair_tile", 2048));
-  cfg.memory_mib = std::max(512, sub->get<int>("memory_mib", 8192));
+  if (sub->get_child_optional("memory_mib")) {
+    cfg.memory_mib_set = true;
+    cfg.memory_mib = std::max(512, sub->get<int>("memory_mib", 8192));
+  } else {
+    cfg.memory_mib_set = false;
+    cfg.memory_mib = 8192;
+  }
   cfg.active_cache = sub->get<bool>("active_cache", true);
 
   cfg.denominator = sub->get<std::string>("denominator", "exact_batched");

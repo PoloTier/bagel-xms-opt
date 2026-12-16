@@ -24,6 +24,7 @@
 
 #include <src/util/math/aughess.h>
 #include <src/util/math/step_restrict_bfgs.h>
+#include <src/util/parallel/thread_budget.h>
 #include <src/scf/hf/fock.h>
 #include <src/multi/casscf/qvec.h>
 #include <src/multi/casscf/cassecond.h>
@@ -81,7 +82,16 @@ void CASSecond::compute() {
     const int q_df = static_cast<int>(geom_->df()->block(0)->asize());
     const int n_df = static_cast<int>(geom_->df()->block(0)->b1size());
     const size_t need_bytes = casopt::PackedWhitenedDF::packed_bytes(q_df, n_df);
-    const size_t budget_bytes = static_cast<size_t>(casopt_cfg.memory_mib) * 1024ULL * 1024ULL / 2ULL;
+    size_t budget_bytes = static_cast<size_t>(casopt_cfg.memory_mib) * 1024ULL * 1024ULL / 2ULL;
+    if (!casopt_cfg.memory_mib_set) {
+      const auto mem_snap = thread_budget::query_memory_snapshot();
+      if (mem_snap.available_bytes > 0) {
+        constexpr size_t kMinAutoBytes = 4096ULL * 1024ULL * 1024ULL;
+        constexpr size_t kMaxAutoBytes = 16384ULL * 1024ULL * 1024ULL;
+        const size_t min_bytes = std::min(kMinAutoBytes, mem_snap.available_bytes / 2ULL);
+        budget_bytes = std::max(min_bytes, std::min(kMaxAutoBytes, mem_snap.available_bytes / 4ULL));
+      }
+    }
     if (need_bytes <= budget_bytes) {
       const double ts0 = casopt::now_sec();
       packed_df.build(*geom_->df(), casopt_cfg.df_pair_tile);
