@@ -1417,6 +1417,7 @@ void Orthogonal_Basis::transform_to_orthogonal(shared_ptr<const MultiTensor_<dou
     if (!sssr_ || ist == istate) {
       const int pos = Excitations::aibj + (sssr_ ? 0 : ist);
       auto dst = data_[istate]->at(pos);
+      if (!dst) continue;
       auto src = tensor;
       if (ortho_fast_kernels_enabled() && mpi__->size() == 1) {
         struct T4 { size_t n0, n1, n2, n3, s0, s1, doff; };
@@ -3293,6 +3294,7 @@ shared_ptr<MultiTensor_<double>> Orthogonal_Basis::transform_to_redundant_impl(
         case Excitations::aibj: {
           const int pos = sssr_ ? iext : iext + ist;
           auto src = data_[istate]->at(pos);
+          if (!src) break;
           auto dden = (!use_dview && denom_[istate]) ? denom_[istate]->at(pos) : nullptr;
           auto dst = out->at(ist);
           if (!fast_red && do_scale)
@@ -3811,10 +3813,11 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
     };
 
     // Contravariant 4-index sector dot: c0 * t[a0,a1,a2,a3] + c1 * t[a0,a3,a2,a1]
+    // rv may be nullptr (treated as exact zero residual, e.g. Schur-eliminated aibj sector).
     auto contra_sector_dot = [nth, is_imag, istate, &dview, eig_ptr, e0_state](
                                  const int iext,
                                  const Tensor_<double>& t, const Tensor_<double>* d,
-                                 const Tensor_<double>& sv, const Tensor_<double>& rv,
+                                 const Tensor_<double>& sv, const Tensor_<double>* rv,
                                  const IndexRange& r0, const IndexRange& r1,
                                  const IndexRange& r2, const IndexRange& r3,
                                  const double c0, const double c1) -> double {
@@ -3833,7 +3836,7 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
       const double* db = (is_imag && !dview) ? d->storage_window().local_data() : nullptr;
       const double* phi_p = (dview && iext != Excitations::aibj) ? dview->phi_ptr(istate, iext) : nullptr;
       const double* sb = sv.storage_window().local_data();
-      const double* rb = rv.storage_window().local_data();
+      const double* rb = rv ? rv->storage_window().local_data() : nullptr;
       vector<double> partial(tiles.size(), 0.0);
 #ifdef _OPENMP
       #pragma omp parallel for schedule(dynamic, 1) num_threads(nth) proc_bind(close) if(tiles.size() >= 4 && nth > 1)
@@ -3846,7 +3849,7 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
         const double* p1 = tb + ti.off1;
         const double* pd = db ? (db + ti.off0) : nullptr;
         const double* ps = sb + ti.off0;
-        const double* pr = rb + ti.off0;
+        const double* pr = rb ? (rb + ti.off0) : nullptr;
         double loc = 0.0;
         for (size_t j3 = 0; j3 < n3; ++j3)
           for (size_t j2 = 0; j2 < n2; ++j2)
@@ -3856,40 +3859,72 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
               const double* a0 = p0 + off_0;
               const double* a1 = p1 + off_1;
               const double* as = ps + off_0;
-              const double* ar = pr + off_0;
+              const double* ar = pr ? (pr + off_0) : nullptr;
               if (is_imag) {
                 if (dview) {
                   const double eo = CASPT2::DenominatorView::outer_energy(
                       iext, e0_state, eig_ptr, o1 + j1, o2 + j2, o3 + j3);
                   if (iext == Excitations::aibj) {
                     const double* ep = eig_ptr + o0;
+                    if (ar) {
 #ifdef _OPENMP
-                    #pragma omp simd reduction(+:loc)
+                      #pragma omp simd reduction(+:loc)
 #endif
-                    for (size_t j0 = 0; j0 < n0; ++j0)
-                      loc += ((c0 * a0[j0] + c1 * a1[j0]) * (eo - ep[j0])) * (as[j0] + ar[j0]);
+                      for (size_t j0 = 0; j0 < n0; ++j0)
+                        loc += ((c0 * a0[j0] + c1 * a1[j0]) * (eo - ep[j0])) * (as[j0] + ar[j0]);
+                    } else {
+#ifdef _OPENMP
+                      #pragma omp simd reduction(+:loc)
+#endif
+                      for (size_t j0 = 0; j0 < n0; ++j0)
+                        loc += ((c0 * a0[j0] + c1 * a1[j0]) * (eo - ep[j0])) * as[j0];
+                    }
                   } else {
                     const double* pp = phi_p + o0;
+                    if (ar) {
 #ifdef _OPENMP
-                    #pragma omp simd reduction(+:loc)
+                      #pragma omp simd reduction(+:loc)
 #endif
-                    for (size_t j0 = 0; j0 < n0; ++j0)
-                      loc += ((c0 * a0[j0] + c1 * a1[j0]) * (eo + pp[j0])) * (as[j0] + ar[j0]);
+                      for (size_t j0 = 0; j0 < n0; ++j0)
+                        loc += ((c0 * a0[j0] + c1 * a1[j0]) * (eo + pp[j0])) * (as[j0] + ar[j0]);
+                    } else {
+#ifdef _OPENMP
+                      #pragma omp simd reduction(+:loc)
+#endif
+                      for (size_t j0 = 0; j0 < n0; ++j0)
+                        loc += ((c0 * a0[j0] + c1 * a1[j0]) * (eo + pp[j0])) * as[j0];
+                    }
                   }
                 } else {
                   const double* ad = pd + off_0;
+                  if (ar) {
+#ifdef _OPENMP
+                    #pragma omp simd reduction(+:loc)
+#endif
+                    for (size_t j0 = 0; j0 < n0; ++j0)
+                      loc += ((c0 * a0[j0] + c1 * a1[j0]) * ad[j0]) * (as[j0] + ar[j0]);
+                  } else {
+#ifdef _OPENMP
+                    #pragma omp simd reduction(+:loc)
+#endif
+                    for (size_t j0 = 0; j0 < n0; ++j0)
+                      loc += ((c0 * a0[j0] + c1 * a1[j0]) * ad[j0]) * as[j0];
+                  }
+                }
+              } else {
+                if (ar) {
 #ifdef _OPENMP
                   #pragma omp simd reduction(+:loc)
 #endif
                   for (size_t j0 = 0; j0 < n0; ++j0)
-                    loc += ((c0 * a0[j0] + c1 * a1[j0]) * ad[j0]) * (as[j0] + ar[j0]);
-                }
-              } else {
+                    loc += (c0 * a0[j0] + c1 * a1[j0]) * (as[j0] + ar[j0]);
+                } else {
 #ifdef _OPENMP
-                #pragma omp simd reduction(+:loc)
+                  #pragma omp simd reduction(+:loc)
 #endif
-                for (size_t j0 = 0; j0 < n0; ++j0)
-                  loc += (c0 * a0[j0] + c1 * a1[j0]) * (as[j0] + ar[j0]);
+                  for (size_t j0 = 0; j0 < n0; ++j0)
+                    loc += (c0 * a0[j0] + c1 * a1[j0]) * as[j0];
+                }
               }
             }
         partial[idx] = loc;
@@ -3907,7 +3942,7 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
         esector[Excitations::aibj] += contra_sector_dot(
             Excitations::aibj,
             *data_[istate]->at(pos), dt,
-            *s->data(istate)->at(pos), *r->data(istate)->at(pos),
+            *s->data(istate)->at(pos), r->data(istate)->at(pos).get(),
             closed_, virt_, closed_, virt_, 8.0, -4.0);
       }
     }
@@ -3920,12 +3955,12 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
       if (iext == Excitations::arbi) {
         esector[iext] = contra_sector_dot(
             iext, *data_[istate]->at(iext), dt,
-            *s->data(istate)->at(iext), *r->data(istate)->at(iext),
+            *s->data(istate)->at(iext), r->data(istate)->at(iext).get(),
             interm_[dataindex], virt_, closed_, virt_, 2.0, -1.0);
       } else if (iext == Excitations::airj) {
         esector[iext] = contra_sector_dot(
             iext, *data_[istate]->at(iext), dt,
-            *s->data(istate)->at(iext), *r->data(istate)->at(iext),
+            *s->data(istate)->at(iext), r->data(istate)->at(iext).get(),
             interm_[dataindex], closed_, virt_, closed_, 2.0, -1.0);
       } else {
         esector[iext] = diag_sector_dot(
@@ -3948,7 +3983,9 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
   for (int ist = 0; ist != nstates_; ++ist) {
     if (!sssr_ || istate == ist) {
       const int pos = Excitations::aibj + (sssr_ ? 0 : ist);
-      esector[Excitations::aibj] += tcovar->at(pos)->dot_product(s->data(istate)->at(pos)) + tcovar->at(pos)->dot_product(r->data(istate)->at(pos));
+      esector[Excitations::aibj] += tcovar->at(pos)->dot_product(s->data(istate)->at(pos));
+      if (r->data(istate)->at(pos))
+        esector[Excitations::aibj] += tcovar->at(pos)->dot_product(r->data(istate)->at(pos));
     }
   }
   etot += esector[Excitations::aibj];

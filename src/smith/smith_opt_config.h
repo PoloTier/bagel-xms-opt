@@ -136,6 +136,13 @@ struct SmithOptConfig {
   size_t dshift_state_memory_mb = 0;
   bool dshift_state_memory_mb_set = false;
   bool state_check = false;
+
+  // Wave 3 Phase 2: PT2 Lambda Krylov subspace recycling & exact aibj Schur elimination
+  bool lambda_recycle = false;          // default true when enabled
+  int lambda_recycle_max_vecs = 6;      // max orthonormal (U_l, A_l U_l) pairs per state
+  size_t lambda_recycle_mb = 0;         // 0 = auto; explicit > 0 caps total recycle cache (MiB)
+  bool lambda_recycle_mb_set = false;
+  std::string aibj_schur = "off";       // "off" | "auto" | "on" | "check"
 };
 
 enum class StateMemoryPhase {
@@ -407,6 +414,22 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
   parse_phase_mem("density_state_memory_mb", cfg.density_state_memory_mb, cfg.density_state_memory_mb_set);
   parse_phase_mem("dshift_state_memory_mb", cfg.dshift_state_memory_mb, cfg.dshift_state_memory_mb_set);
   cfg.state_check = sub->get<bool>("state_check", cfg.state_parallel == "check");
+
+  cfg.lambda_recycle = sub->get<bool>("lambda_recycle", true);
+  cfg.lambda_recycle_max_vecs = sub->get<int>("lambda_recycle_max_vecs", 6);
+  if (cfg.lambda_recycle_max_vecs < 0)
+    throw std::invalid_argument("smith_opt.lambda_recycle_max_vecs must be >= 0");
+  if (sub->get_child_optional("lambda_recycle_mb")) {
+    const long long r_mb = sub->get<long long>("lambda_recycle_mb", 0LL);
+    if (r_mb < 0)
+      throw std::invalid_argument("smith_opt.lambda_recycle_mb must be >= 0");
+    cfg.lambda_recycle_mb = static_cast<size_t>(r_mb);
+    cfg.lambda_recycle_mb_set = true;
+  }
+  cfg.aibj_schur = sub->get<std::string>("aibj_schur", "auto");
+  if (cfg.aibj_schur != "off" && cfg.aibj_schur != "auto" &&
+      cfg.aibj_schur != "on" && cfg.aibj_schur != "check")
+    throw std::invalid_argument("smith_opt.aibj_schur must be off, auto, on, or check");
 
   return cfg;
 }

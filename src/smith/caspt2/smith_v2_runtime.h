@@ -1450,8 +1450,44 @@ inline void execute_gemm_out_tile(
   }
 }
 
+namespace detail_schur {
+inline bool& tls_skip_aibj_output() noexcept {
+  static thread_local bool flag = false;
+  return flag;
+}
+}  // namespace detail_schur
+
+// Thread-local scope guard instructing the V2 executor to skip writing the
+// (closed, virt, closed, virt) aibj sector of residual "r" during exact
+// Schur-complement iterations where A_DR is already evaluated via the fused Schur kernel.
+struct ScopedSkipAibjOutput {
+  bool prev = false;
+  explicit ScopedSkipAibjOutput(const bool enable = true) noexcept
+      : prev(detail_schur::tls_skip_aibj_output()) {
+    detail_schur::tls_skip_aibj_output() = enable;
+  }
+  ~ScopedSkipAibjOutput() noexcept {
+    detail_schur::tls_skip_aibj_output() = prev;
+  }
+  ScopedSkipAibjOutput(const ScopedSkipAibjOutput&) = delete;
+  ScopedSkipAibjOutput& operator=(const ScopedSkipAibjOutput&) = delete;
+};
+
+inline bool should_skip_aibj_output(const ExecState& st,
+                                    const int target_slot,
+                                    const int out_rank,
+                                    const int* out_spaces) noexcept {
+  if (!detail_schur::tls_skip_aibj_output()) return false;
+  if (target_slot != 0 || out_rank != 4 || st.table.num_outputs <= 0) return false;
+  const char* name = st.table.tensor_names[0];
+  return name && name[0] == 'r' && name[1] == '\0' &&
+         out_spaces[0] == 0 && out_spaces[1] == 2 &&
+         out_spaces[2] == 0 && out_spaces[3] == 2;
+}
+
 inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
   if (!guard_active(g.guard, st.diagonal, st.has_weight)) return;
+  if (should_skip_aibj_output(st, g.target_slot, g.out_rank, g.out_spaces)) return;
   if (!operand_view_has_active_term(g.opA, st.diagonal, st.has_weight) ||
       !operand_view_has_active_term(g.opB, st.diagonal, st.has_weight)) {
     return;
@@ -1906,6 +1942,7 @@ inline void run_linear_tile_into_buf(
 }
 
 inline void run_linear_step(ExecState& st, const LinearSpec& ls) {
+  if (should_skip_aibj_output(st, ls.target_slot, ls.out_rank, ls.out_spaces)) return;
   if (ls.out_rank == 0) {
     run_linear_tile_into_buf(st, ls, nullptr, nullptr, true);
     return;
@@ -1936,6 +1973,7 @@ inline void run_linear_step(ExecState& st, const LinearSpec& ls) {
 }
 
 inline void run_paired_sector_step(ExecState& st, const PairedSpec& ps) {
+  if (should_skip_aibj_output(st, ps.target_slot, ps.out_rank, ps.out_spaces)) return;
   if (!st.pair_k40) {
     for (int i = 0; i < ps.fg_count; ++i) {
       run_gemm_step(st, st.table.gemms[ps.fg_start + i]);
