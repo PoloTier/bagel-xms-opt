@@ -27,6 +27,7 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
   const bool use_team = !use_batch && casopt::active_config().csf_sigma_team;
   std::vector<double> c(rows), pairs, work, image;
   csf_sigma::BatchScratch batch_scratch;
+  std::vector<csf_sigma::BatchScratch> team_scratch;
   const auto diagonal=hamiltonian_diagonal(*table,jop);
   auto apply=[&](const double* trial) {
     std::copy_n(trial,rows,c.data());
@@ -57,7 +58,7 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
         s_ptrs[j] = unit_imgs[j].data();
       }
       if (use_batch) op->apply_batch(jop, t_ptrs, s_ptrs, batch_scratch);
-      else op->apply_team_batch(jop, t_ptrs, s_ptrs);
+      else op->apply_team_batch(jop, t_ptrs, s_ptrs, 64, &team_scratch);
       for (size_t j = 0; j < m; ++j)
         for (size_t i = 0; i < m; ++i)
           model.element(i, j) = unit_imgs[j][order[i]];
@@ -105,7 +106,7 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
         images[s] = sigma;
       }
       if (use_batch) op->apply_batch(jop, active_trials, active_sigmas, batch_scratch);
-      else op->apply_team_batch(jop, active_trials, active_sigmas);
+      else op->apply_team_batch(jop, active_trials, active_sigmas, 64, &team_scratch);
     } else {
       for (int s=0; s<states; ++s) {
         images[s].reset();
@@ -152,7 +153,7 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
         img_ptrs[s] = root_imgs[s].data();
       }
       if (use_batch) op->apply_batch(jop, root_ptrs, img_ptrs, batch_scratch);
-      else op->apply_team_batch(jop, root_ptrs, img_ptrs);
+      else op->apply_team_batch(jop, root_ptrs, img_ptrs, 64, &team_scratch);
       for (int s = 0; s < states; ++s) {
         const double* vec = roots[s]->data();
         double square = 0.0;

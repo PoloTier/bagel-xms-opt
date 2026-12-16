@@ -103,6 +103,7 @@ class FCI_base : public Method {
     double core_energy() const { return jop_->core_energy(); }
     double weight(const int i) const { return weight_.at(i); }
     double thresh() const { return thresh_; }
+    void set_thresh(const double t) { thresh_ = t; }
 
     virtual void update(std::shared_ptr<const Matrix>) = 0;
 

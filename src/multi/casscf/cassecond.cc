@@ -156,6 +156,25 @@ void CASSecond::compute() {
   double prev_ah_step_norm = 1.0e9;
   double prev_ah_step_max = 1.0e9;
   double prev_ah_lambda = 1.0e9;
+  bool prev_grad_valid = false;
+  double prev_grad_rms = 1.0e9;
+  bool prev_step_used_schur = false;
+  bool prev_step_used_csf_schur = false;
+  double prev_schur_grad = 1.0e9;
+  double prev_schur_macro_sec = 0.0;
+  int schur_stall_count = 0;
+  double orb_macro_time_sum = 0.0;
+  int orb_macro_count = 0;
+  double orb_micro_time_sum = 0.0;
+  int orb_micro_count = 0;
+  double last_fci_rdm_sec = 0.0;
+  const double base_fci_thresh = fci_ ? fci_->thresh() : 1.0e-10;
+  struct ScopedFciThreshRestore {
+    shared_ptr<FCI_base> fci;
+    double base;
+    ScopedFciThreshRestore(shared_ptr<FCI_base> f, double b) : fci(move(f)), base(b) {}
+    ~ScopedFciThreshRestore() { if (fci) fci->set_thresh(base); }
+  } fci_thresh_guard(fci_, base_fci_thresh);
   bool converged = false;
 
   auto run_trans_natorb = [&]() -> Matrix {
@@ -182,6 +201,7 @@ void CASSecond::compute() {
 
   muffle_->mute();
   for (int iter = 0; iter != max_iter_; ++iter) {
+    const double t_macro_wall0 = casopt::now_sec();
     const bool do_prof = casopt_cfg.enabled && casopt_cfg.profile;
     if (do_prof) ++casopt_prof.n_macro;
 
@@ -191,8 +211,16 @@ void CASSecond::compute() {
     {
       const double tx0 = do_prof ? casopt::now_sec() : 0.0;
       if (iter) fci_->update(coeff_);
-      const double tx1 = do_prof ? casopt::now_sec() : 0.0;
+      const double tx1 = casopt::now_sec();
       if (do_prof) casopt_prof.fci_transform += tx1 - tx0;
+      // Adaptive endgame FCI tightening: eliminate CI residual floor noise (~1e-8) when
+      // gradient approaches thresh_ (prevents coupled-Schur endgame oscillations!).
+      if (casopt_cfg.enabled && iter > 0 && prev_grad_valid &&
+          (prev_grad_rms < 1.0e-5 || prev_step_used_schur)) {
+        fci_->set_thresh(min(base_fci_thresh, max(1.0e-12, 0.05 * thresh_)));
+      } else {
+        fci_->set_thresh(base_fci_thresh);
+      }
       Timer fci_time(0);
       if (external_rdm_.empty()) {
         fci_->compute();
@@ -205,7 +233,8 @@ void CASSecond::compute() {
       u_nat = run_trans_natorb();
       fci_time.tick_print("FCI and RDMs");
       energy_ = fci_->energy();
-      if (do_prof) casopt_prof.fci_solve_rdm += casopt::now_sec() - tx1;
+      last_fci_rdm_sec = casopt::now_sec() - tx1;
+      if (do_prof) casopt_prof.fci_solve_rdm += last_fci_rdm_sec;
     }
 
     // Milestone 3: Monotone / trust-region acceptance check for SO-SCI L-BFGS
@@ -260,6 +289,8 @@ void CASSecond::compute() {
         tr_radius = max(0.05, 0.5 * min(tr_radius, tr_prev_step_norm));
         tr_has_prev = false;
         prev_ah_valid = false;
+        prev_step_used_schur = false;
+        prev_step_used_csf_schur = false;
         tr_shrunk_recently = true;
         if (thc_k.ready && !thc_latched_exact) {
           ++thc_consec_rejects;
@@ -519,6 +550,30 @@ void CASSecond::compute() {
     // AugHess steps AND small gradient + small max elementwise rotation angle (independent of
     // molecule size N_rot!) + small unclamped step norm + small |dE| before switching from
     // upstream AugHess to coupled Schur / TrustRegionAugHess.
+    if (want_auto_opt && prev_step_used_schur) {
+      if (gradient >= 0.85 * prev_schur_grad) {
+        ++schur_stall_count;
+      } else {
+        schur_stall_count = 0;
+      }
+      const double avg_orb_macro_now = orb_macro_count > 0 ? (orb_macro_time_sum / orb_macro_count) : 0.0;
+      const bool slow_without_drop = prev_step_used_csf_schur && avg_orb_macro_now > 0.0 &&
+          (prev_schur_macro_sec > 5.0 * avg_orb_macro_now) && (gradient > 0.25 * prev_schur_grad);
+      if (schur_stall_count >= 2 || slow_without_drop) {
+        auto_schur_disabled = true;
+        if (mpi__->rank() == 0 && do_prof) {
+          muffle_->unmute();
+          cout << "    * CASOPT auto disabling coupled Schur (stalls=" << schur_stall_count
+               << ", slow=" << (slow_without_drop ? 1 : 0)
+               << ", grad=" << scientific << setprecision(2) << gradient
+               << "); finishing with exact orbital AugHess" << endl;
+          muffle_->mute();
+        }
+      }
+    }
+    prev_grad_valid = true;
+    prev_grad_rms = gradient;
+
     const double prev_dE = prev_ah_valid ? fabs(energy_av() - prev_ah_energy) : 1.0e9;
     if (!basin_locked && iter >= 2 && prev_ah_valid &&
         gradient < casopt_cfg.ci_schur_grad_thresh &&
@@ -530,6 +585,7 @@ void CASSecond::compute() {
       tr_radius = min(casopt_cfg.trust_radius, 0.25);
     }
     const bool try_coupled_schur = want_relaxed_ah || (want_auto_opt && basin_locked && !auto_schur_disabled);
+    const bool allow_csf_schur_here = want_relaxed_ah || (gradient >= 20.0 * thresh_);
     casopt::RelaxedCISchur ci_schur;
     casopt::CsfRelaxedCISchur csf_ci_schur;
     bool use_ci_schur = false;
@@ -541,10 +597,30 @@ void CASSecond::compute() {
         macro_cache.build_pair_caches(*geom_, *coeff_, packed_df.ready ? &packed_df : nullptr);
         macro_cache.build_ci_coupling_factors();
         use_ci_schur = true;
-      } else if (csf_ci_schur.build(fci_, geom_, idata_, nstate_, casopt_cfg)) {
-        macro_cache.build_pair_caches(*geom_, *coeff_, packed_df.ready ? &packed_df : nullptr);
-        macro_cache.build_ci_coupling_factors();
-        use_csf_ci_schur = true;
+      } else if (allow_csf_schur_here && csf_ci_schur.build(fci_, geom_, idata_, nstate_, casopt_cfg)) {
+        // First-principles online cost model in "auto" mode: only engage matrix-free
+        // CsfRelaxedCISchur when projected coupled macro cost beats the orbital_ah linear tail
+        // (engages on DF-heavy TPE / Stilbene SA5; skips on CI-dominated Oxazole!).
+        bool cost_ok = true;
+        if (want_auto_opt && !want_relaxed_ah && orb_macro_count > 0 && orb_micro_count > 0) {
+          const double avg_orb_macro = orb_macro_time_sum / static_cast<double>(orb_macro_count);
+          const double avg_orb_micro = orb_micro_time_sum / static_cast<double>(orb_micro_count);
+          const double est_schur_macro = 10.0 * (avg_orb_micro + 6.0 * csf_ci_schur.last_sigma_sec) + last_fci_rdm_sec;
+          if (est_schur_macro > 4.5 * avg_orb_macro) {
+            cost_ok = false;
+            auto_schur_disabled = true;
+            if (mpi__->rank() == 0 && do_prof) {
+              cout << "    * CASOPT auto skipped CsfRelaxedCISchur (CI-dominated: est_schur_macro="
+                   << fixed << setprecision(3) << est_schur_macro << "s > 4.5 * orb_macro="
+                   << avg_orb_macro << "s, sigma=" << csf_ci_schur.last_sigma_sec << "s)" << endl;
+            }
+          }
+        }
+        if (cost_ok) {
+          macro_cache.build_pair_caches(*geom_, *coeff_, packed_df.ready ? &packed_df : nullptr);
+          macro_cache.build_ci_coupling_factors();
+          use_csf_ci_schur = true;
+        }
       }
       if (do_prof) muffle_->mute();
       if (do_prof) casopt_prof.metric_prep += casopt::now_sec() - tci0;
@@ -687,7 +763,7 @@ void CASSecond::compute() {
 
       for (int miter = 0; miter != eff_micro_budget; ++miter) {
         Timer mtimer;
-        const double tmic0 = do_prof ? casopt::now_sec() : 0.0;
+        const double tmic0 = casopt::now_sec();
         if (do_prof) ++casopt_prof.n_micro;
         shared_ptr<RotFile> sigma;
         if (use_thc_hess_eff) {
@@ -711,6 +787,10 @@ void CASSecond::compute() {
               do_prof ? &casopt_prof : nullptr);
         } else {
           sigma = compute_hess_trial(trot, half, halfa, cfock, afock, qxr_mat);
+        }
+        if (!any_ci_schur_pass && iter >= 1) {
+          orb_micro_time_sum += casopt::now_sec() - tmic0;
+          ++orb_micro_count;
         }
         if (use_ci_schur) {
           ci_schur.add_ci_schur_to_sigma(*trot, *coeff_, *cfock, macro_cache, u_nat, *sigma);
@@ -819,6 +899,18 @@ void CASSecond::compute() {
     coeff_ = make_shared<Coeff>(*coeff_ * R);
     if (do_prof) casopt_prof.orbital_update += casopt::now_sec() - tupd0;
 
+    const double macro_wall_sec = casopt::now_sec() - t_macro_wall0;
+    const bool used_schur_now = use_ci_schur || use_csf_ci_schur;
+    prev_step_used_schur = used_schur_now;
+    prev_step_used_csf_schur = use_csf_ci_schur;
+    if (used_schur_now) {
+      prev_schur_grad = gradient;
+      prev_schur_macro_sec = macro_wall_sec;
+    } else if (iter >= 1) {
+      orb_macro_time_sum += macro_wall_sec;
+      ++orb_macro_count;
+    }
+
 #ifndef DISABLE_SERIALIZATION
     if (restart_cas_) {
       stringstream ss; ss << "casscf_" << iter;
@@ -828,6 +920,7 @@ void CASSecond::compute() {
     }
 #endif
   }
+  if (fci_) fci_->set_thresh(base_fci_thresh);
   if (max_iter_ > 0 && !converged) {
     if (external_rdm_.empty() && !conv_ignore_) {
       throw runtime_error("Max iteration reached during the second-order optimization.");

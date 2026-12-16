@@ -71,6 +71,8 @@ struct CsfRelaxedCISchur {
   mutable bool singular_detected = false;
   mutable size_t total_cg_iters = 0;
   mutable size_t total_schur_calls = 0;
+  double last_sigma_sec = 0.0;
+  mutable std::vector<csf_sigma::BatchScratch> cg_team_scratch;
 
   void project_sa(double* v) const {
     const int n = static_cast<int>(ncsf);
@@ -203,11 +205,14 @@ struct CsfRelaxedCISchur {
     std::vector<double> max_res_s(static_cast<size_t>(nstate), 0.0);
     const int total_p = ::bagel::thread_budget::total_threads();
     const size_t bytes_per_state = std::max<size_t>(1, 16 * ncsf * static_cast<size_t>(npair));
-    const int l3_cap = std::max(1, static_cast<int>((112ULL * 1024 * 1024) / bytes_per_state));
+    const int l3_cap = std::max(1, static_cast<int>((28ULL * 1024 * 1024) / bytes_per_state));
+    const int min_inner = (bytes_per_state >= 4ULL * 1024 * 1024) ? 8 : 1;
+    const int inner_cap = std::max(1, total_p / min_inner);
     const int n_teams = (nstate > 1 && total_p > 1 && ncsf * static_cast<size_t>(npair) >= 4096)
-        ? std::min({nstate, total_p, l3_cap}) : 1;
+        ? std::min({nstate, total_p, l3_cap, inner_cap}) : 1;
     const int inner_t = std::max(1, total_p / n_teams);
     const double inv_sqrt_ndet = 1.0 / std::sqrt(static_cast<double>(std::max<size_t>(1, table->ndet())));
+    const double t_sig0 = now_sec();
 
     auto init_one_state = [&](const int s, std::vector<double>& work, std::vector<double>& hc) {
       C_csf[s].resize(ncsf);
@@ -249,6 +254,7 @@ struct CsfRelaxedCISchur {
       std::vector<double> work, hc;
       for (int s = 0; s < nstate; ++s) init_one_state(s, work, hc);
     }
+    last_sigma_sec = now_sec() - t_sig0;
 
     double max_res = 0.0;
     for (int s = 0; s < nstate; ++s) max_res = std::max(max_res, max_res_s[s]);
@@ -291,9 +297,11 @@ struct CsfRelaxedCISchur {
     std::vector<std::vector<double>> b_vec(static_cast<size_t>(nstate), std::vector<double>(ncsf, 0.0));
     const int total_p = ::bagel::thread_budget::total_threads();
     const size_t bytes_per_state = std::max<size_t>(1, 16 * ncsf * static_cast<size_t>(npair));
-    const int l3_cap = std::max(1, static_cast<int>((112ULL * 1024 * 1024) / bytes_per_state));
+    const int l3_cap = std::max(1, static_cast<int>((28ULL * 1024 * 1024) / bytes_per_state));
+    const int min_inner = (bytes_per_state >= 4ULL * 1024 * 1024) ? 8 : 1;
+    const int inner_cap = std::max(1, total_p / min_inner);
     const int state_teams = (nstate > 1 && total_p > 1 && ncsf * static_cast<size_t>(npair) >= 4096)
-        ? std::min({nstate, total_p, l3_cap}) : 1;
+        ? std::min({nstate, total_p, l3_cap, inner_cap}) : 1;
     const int state_inner = std::max(1, total_p / state_teams);
 
     if (state_teams > 1) {
@@ -425,7 +433,7 @@ struct CsfRelaxedCISchur {
       }
       if (active_states.empty()) break;
 
-      op->apply_team_batch(*jop, active_trials, active_sigmas, 64);
+      op->apply_team_batch(*jop, active_trials, active_sigmas, 64, &cg_team_scratch);
       ++total_cg_iters;
 
       for (size_t aidx = 0; aidx < active_states.size(); ++aidx) {

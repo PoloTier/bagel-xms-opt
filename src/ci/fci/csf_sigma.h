@@ -163,13 +163,14 @@ public:
   }
 
   // L3-resident team-parallel multi-root H*c for Davidson, residual audits, and coupled CI CG.
-  // Each team owns one compact (b, w) scratch (~12.2 MiB on Oxazole CAS(12,10)) and processes
-  // roots sequentially with inner OpenMP + local MKL threads, eliminating 32c skinny-GEMM and
-  // spin-wait walls while keeping the working set L3-resident.
+  // Keeps total private (b + w) working set <= 28 MiB so the shared symmetric CSR table stays
+  // L3-resident (zero L3 thrash!), requires inner >= 8 on large active spaces (zero nested
+  // overhead at <=16c, 2x12/2x16 at 24/32c), and reuses caller-provided team_scratch (zero mmap!).
   void apply_team_batch_raw(const double* h_ptr, const double* v_ptr,
                             const std::vector<const double*>& trials,
                             const std::vector<double*>& sigmas,
-                            size_t tile = 64) const {
+                            size_t tile = 64,
+                            std::vector<BatchScratch>* team_scratch = nullptr) const {
     if (trials.size() != sigmas.size())
       throw std::invalid_argument("CSF sigma apply_team_batch trial/sigma count mismatch");
     if (trials.empty()) return;
@@ -180,24 +181,29 @@ public:
 #ifdef _OPENMP
     in_par = (omp_in_parallel() != 0);
 #endif
-    if (n_roots == 1 || total_p <= 1 || in_par || rp < 4096) {
-      std::vector<double> b, w;
+    auto run_serial_roots = [&]() {
+      BatchScratch local_sc;
+      if (team_scratch && team_scratch->empty()) team_scratch->resize(1);
+      BatchScratch& sc = team_scratch ? (*team_scratch)[0] : local_sc;
       for (size_t idx = 0; idx < n_roots; ++idx) {
-        prepare(trials[idx], b);
-        apply_raw(b, h_ptr, v_ptr, w, sigmas[idx], tile);
+        prepare(trials[idx], sc.b);
+        apply_raw(sc.b, h_ptr, v_ptr, sc.w, sigmas[idx], tile);
       }
+    };
+    if (n_roots == 1 || total_p <= 1 || in_par || rp < 4096) {
+      run_serial_roots();
       return;
     }
 
-    // Choose team count maximizing effective 1-wave throughput:
-    //   score(t) = (P / t)^0.65 / ceil(n_roots / t)
-    // Subject to total per-team private (b + w) <= 112 MiB so SA8 Oxazole (8*12.2 MiB)
-    // runs 1-wave 8x4/8x3/8x2 and SA5 Stilbene (5*17.1 MiB) runs 1-wave 5x6/5x4/5x3
-    // (zero idle wave-2 cores!) while capping gigantic active spaces safely.
+    // Strict L3-resident team cap (<= 28 MiB private b+w, leaving >=20 MiB L3 for CSR table).
+    // For large active spaces (bytes_per_root >= 4 MiB), only split into multiple teams when
+    // each team keeps >= 8 threads (avoids 16c nested overhead while unlocking 2x12/2x16 at 24/32c).
     const size_t bytes_per_root = std::max<size_t>(1, 16 * rp);
-    const size_t l3_budget = 112ULL * 1024 * 1024;
+    const size_t l3_budget = 28ULL * 1024 * 1024;
     const int l3_cap = std::max(1, static_cast<int>(l3_budget / bytes_per_root));
-    const int max_teams = std::min({static_cast<int>(n_roots), total_p, l3_cap});
+    const int min_inner = (bytes_per_root >= 4ULL * 1024 * 1024) ? 8 : 1;
+    const int inner_cap = std::max(1, total_p / min_inner);
+    const int max_teams = std::min({static_cast<int>(n_roots), total_p, l3_cap, inner_cap});
     int best_teams = 1;
     double best_score = -1.0;
     for (int t = 1; t <= max_teams; ++t) {
@@ -211,12 +217,12 @@ public:
     }
     const int inner_threads = std::max(1, total_p / best_teams);
     if (best_teams <= 1) {
-      std::vector<double> b, w;
-      for (size_t idx = 0; idx < n_roots; ++idx) {
-        prepare(trials[idx], b);
-        apply_raw(b, h_ptr, v_ptr, w, sigmas[idx], tile);
-      }
+      run_serial_roots();
       return;
+    }
+
+    if (team_scratch && static_cast<int>(team_scratch->size()) < best_teams) {
+      team_scratch->resize(static_cast<size_t>(best_teams));
     }
 
     ::bagel::thread_budget::ScopedNestedBudget nested(best_teams, inner_threads);
@@ -226,15 +232,21 @@ public:
 #endif
     {
       ::bagel::thread_budget::ScopedWorkerBudget wb(inner_threads);
-      std::vector<double> b, w;
+      int tid = 0;
+#ifdef _OPENMP
+      tid = omp_get_thread_num();
+#endif
+      BatchScratch local_sc;
+      BatchScratch& sc = (team_scratch && tid < static_cast<int>(team_scratch->size()))
+          ? (*team_scratch)[static_cast<size_t>(tid)] : local_sc;
 #ifdef _OPENMP
       #pragma omp for schedule(dynamic, 1)
 #endif
       for (size_t idx = 0; idx < n_roots; ++idx) {
         if (exc.has_exception()) continue;
         exc.run([&]() {
-          prepare(trials[idx], b);
-          apply_raw(b, h_ptr, v_ptr, w, sigmas[idx], tile);
+          prepare(trials[idx], sc.b);
+          apply_raw(sc.b, h_ptr, v_ptr, sc.w, sigmas[idx], tile);
         });
       }
     }
@@ -244,10 +256,11 @@ public:
   void apply_team_batch(const MOFile& jop,
                         const std::vector<const double*>& trials,
                         const std::vector<double*>& sigmas,
-                        size_t tile = 64) const {
+                        size_t tile = 64,
+                        std::vector<BatchScratch>* team_scratch = nullptr) const {
     if (jop.hz() || jop.sizeij() != static_cast<int>(pairs_))
       throw std::invalid_argument("incompatible CSF sigma pairs or integral layout");
-    apply_team_batch_raw(jop.mo1e_ptr(), jop.mo2e_ptr(), trials, sigmas, tile);
+    apply_team_batch_raw(jop.mo1e_ptr(), jop.mo2e_ptr(), trials, sigmas, tile, team_scratch);
   }
 
   // Flat-OpenMP batched multi-root H*c for Davidson and final residual audits.

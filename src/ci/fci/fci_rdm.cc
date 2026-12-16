@@ -258,9 +258,11 @@ void FCI::compute_rdm12() {
     vector<shared_ptr<RDM<2>>> twos(static_cast<size_t>(nstate_));
     const int total_p = ::bagel::thread_budget::total_threads();
     const size_t bytes_per_state = std::max<size_t>(1, rows * p * sizeof(double));
-    const int l3_cap = std::max(1, static_cast<int>((112ULL * 1024 * 1024) / bytes_per_state));
+    const int l3_cap = std::max(1, static_cast<int>((28ULL * 1024 * 1024) / bytes_per_state));
+    const int min_inner = (bytes_per_state >= 4ULL * 1024 * 1024) ? 8 : 1;
+    const int inner_cap = std::max(1, total_p / min_inner);
     const int n_teams = (nstate_ > 1 && total_p > 1 && rows * p >= 4096)
-        ? std::min({nstate_, total_p, l3_cap}) : 1;
+        ? std::min({nstate_, total_p, l3_cap, inner_cap}) : 1;
     const int inner_t = std::max(1, total_p / n_teams);
 
     auto do_state = [&](const int i, vector<double>& cbuf, vector<double>& singles_buf) {
