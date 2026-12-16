@@ -85,7 +85,7 @@ class CPCASSCF {
     std::shared_ptr<CPCASSCFSharedContext> shared_ctx_;
     mutable const ZOrbitalCache* active_zorb_cache_ = nullptr;
     mutable ZOrbitalWork* active_zorb_work_ = nullptr;
-    std::shared_ptr<const Qvec> qvec_;
+    std::shared_ptr<const Matrix> qvec_;
     std::shared_ptr<const Matrix> fock_;
     std::shared_ptr<const Matrix> fockinact_;
 

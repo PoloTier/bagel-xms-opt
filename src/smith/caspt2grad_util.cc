@@ -152,6 +152,104 @@ shared_ptr<DFFullDist> apply_J_full_fast_util(const shared_ptr<const DFFullDist>
   return in->apply_J();
 }
 
+// Fused exact equivalent of apply_J_full_fast_util(in)->back_transform(coeff) without allocating
+// a second full-size DFFullDist intermediate: transforms index 2 (p -> mu) directly into DFHalfDist,
+// then applies data2^T along index 0 in-place in 32 MiB column slabs.
+shared_ptr<DFHalfDist> apply_J_and_back_transform_fast_util(const shared_ptr<const DFFullDist>& in,
+                                                            const shared_ptr<const Matrix>& coeff) {
+  if (mpi__->size() == 1 && in && coeff && in->block().size() == 1 && in->df() && in->df()->data2()) {
+    const auto& src = in->block(0);
+    const size_t naux = in->naux();
+    const size_t b1 = src->b1size();
+    const size_t b2 = src->b2size();
+    const size_t nbas = coeff->ndim();
+    const auto data2 = in->df()->data2();
+    if (src->asize() == naux && src->astart() == 0 && src->b2start() == 0 &&
+        coeff->mdim() == b2 && nbas == in->df()->nindex2() &&
+        data2->ndim() == naux && data2->mdim() == naux &&
+        naux <= static_cast<size_t>(numeric_limits<int>::max()) &&
+        nbas <= static_cast<size_t>(numeric_limits<int>::max()) &&
+        b2 <= static_cast<size_t>(numeric_limits<int>::max()) &&
+        (b1 == 0 || naux <= static_cast<size_t>(numeric_limits<int>::max()) / b1)) {
+      auto out = make_shared<DFHalfDist>(in->df(), in->nocc1());
+      auto blk = make_shared<DFBlock>(src->adist_now(), src->adist_now(),
+                                      naux, b1, nbas,
+                                      static_cast<int>(src->astart()), static_cast<int>(src->b1start()),
+                                      0, src->averaged());
+      const size_t m_dim = naux * b1;
+      const size_t total_cols = b1 * nbas;
+      if (m_dim > 0 && nbas > 0 && b2 > 0) {
+        // Step 1: blk(D, i, mu) = sum_p src(D, i, p) * coeff(mu, p)
+        dgemm_("N", "T", static_cast<int>(m_dim), static_cast<int>(nbas), static_cast<int>(b2),
+               1.0, src->data(), static_cast<int>(m_dim),
+               coeff->data(), static_cast<int>(nbas),
+               0.0, blk->data(), static_cast<int>(m_dim));
+        // Step 2: blk(D', i, mu) <- sum_D data2(D, D') * blk(D, i, mu) in-place by column slabs
+        const size_t max_slab_cols = std::max<size_t>(64, (32ULL * 1024ULL * 1024ULL) / std::max<size_t>(1, naux * sizeof(double)));
+        const size_t slab_cols = std::min(total_cols, std::min(max_slab_cols, static_cast<size_t>(numeric_limits<int>::max())));
+        vector<double> slab_buf(naux * slab_cols);
+        for (size_t c0 = 0; c0 < total_cols; c0 += slab_cols) {
+          const size_t cur_cols = std::min(slab_cols, total_cols - c0);
+          double* col_ptr = blk->data() + c0 * naux;
+          dgemm_("T", "N", static_cast<int>(naux), static_cast<int>(cur_cols), static_cast<int>(naux),
+                 1.0, data2->data(), static_cast<int>(naux),
+                 col_ptr, static_cast<int>(naux),
+                 0.0, slab_buf.data(), static_cast<int>(naux));
+          const size_t n_elems = naux * cur_cols;
+          int nth_cp = std::max(1, static_cast<int>(resources__->max_num_threads()));
+#ifdef _OPENMP
+          if (omp_in_parallel() || cur_cols < 32) nth_cp = 1;
+#else
+          nth_cp = 1;
+#endif
+          if (nth_cp > 1) {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) num_threads(nth_cp)
+#endif
+            for (size_t c = 0; c < cur_cols; ++c) {
+              std::copy_n(slab_buf.data() + c * naux, naux, col_ptr + c * naux);
+            }
+          } else {
+            std::copy_n(slab_buf.data(), n_elems, col_ptr);
+          }
+        }
+      }
+      out->add_block(blk);
+      return out;
+    }
+  }
+  return apply_J_full_fast_util(in)->back_transform(coeff);
+}
+
+// Direct single-rank BLAS-3 equivalent of out(0:nmobasis, 0:ncols) += scale * full->form_2index(other, 1.0)
+void add_form_2index_fast_util(Matrix& out, const shared_ptr<const DFFullDist>& full,
+                               const shared_ptr<const DFFullDist>& other, const double scale) {
+  if (mpi__->size() == 1 && full && other && full->block().size() == 1 && other->block().size() == 1) {
+    const auto& b0 = full->block(0);
+    const auto& b1 = other->block(0);
+    const size_t asize = b0->asize();
+    const size_t occ1 = b0->b1size();
+    const size_t m = b0->b2size();
+    const size_t n = b1->b2size();
+    if (asize == b1->asize() && occ1 == b1->b1size() &&
+        out.ndim() == m && out.mdim() >= n &&
+        m <= static_cast<size_t>(numeric_limits<int>::max()) &&
+        n <= static_cast<size_t>(numeric_limits<int>::max()) &&
+        (occ1 == 0 || asize <= static_cast<size_t>(numeric_limits<int>::max()) / occ1)) {
+      const size_t k = asize * occ1;
+      if (m > 0 && n > 0 && k > 0) {
+        dgemm_("T", "N", static_cast<int>(m), static_cast<int>(n), static_cast<int>(k),
+               scale, b0->data(), static_cast<int>(k),
+               b1->data(), static_cast<int>(k),
+               1.0, out.data(), static_cast<int>(out.ndim()));
+      }
+      return;
+    }
+  }
+  auto tmp = full->form_2index(other, scale);
+  out.add_block(1.0, 0, 0, tmp->ndim(), tmp->mdim(), tmp);
+}
+
 // Compute out(mu, i) = alpha * sum_{D, sigma} df(D, mu, sigma) * half(D, i, sigma)
 // Exact equivalent of df->form_2index(half, alpha) (when nocc != nbas) with zero BTAS copies
 // and exact support for nocc == nbas, scaling cleanly across OpenMP threads over sigma.
@@ -1021,24 +1119,24 @@ tuple<shared_ptr<Matrix>, shared_ptr<const DFFullDist>>
     // 2 Y4 =  2 K^{kl}_{rt} D^{lk}_{ts} = 2 (kr|lj) D0_(lj,ki) +  2 (kr|lt) D1_(lt,ks)
     fullks = contract_D1(full);
     t_y4_d1 = prof ? ynow() : 0.0;
-    *out += *full->form_2index(fullks, 2.0);
+    add_form_2index_fast_util(*out, full, fullks, 2.0);
     t_y4_2idx = prof ? ynow() : 0.0;
     // D0 part
     if (nacme) {
       shared_ptr<DFFullDist> fulld = fullo->apply_2rdm_tran(*d20ms_, *d10ms_, nclosed, nact);
       // DFBlock::symmetrize() forms A + A^T without 0.5 scaling, so factor 0.5 gives 0.5*(fulld + fulld->swap()).
       fulld->symmetrize();
-      out->add_block(2.0, 0, 0, nmobasis, nocc, full->form_2index(fulld, 0.5));
+      add_form_2index_fast_util(*out, full, fulld, 1.0);
     } else {
       shared_ptr<const DFFullDist> fulld = nact ? fullo->apply_2rdm(*d20ms_, *d10ms_, nclosed, nact) : fullo->apply_closed_2RDM();
-      out->add_block(2.0, 0, 0, nmobasis, nocc, full->form_2index(fulld, 1.0));
+      add_form_2index_fast_util(*out, full, fulld, 2.0);
     }
     t_y4_d0 = prof ? ynow() : 0.0;
   }
 
   {
     // 2 Y5 = 2 Y5_ri = 2 Ybar (Gyorffy)
-    shared_ptr<const DFHalfDist> dfback = apply_J_full_fast_util(fullks)->back_transform(coeff_);
+    shared_ptr<const DFHalfDist> dfback = apply_J_and_back_transform_fast_util(fullks, coeff_);
     if (tcache) {
       lock_guard<mutex> lk(tcache->mu);
       tcache->last_fullks_ptr = fullks.get();
