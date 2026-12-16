@@ -1,11 +1,13 @@
 #include <src/ci/fci/rdm4_memory_dispatch.h>
 #include <src/ci/fci/csf_rdm4.h>
+#include <src/util/parallel/thread_budget.h>
 
 namespace {
 
 void clear_rdm4_rows(double* e, const int rows, const size_t columns) {
 #ifdef _OPENMP
-  #pragma omp parallel for schedule(static) if (!omp_in_parallel() && size_t(rows)*columns >= 16384)
+  const int nth = ::bagel::thread_budget::worker_threads();
+  #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && size_t(rows)*columns >= 16384)
 #endif
   for (int row=0; row<rows; ++row)
     for (size_t column=0; column<columns; ++column)
@@ -18,7 +20,8 @@ void pack_rdm4_vjp_weight(const RDM<3>& weight, Matrix& packed) {
   vector<size_t> reversed(p);
   for (int q = 0; q < p; ++q) reversed[q] = q/n + n*(q%n);
 #ifdef _OPENMP
-  #pragma omp parallel for schedule(static) if (!omp_in_parallel() && p >= 32)
+  const int nth = ::bagel::thread_budget::worker_threads();
+  #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && p >= 32)
 #endif
   for (int c = 0; c < p; ++c) {
     const double* w = weight.data() + size_t(c)*p*p;
@@ -41,7 +44,12 @@ void add_rdm4_vjp_slab(const double* e, const double* projected, const int rows,
   const int p = dots.ndim();
   const size_t stride = rows;
 #ifdef _OPENMP
-  #pragma omp parallel for schedule(dynamic,1) if (!omp_in_parallel() && size_t(rows)*p >= 16384)
+  const int nth = ::bagel::thread_budget::worker_threads();
+  const bool do_par = (nth > 1 && size_t(rows)*p >= 16384);
+  #pragma omp parallel num_threads(nth) proc_bind(close) if (do_par)
+  {
+    ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(do_par ? 1 : 0);
+    #pragma omp for schedule(dynamic,1)
 #endif
   for (int i = 0; i < p; ++i) {
     const double* ti = projected + stride*i;
@@ -62,6 +70,9 @@ void add_rdm4_vjp_slab(const double* e, const double* projected, const int rows,
       dots(i,j) = to_j;
     }
   }
+#ifdef _OPENMP
+  }
+#endif
   for (int q = 0; q < p; ++q) {
     const double* column = dots.element_ptr(0,q);
     out.data()[q] += accumulate(column, column+p, 0.0);
@@ -80,7 +91,8 @@ void subtract_rdm4_axis_product(const double* lhs, const double* rhs, const int 
     const int rows = inner*len;
     Matrix left(rows,n,true), right(rows,n,true);
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if (!omp_in_parallel() && size_t(rows)*n >= 32768)
+    const int nth = ::bagel::thread_budget::worker_threads();
+    #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && size_t(rows)*n >= 32768)
 #endif
     for (int col = 0; col < n; ++col) {
       double* lcol = left.element_ptr(0,col);
@@ -102,7 +114,12 @@ void subtract_rdm4_normal_order(const RDM<3>& w, const RDM<2>& r2, const RDM<3>&
   const size_t n4 = size_t(p)*p;
   RDM<2> middle(n), crossed(n);
 #ifdef _OPENMP
-  #pragma omp parallel for schedule(static) if (!omp_in_parallel() && n >= 6)
+  const int nth_tr = ::bagel::thread_budget::worker_threads();
+  const bool do_par_tr = (nth_tr > 1 && n >= 6);
+  #pragma omp parallel num_threads(nth_tr) proc_bind(close) if (do_par_tr)
+  {
+    ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(do_par_tr ? 1 : 0);
+    #pragma omp for schedule(static)
 #endif
   for (int k = 0; k < n; ++k) {
     for (int j = 0; j < n; ++j) {
@@ -112,6 +129,9 @@ void subtract_rdm4_normal_order(const RDM<3>& w, const RDM<2>& r2, const RDM<3>&
           blas::ax_plus_y_n(1.0, w.element_ptr(0,i,b,j,i,k), n, crossed.element_ptr(0,k,b,j));
     }
   }
+#ifdef _OPENMP
+  }
+#endif
 
   // Terms 2 and 6 leave free the fourth and second indices of the two six-index operands.
   subtract_rdm4_axis_product(w.data(),r3.data(),n,n3,p,out);
@@ -123,7 +143,8 @@ void subtract_rdm4_normal_order(const RDM<3>& w, const RDM<2>& r2, const RDM<3>&
   // Terms 1 and 5 share the final free pair of r3.
   middle += crossed;
 #ifdef _OPENMP
-  #pragma omp parallel for schedule(static) if (!omp_in_parallel() && n >= 6)
+  const int nth_dot = ::bagel::thread_budget::worker_threads();
+  #pragma omp parallel for schedule(static) num_threads(nth_dot) proc_bind(close) if (nth_dot > 1 && n >= 6)
 #endif
   for (int q = 0; q < p; ++q) {
     const double* x = middle.data();
@@ -203,7 +224,8 @@ shared_ptr<RDM<1>> bagel::rdm4_vjp(const shared_ptr<const Dvec>& ci, int state,
       const auto expanded = det->compress() ? make_shared<Determinants>(n,det->nelea(),det->neleb(),false,true) : det;
       first.reset(new Dvec(expanded,p));
 #ifdef _OPENMP
-      #pragma omp parallel for schedule(static) if (!omp_in_parallel() && ndet*p >= 16384)
+      const int nth_exc = ::bagel::thread_budget::worker_threads();
+      #pragma omp parallel for schedule(static) num_threads(nth_exc) proc_bind(close) if (nth_exc > 1 && ndet*p >= 16384)
 #endif
       for (size_t ij = 0; ij < p; ++ij)
         add_orbital_excitation(*expanded, ij%n, ij/n, 0, ndet, state_ci, first->data(ij)->data());

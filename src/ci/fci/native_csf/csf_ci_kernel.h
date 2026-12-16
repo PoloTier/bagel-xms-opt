@@ -5,6 +5,7 @@
 #include <limits>
 #include <stdexcept>
 #include <vector>
+#include <src/util/parallel/thread_budget.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -32,7 +33,8 @@ void contract(const Table& table, const std::vector<double>& c, const Fock& fock
   gemm(rows,1,p,first.data(),fock.data(),0.0,fweighted.data(),rows);
   table.first(fweighted,second_fock);
 #ifdef _OPENMP
-  #pragma omp parallel for schedule(static) if (!omp_in_parallel() && rows*p >= 16384)
+  const int nth_fock = ::bagel::thread_budget::worker_threads();
+  #pragma omp parallel for schedule(static) num_threads(nth_fock) proc_bind(close) if (nth_fock > 1 && rows*p >= 16384)
 #endif
   for (size_t kl=0; kl<p; ++kl) {
     const auto k=kl%n, l=kl/n;
@@ -69,7 +71,8 @@ void contract(const Table& table, const std::vector<double>& c, const Fock& fock
   // BAGEL's phia/phib scatter reads link.target and writes link.source.
   // Its CSF representative with the same ordered ij labels is E_ij.
 #ifdef _OPENMP
-  #pragma omp parallel for schedule(static) if (!omp_in_parallel() && rows*p >= 16384)
+  const int nth_gather = ::bagel::thread_budget::worker_threads();
+  #pragma omp parallel for schedule(static) num_threads(nth_gather) proc_bind(close) if (nth_gather > 1 && rows*p >= 16384)
 #endif
   for (size_t task=0; task<states*tiles; ++task) {
     const size_t s=task/tiles, begin=chunk*(task%tiles), end=std::min(rows,begin+chunk);

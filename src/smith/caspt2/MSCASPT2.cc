@@ -33,11 +33,16 @@
 #include <src/ci/fci/native_csf/native_context.h>
 #include <src/smith/caspt2/dshift_contract.h>
 #include <src/util/parallel/thread_budget.h>
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <exception>
 #include <iomanip>
+#include <memory>
 #include <mutex>
+#include <sstream>
+#include <stdexcept>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -49,6 +54,263 @@ using namespace bagel::SMITH;
 namespace {
 bool mscaspt2_batch_queues_enabled() {
   return ::bagel::smith_opt::active_config().batch_queues;
+}
+
+struct HostDeci {
+  std::array<std::vector<double>, 5> data;
+  size_t total_bytes() const {
+    size_t n = 0;
+    for (const auto& v : data) n += v.size();
+    return n * sizeof(double);
+  }
+};
+
+HostDeci capture_host_deci(const Tensor& t0, const Tensor& t1, const Tensor& t2,
+                           const Tensor& t3, const Tensor& t4) {
+  HostDeci out;
+  const std::array<const Tensor*, 5> ts = {{&t0, &t1, &t2, &t3, &t4}};
+  for (size_t r = 0; r < 5; ++r) {
+    RMAWindow<double>::visit_local(
+        {&ts[r]->storage_window()}, {},
+        [&](size_t n, const std::vector<const double*>& in, const std::vector<double*>&) {
+          out.data[r].resize(n);
+          if (n) std::copy_n(in[0], n, out.data[r].data());
+        });
+  }
+  return out;
+}
+
+void add_host_deci_to(const double factor, const HostDeci& src,
+                      Tensor& d0, Tensor& d1, Tensor& d2, Tensor& d3, Tensor& d4) {
+  if (factor == 0.0) return;
+  const std::array<Tensor*, 5> ds = {{&d0, &d1, &d2, &d3, &d4}};
+  for (size_t r = 0; r < 5; ++r) {
+    RMAWindow<double>::visit_local(
+        {&ds[r]->storage_window()}, {&ds[r]->storage_window()},
+        [&](size_t n, const std::vector<const double*>&, const std::vector<double*>& outp) {
+          if (src.data[r].size() != n)
+            throw std::logic_error("DeciTCache size mismatch in add_host_deci_to");
+          if (n) blas::ax_plus_y_n(factor, src.data[r].data(), n, outp[0]);
+        });
+  }
+}
+
+struct DeciTCachePayload {
+  std::vector<HostDeci> deci3;
+  std::vector<HostDeci> deci4;
+};
+
+struct DeciTCache {
+  std::mutex mu;
+  std::weak_ptr<const SMITH_Info<double>> info_key;
+  std::weak_ptr<const Tensor> v2_key;
+  std::weak_ptr<const Tensor> h1_key;
+  std::weak_ptr<const Tensor> f1_key;
+  std::vector<std::weak_ptr<const Tensor>> t2_keys;
+  std::array<size_t, 5> den_sizes{{0, 0, 0, 0, 0}};
+  std::shared_ptr<const DeciTCachePayload> payload;
+
+  static DeciTCache& instance() {
+    static DeciTCache inst;
+    return inst;
+  }
+
+  void clear_locked() {
+    info_key.reset();
+    v2_key.reset();
+    h1_key.reset();
+    f1_key.reset();
+    t2_keys.clear();
+    den_sizes = {{0, 0, 0, 0, 0}};
+    payload.reset();
+  }
+
+  std::shared_ptr<const DeciTCachePayload> lookup(
+      const std::shared_ptr<const SMITH_Info<double>>& info,
+      const std::shared_ptr<const Tensor>& v2,
+      const std::shared_ptr<const Tensor>& h1,
+      const std::shared_ptr<const Tensor>& f1,
+      const std::vector<std::shared_ptr<MultiTensor>>& t2all,
+      const int nstates,
+      const std::array<size_t, 5>& sizes) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!payload) return nullptr;
+    auto info_sp = info_key.lock();
+    auto v2_sp = v2_key.lock();
+    auto h1_sp = h1_key.lock();
+    auto f1_sp = f1_key.lock();
+    if (!info_sp || !v2_sp) {
+      clear_locked();
+      return nullptr;
+    }
+    if (info_sp != info || v2_sp != v2 || h1_sp != h1 || f1_sp != f1 ||
+        den_sizes != sizes || t2_keys.size() != static_cast<size_t>(nstates))
+      return nullptr;
+    for (int k = 0; k < nstates; ++k) {
+      auto tk = t2_keys[k].lock();
+      if (!tk || tk != t2all[k]->at(k)) {
+        if (!tk) clear_locked();
+        return nullptr;
+      }
+    }
+    return payload;
+  }
+
+  void store(
+      const std::shared_ptr<const SMITH_Info<double>>& info,
+      const std::shared_ptr<const Tensor>& v2,
+      const std::shared_ptr<const Tensor>& h1,
+      const std::shared_ptr<const Tensor>& f1,
+      const std::vector<std::shared_ptr<MultiTensor>>& t2all,
+      const int nstates,
+      const std::array<size_t, 5>& sizes,
+      std::shared_ptr<const DeciTCachePayload> data) {
+    std::lock_guard<std::mutex> lk(mu);
+    info_key = info;
+    v2_key = v2;
+    h1_key = h1;
+    f1_key = f1;
+    t2_keys.resize(nstates);
+    for (int k = 0; k < nstates; ++k)
+      t2_keys[k] = t2all[k]->at(k);
+    den_sizes = sizes;
+    payload = std::move(data);
+  }
+};
+
+// Direct lock-free accumulation of the diagonal aibj (Task275 + Task276) Den1 block:
+//   Den1(j_c3, j_a4, j_c1, j_a2) += sum_s (-4 * L_eff^(s)(j_c1, j_a4, j_c3, j_a2)
+//                                        +  8 * L_eff^(s)(j_c1, j_a2, j_c3, j_a4))
+// where L_eff^(s) = lall[s]->at(s) + alpha[s] * t2all[s]->at(s).
+// Eliminates the 2.1 GiB/state I316 temporary on large basis sets while remaining bit-exact.
+bool can_use_direct_den1_aibj(
+    const Tensor& Den1,
+    const std::vector<std::shared_ptr<MultiTensor>>& lall,
+    const std::vector<std::shared_ptr<MultiTensor>>& t2all,
+    const int nstates) {
+  if (nstates <= 0 || mpi__->size() != 1 || !Den1.allocated() || !Den1.storage_window().is_local_storage())
+    return false;
+  if (static_cast<int>(lall.size()) < nstates || static_cast<int>(t2all.size()) < nstates)
+    return false;
+  const auto& ref_l = lall[0]->at(0);
+  if (!ref_l || !ref_l->allocated() || !ref_l->storage_window().is_local_storage())
+    return false;
+  for (int s = 0; s < nstates; ++s) {
+    const auto& ls = lall[s]->at(s);
+    const auto& ts = t2all[s]->at(s);
+    if (!ls || !ts || !ls->allocated() || !ts->allocated()) return false;
+    if (!ls->storage_window().is_local_storage() || !ts->storage_window().is_local_storage()) return false;
+    if (!ls->same_storage_layout(*ref_l) || !ts->same_storage_layout(*ref_l)) return false;
+  }
+  return true;
+}
+
+void accumulate_den1_aibj_direct(
+    Tensor& Den1,
+    const IndexRange& closed,
+    const IndexRange& virt,
+    const std::vector<std::shared_ptr<MultiTensor>>& lall,
+    const std::vector<std::shared_ptr<MultiTensor>>& t2all,
+    const std::vector<double>& alpha) {
+  const size_t nstates = alpha.size();
+  if (nstates == 0) return;
+
+  struct AibjTile {
+    size_t nc3, na4, nc1, na2;
+    size_t den_off;
+    size_t l_off1; // (c1, a4, c3, a2)
+    size_t l_off2; // (c1, a2, c3, a4)
+  };
+  const Tensor& ref_l = *lall[0]->at(0);
+  std::vector<AibjTile> tiles;
+  tiles.reserve(virt.nblock() * closed.nblock() * virt.nblock() * closed.nblock());
+  for (auto& a2 : virt) {
+    for (auto& c1 : closed) {
+      for (auto& a4 : virt) {
+        for (auto& c3 : closed) {
+          if (!Den1.is_local(c3, a4, c1, a2)) continue;
+          const size_t den_off = std::get<1>(Den1.storage_window().locate(generate_hash_key(c3, a4, c1, a2)));
+          const size_t l_off1  = std::get<1>(ref_l.storage_window().locate(generate_hash_key(c1, a4, c3, a2)));
+          const size_t l_off2  = std::get<1>(ref_l.storage_window().locate(generate_hash_key(c1, a2, c3, a4)));
+          tiles.push_back(AibjTile{c3.size(), a4.size(), c1.size(), a2.size(), den_off, l_off1, l_off2});
+        }
+      }
+    }
+  }
+  if (tiles.empty()) return;
+
+  std::vector<const double*> l_ptrs(nstates, nullptr);
+  std::vector<const double*> t_ptrs(nstates, nullptr);
+  for (size_t s = 0; s < nstates; ++s) {
+    l_ptrs[s] = lall[s]->at(s)->storage_window().local_data();
+    t_ptrs[s] = t2all[s]->at(s)->storage_window().local_data();
+  }
+
+  const int nth = ::bagel::thread_budget::worker_threads();
+  const int nthreads = (nth > 1 && tiles.size() >= 4) ? nth : 1;
+
+  RMAWindow<double>::visit_local(
+      {&Den1.storage_window()}, {&Den1.storage_window()},
+      [&](size_t, const std::vector<const double*>&, const std::vector<double*>& out_ptrs) {
+        double* const den_base = out_ptrs[0];
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads) proc_bind(close) if (nthreads > 1)
+#endif
+        for (size_t tidx = 0; tidx < tiles.size(); ++tidx) {
+          const auto& tk = tiles[tidx];
+          const size_t nc3 = tk.nc3, na4 = tk.na4, nc1 = tk.nc1, na2 = tk.na2;
+          const size_t s1_step = nc1 * na4;
+          const size_t s2_step = nc1 * na2;
+          double* const dst = den_base + tk.den_off;
+          for (size_t s = 0; s < nstates; ++s) {
+            const double a = alpha[s];
+            const double* const lp1 = l_ptrs[s] + tk.l_off1;
+            const double* const lp2 = l_ptrs[s] + tk.l_off2;
+            const double* const tp1 = (a != 0.0) ? (t_ptrs[s] + tk.l_off1) : nullptr;
+            const double* const tp2 = (a != 0.0) ? (t_ptrs[s] + tk.l_off2) : nullptr;
+            for (size_t j2 = 0; j2 < na2; ++j2) {
+              for (size_t j1 = 0; j1 < nc1; ++j1) {
+                for (size_t j4 = 0; j4 < na4; ++j4) {
+                  double* const dst_row = dst + nc3 * (j4 + na4 * (j1 + nc1 * j2));
+                  const size_t s1_base = j1 + nc1 * (j4 + na4 * (nc3 * j2));
+                  const size_t s2_base = j1 + nc1 * (j2 + na2 * (nc3 * j4));
+                  if (tp1) {
+                    for (size_t j3 = 0; j3 < nc3; ++j3) {
+                      const size_t idx1 = s1_base + j3 * s1_step;
+                      const size_t idx2 = s2_base + j3 * s2_step;
+                      const double v1 = lp1[idx1] + a * tp1[idx1];
+                      const double v2 = lp2[idx2] + a * tp2[idx2];
+                      dst_row[j3] += -4.0 * v1 + 8.0 * v2;
+                    }
+                  } else {
+                    for (size_t j3 = 0; j3 < nc3; ++j3) {
+                      const size_t idx1 = s1_base + j3 * s1_step;
+                      const size_t idx2 = s2_base + j3 * s2_step;
+                      dst_row[j3] += -4.0 * lp1[idx1] + 8.0 * lp2[idx2];
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      });
+}
+
+bool all_finite_array(const double* data, const size_t n) {
+  for (size_t i = 0; i < n; ++i)
+    if (!std::isfinite(data[i])) return false;
+  return true;
+}
+
+template <class VecRdmPtr>
+bool all_finite_vecrdm(const VecRdmPtr& vec) {
+  if (!vec) return true;
+  for (const auto& kv : *vec) {
+    if (kv.second && !all_finite_array(kv.second->data(), kv.second->size()))
+      return false;
+  }
+  return true;
 }
 }
 
@@ -142,19 +404,6 @@ MSCASPT2::MSCASPT2::MSCASPT2(const MSCASPT2& parent, StateWorkerTag) {
   rdm3all_  = parent.rdm3all_;
   rdm4fall_ = parent.rdm4fall_;
   rdm4all_  = parent.rdm4all_;
-
-  if (info_->nact() && parent.den0ci) {
-    den0ci  = parent.den0ci->clone();
-    den1ci  = parent.den1ci->clone();
-    den2ci  = parent.den2ci->clone();
-    den3ci  = parent.den3ci->clone();
-    den4ci  = parent.den4ci->clone();
-    den0cit = parent.den0cit->clone();
-    den1cit = parent.den1cit->clone();
-    den2cit = parent.den2cit->clone();
-    den3cit = parent.den3cit->clone();
-    den4cit = parent.den4cit->clone();
-  }
 }
 
 
@@ -253,101 +502,262 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
   Timer timer;
   const int nstates = info_->nact() ? info_->ciwfn()->nstates() : 1;
 
+  const auto& opt_cfg = ::bagel::smith_opt::active_config();
   const bool batch_queues = mscaspt2_batch_queues_enabled() && info_->sssr() && info_->nact();
   const bool batch_density12 = batch_queues;
-  const bool prune_nocider = nocider && ::bagel::smith_opt::active_config().nocider_prune;
+  const bool prune_nocider = nocider && opt_cfg.nocider_prune;
   const bool need_den2 = !prune_nocider && static_cast<bool>(Den1);
 
-  // first-order energy from the energy expression
+  const bool direct4 = caspt2_direct_rdm4(*info_);
+  vector<shared_ptr<RDM<3>>> four_weights;
+  if (direct4) {
+    four_weights.reserve(nstates);
+    for (int state = 0; state != nstates; ++state)
+      four_weights.push_back(make_shared<RDM<3>>(info_->nact()));
+  }
+
+  // Unified correlated density evaluation:
+  // In SS-SR batch mode, fuse Phase 1 (off-diag den1/vden1/Den1), Phase 2 (diag den2/direct4),
+  // and Phase 3 (diag den1/Den1) per state so states run in parallel with shared Den1,
+  // zero Den1->copy(), single reused l2_work buffer, and direct lock-free aibj Den1 accumulation.
   if (batch_density12) {
-    // SS-SR: for each fixed istate (ist == istate), density1q/density2q are linear in rdm0..3
-    // for all off-diagonal jst != istate (where diagonal=false). Fold the diagonal jst == istate
-    // contribution into the second (lambda) density1q/density2q loop below.
-    // When targetJ != targetI (NACME / transition dipole), accumulate the antisymmetric
-    // vden1_ (ijvJI = 0 for jst == istate) with one batched off-diagonal density1q per state.
-    den1->zero();
-    if (need_den2)
+    if (need_den2) {
+      if (!Den1->allocated()) Den1->allocate();
       Den1->zero();
-    shared_ptr<Tensor> resultv = den1->clone();
-    for (int istate = 0; istate != nstates; ++istate) {
-      auto mixed0 = rdm0all_->at(istate, istate)->clone();
-      auto mixed1 = rdm1all_->at(istate, istate)->clone();
-      auto mixed2 = rdm2all_->at(istate, istate)->clone();
-      auto mixed3 = rdm3all_->at(istate, istate)->clone();
-      shared_ptr<Tensor> vmixed0, vmixed1, vmixed2, vmixed3;
-      if (targetJ != targetI) {
-        vmixed0 = rdm0all_->at(istate, istate)->clone();
-        vmixed1 = rdm1all_->at(istate, istate)->clone();
-        vmixed2 = rdm2all_->at(istate, istate)->clone();
-        vmixed3 = rdm3all_->at(istate, istate)->clone();
-      }
-      const double isheffJ = (*heff_)(istate, targetJ);
-      const double isheffI = (*heff_)(istate, targetI);
-      bool any_offdiag = false;
-      bool any_voffdiag = false;
-      for (int jst = 0; jst != nstates; ++jst) {
-        if (jst == istate) continue;
-        const double jheffJ = (*heff_)(jst, targetJ);
-        const double jheffI = (*heff_)(jst, targetI);
-        const double ijhJI = (jheffJ*isheffI + jheffI*isheffJ) * 0.5;
-        const double ijvJI = (jheffJ*isheffI - jheffI*isheffJ) * 0.5;
-        if (ijhJI == 0.0 && (targetJ == targetI || ijvJI == 0.0)) continue;
-        set_rdm(jst, istate);
-        if (ijhJI != 0.0) {
-          any_offdiag = true;
-          mixed0->ax_plus_y(ijhJI, rdm0_);
-          mixed1->ax_plus_y(ijhJI, rdm1_);
-          mixed2->ax_plus_y(ijhJI, rdm2_);
-          mixed3->ax_plus_y(ijhJI, rdm3_);
+    }
+    const bool use_direct_aibj = need_den2 && can_use_direct_den1_aibj(*Den1, lall_, t2all_, nstates);
+
+    const bool density_windows_local =
+        ::bagel::smith_opt::tensor_window_is_local(den1) &&
+        ::bagel::smith_opt::tensor_window_is_local(den2) &&
+        (!need_den2 || ::bagel::smith_opt::tensor_window_is_local(Den1)) &&
+        ::bagel::smith_opt::tensor_window_is_local(f1_) &&
+        ::bagel::smith_opt::tensor_window_is_local(v2_) &&
+        ::bagel::smith_opt::multitensor_vec_windows_are_local(t2all_) &&
+        ::bagel::smith_opt::multitensor_vec_windows_are_local(lall_) &&
+        ::bagel::smith_opt::tensor_map_windows_are_local(rdm0all_) &&
+        ::bagel::smith_opt::tensor_map_windows_are_local(rdm1all_) &&
+        ::bagel::smith_opt::tensor_map_windows_are_local(rdm2all_) &&
+        ::bagel::smith_opt::tensor_map_windows_are_local(rdm3all_) &&
+        ::bagel::smith_opt::tensor_map_windows_are_local(rdm4fall_) &&
+        (!info_->rdm4_eval() || ::bagel::smith_opt::tensor_map_windows_are_local(rdm4all_));
+
+    const bool can_density_par =
+        ::bagel::smith_opt::can_parallel_smith_states(opt_cfg, density_windows_local, nstates);
+    const size_t t2_bytes = (t2all_.empty() || !t2all_[0]->at(0)) ? 0 : t2all_[0]->at(0)->size_alloc() * sizeof(double);
+    const size_t den4_bytes = den4ci ? den4ci->size_alloc() * sizeof(double) : 0;
+    const size_t density_worker_bytes =
+        std::max<size_t>(64ull * 1024 * 1024, (use_direct_aibj ? 2ull : 3ull) * t2_bytes + 4ull * den4_bytes);
+    const size_t density_budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+        opt_cfg, ::bagel::smith_opt::StateMemoryPhase::PT2Density, density_worker_bytes, 0);
+    const auto density_sched = can_density_par
+        ? ::bagel::thread_budget::choose_state_schedule(
+              nstates, ::bagel::thread_budget::total_threads(),
+              density_worker_bytes, density_budget_bytes,
+              opt_cfg.state_teams, opt_cfg.state_inner_threads)
+        : ::bagel::thread_budget::StateSchedule{1, ::bagel::thread_budget::total_threads()};
+
+    // Local RDM setter without mpi__->barrier() (safe inside OpenMP when windows are local).
+    auto set_rdm_nobarrier = [&](MSCASPT2& obj, const int ist, const int jst) {
+      obj.rdm0_ = obj.rdm0all_->at(jst, ist);
+      obj.rdm1_ = obj.rdm1all_->at(jst, ist);
+      obj.rdm2_ = obj.rdm2all_->at(jst, ist);
+      obj.rdm3_ = obj.rdm3all_->at(jst, ist);
+      obj.rdm4f_ = obj.rdm4fall_->at(jst, ist);
+      if (obj.info_->rdm4_eval())
+        obj.rdm4_ = obj.rdm4all_->at(jst, ist);
+    };
+
+    auto eval_density_state = [&](MSCASPT2& obj, const int istate,
+                                  shared_ptr<Tensor>& d1_out, shared_ptr<Tensor>& d2_out,
+                                  shared_ptr<Tensor>& vd1_out) {
+      obj.den1->zero();
+      obj.den2->zero();
+      shared_ptr<Tensor> resultv = (targetJ != targetI) ? obj.den1->clone() : nullptr;
+
+      // Phase 1: off-diagonal jst != istate contributions (linear in rdm0..3)
+      {
+        auto mixed0 = obj.rdm0all_->at(istate, istate)->clone();
+        auto mixed1 = obj.rdm1all_->at(istate, istate)->clone();
+        auto mixed2 = obj.rdm2all_->at(istate, istate)->clone();
+        auto mixed3 = obj.rdm3all_->at(istate, istate)->clone();
+        shared_ptr<Tensor> vmixed0, vmixed1, vmixed2, vmixed3;
+        if (targetJ != targetI) {
+          vmixed0 = obj.rdm0all_->at(istate, istate)->clone();
+          vmixed1 = obj.rdm1all_->at(istate, istate)->clone();
+          vmixed2 = obj.rdm2all_->at(istate, istate)->clone();
+          vmixed3 = obj.rdm3all_->at(istate, istate)->clone();
         }
-        if (targetJ != targetI && ijvJI != 0.0) {
-          any_voffdiag = true;
-          vmixed0->ax_plus_y(ijvJI, rdm0_);
-          vmixed1->ax_plus_y(ijvJI, rdm1_);
-          vmixed2->ax_plus_y(ijvJI, rdm2_);
-          vmixed3->ax_plus_y(ijvJI, rdm3_);
+        const double isheffJ = (*obj.heff_)(istate, targetJ);
+        const double isheffI = (*obj.heff_)(istate, targetI);
+        bool any_offdiag = false;
+        bool any_voffdiag = false;
+        for (int jst = 0; jst != nstates; ++jst) {
+          if (jst == istate) continue;
+          const double jheffJ = (*obj.heff_)(jst, targetJ);
+          const double jheffI = (*obj.heff_)(jst, targetI);
+          const double ijhJI = (jheffJ * isheffI + jheffI * isheffJ) * 0.5;
+          const double ijvJI = (jheffJ * isheffI - jheffI * isheffJ) * 0.5;
+          if (ijhJI == 0.0 && (targetJ == targetI || ijvJI == 0.0)) continue;
+          const auto& r0 = obj.rdm0all_->at(istate, jst);
+          const auto& r1 = obj.rdm1all_->at(istate, jst);
+          const auto& r2 = obj.rdm2all_->at(istate, jst);
+          const auto& r3 = obj.rdm3all_->at(istate, jst);
+          if (ijhJI != 0.0) {
+            any_offdiag = true;
+            mixed0->ax_plus_y(ijhJI, r0);
+            mixed1->ax_plus_y(ijhJI, r1);
+            mixed2->ax_plus_y(ijhJI, r2);
+            mixed3->ax_plus_y(ijhJI, r3);
+          }
+          if (targetJ != targetI && ijvJI != 0.0) {
+            any_voffdiag = true;
+            vmixed0->ax_plus_y(ijvJI, r0);
+            vmixed1->ax_plus_y(ijvJI, r1);
+            vmixed2->ax_plus_y(ijvJI, r2);
+            vmixed3->ax_plus_y(ijvJI, r3);
+          }
+        }
+        obj.l2 = obj.t2all_[istate]->at(istate);
+        if (any_offdiag) {
+          obj.rdm0_ = mixed0;
+          obj.rdm1_ = mixed1;
+          obj.rdm2_ = mixed2;
+          obj.rdm3_ = mixed3;
+          shared_ptr<Queue> queue = obj.make_density1q(false, false);
+          while (!queue->done())
+            queue->next_compute();
+          if (need_den2) {
+            shared_ptr<Queue> queue2 = obj.make_density2q(false, false);
+            while (!queue2->done())
+              queue2->next_compute();
+          }
+        }
+        if (any_voffdiag) {
+          obj.rdm0_ = vmixed0;
+          obj.rdm1_ = vmixed1;
+          obj.rdm2_ = vmixed2;
+          obj.rdm3_ = vmixed3;
+          swap(obj.den1, resultv);
+          shared_ptr<Queue> queue = obj.make_density1q(false, false);
+          while (!queue->done())
+            queue->next_compute();
+          swap(obj.den1, resultv);
         }
       }
-      l2 = t2all_[istate]->at(istate);
-      if (any_offdiag) {
-        swap(rdm0_, mixed0);
-        swap(rdm1_, mixed1);
-        swap(rdm2_, mixed2);
-        swap(rdm3_, mixed3);
-        shared_ptr<Queue> queue = make_density1q(false, false);
+
+      // Phase 2: diagonal (istate, istate) second-order density (den2 / direct4)
+      set_rdm_nobarrier(obj, istate, istate);
+      const double w_s = (*obj.heff_)(istate, targetJ) * (*obj.heff_)(istate, targetI);
+      const auto& l_diag = obj.lall_[istate]->at(istate);
+      const auto& t_diag = obj.t2all_[istate]->at(istate);
+      shared_ptr<Tensor> l2_work;
+      if (obj.info_->orthogonal_basis() && w_s != 0.0) {
+        l2_work = l_diag->copy();
+        l2_work->ax_plus_y(w_s, t_diag);
+      } else {
+        l2_work = l_diag;
+      }
+      obj.l2 = l2_work;
+      obj.t2 = t_diag;
+      {
+        shared_ptr<Queue> queue = direct4
+            ? obj.make_densityq_direct4(true, true, four_weights[istate])
+            : obj.make_densityq(true, true);
         while (!queue->done())
           queue->next_compute();
-        if (need_den2) {
-          shared_ptr<Queue> queue2 = make_density2q(false, false);
-          while (!queue2->done())
-            queue2->next_compute();
-        }
-        swap(rdm0_, mixed0);
-        swap(rdm1_, mixed1);
-        swap(rdm2_, mixed2);
-        swap(rdm3_, mixed3);
       }
-      if (any_voffdiag) {
-        swap(rdm0_, vmixed0);
-        swap(rdm1_, vmixed1);
-        swap(rdm2_, vmixed2);
-        swap(rdm3_, vmixed3);
-        swap(den1, resultv);
-        shared_ptr<Queue> queue = make_density1q(false, false);
+
+      // Phase 3: diagonal (istate, istate) first-order lambda + folded T contribution
+      // Reuse l2_work in-place when orthogonal_basis() && w_s != 0 to avoid a second full copy.
+      if (obj.info_->orthogonal_basis()) {
+        if (w_s != 0.0)
+          l2_work->ax_plus_y(w_s, t_diag);
+      } else if (w_s != 0.0) {
+        l2_work = l_diag->copy();
+        l2_work->ax_plus_y(w_s, t_diag);
+      }
+      obj.l2 = l2_work;
+      {
+        shared_ptr<Queue> queue = obj.make_density1q(false, true);
         while (!queue->done())
           queue->next_compute();
-        swap(den1, resultv);
-        swap(rdm0_, vmixed0);
-        swap(rdm1_, vmixed1);
-        swap(rdm2_, vmixed2);
-        swap(rdm3_, vmixed3);
       }
+      if (need_den2) {
+        shared_ptr<Queue> queue2 = obj.make_density2q(false, /*diagonal=*/!use_direct_aibj);
+        while (!queue2->done())
+          queue2->next_compute();
+      }
+
+      l2_work.reset();
+      obj.l2.reset();
+      obj.t2.reset();
+
+      d1_out = obj.den1->copy();
+      d2_out = obj.den2->copy();
+      if (resultv)
+        vd1_out = std::move(resultv);
+    };
+
+    vector<shared_ptr<Tensor>> den1_st(nstates), den2_st(nstates), vden1_st(nstates);
+    if (density_sched.outer_teams > 1) {
+      ::bagel::thread_budget::ScopedNestedBudget nested(density_sched.outer_teams, density_sched.inner_threads);
+      ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(density_sched.outer_teams) proc_bind(spread)
+#endif
+      {
+        ::bagel::thread_budget::ScopedWorkerBudget wb(density_sched.inner_threads);
+        unique_ptr<MSCASPT2> worker;
+        exc.run([&]() {
+          worker.reset(new MSCASPT2(*this, StateWorkerTag{}));
+          worker->den1 = den1->clone();
+          worker->den2 = den2->clone();
+          worker->Den1 = Den1;
+        });
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 1)
+#endif
+        for (int istate = 0; istate < nstates; ++istate) {
+          if (exc.has_exception() || !worker) continue;
+          exc.run([&]() {
+            eval_density_state(*worker, istate, den1_st[istate], den2_st[istate], vden1_st[istate]);
+          });
+        }
+      }
+      exc.rethrow_if_any();
+    } else {
+      for (int istate = 0; istate < nstates; ++istate)
+        eval_density_state(*this, istate, den1_st[istate], den2_st[istate], vden1_st[istate]);
+    }
+
+    // Deterministic state-order reduction
+    den1->zero();
+    den2->zero();
+    shared_ptr<Tensor> vden_acc = den1->clone();
+    for (int s = 0; s < nstates; ++s) {
+      den1->ax_plus_y(1.0, den1_st[s]);
+      den2->ax_plus_y(1.0, den2_st[s]);
+      if (vden1_st[s])
+        vden_acc->ax_plus_y(1.0, vden1_st[s]);
     }
     den1_ = den1->matrix();
-    vden1_ = resultv->matrix();
+    den2_ = den2->matrix();
+    vden1_ = vden_acc->matrix();
+
+    if (use_direct_aibj) {
+      vector<double> alpha(nstates, 0.0);
+      const double mult = info_->orthogonal_basis() ? 2.0 : 1.0;
+      for (int s = 0; s < nstates; ++s)
+        alpha[s] = mult * (*heff_)(s, targetJ) * (*heff_)(s, targetI);
+      accumulate_den1_aibj_direct(*Den1, closed_, virt_, lall_, t2all_, alpha);
+    }
     if (need_den2)
-      Den1_ = Den1->copy();
+      Den1_ = Den1;
+
     cout << "MSCASPT2_BATCH_DENSITY12 states=" << nstates
+         << " teams=" << density_sched.outer_teams << "x" << density_sched.inner_threads
+         << " direct_aibj=" << (use_direct_aibj ? 1 : 0)
          << (targetJ == targetI ? "" : " offdiag_vden1=1") << endl;
   } else {
     shared_ptr<Tensor> result = den1->clone();
@@ -387,89 +797,76 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
     den1_ = result->matrix();
     vden1_ = resultv->matrix();
     Den1_ = result2;
-  }
 
-  const bool direct4 = caspt2_direct_rdm4(*info_);
-  vector<shared_ptr<RDM<3>>> four_weights;
-  if (direct4) {
-    four_weights.reserve(nstates);
-    for (int state = 0; state != nstates; ++state)
-      four_weights.push_back(make_shared<RDM<3>>(info_->nact()));
-  }
+    // second-order contribution from the lambda terms
+    {
+      den2->zero();
+      shared_ptr<Tensor> result2d = den2->clone();
+      result2d->zero();
 
-  // second-order contribution from the lambda terms
-  {
-    den2->zero();
-    shared_ptr<Tensor> result2 = den2->clone();
-    result2->zero();
-
-    for (int jst = 0; jst != nstates; ++jst) { // bra
-      for (int ist = 0; ist != nstates; ++ist) { // ket
-        if (info_->nact())
-          set_rdm(jst, ist);
-        for (int istate = 0; istate != nstates; ++istate) { // state of T
-          if (info_->sssr() && (jst != istate || ist != istate))
-            continue;
-          if (info_->orthogonal_basis()) {
-            const double ijhJI = (*heff_)(istate, targetJ) * (*heff_)(istate, targetI);
-            l2 = lall_[istate]->at(ist)->copy();
-            l2->ax_plus_y(ijhJI, t2all_[istate]->at(ist));
-          } else {
-            l2 = lall_[istate]->at(ist);
+      for (int jst = 0; jst != nstates; ++jst) { // bra
+        for (int ist = 0; ist != nstates; ++ist) { // ket
+          if (info_->nact())
+            set_rdm(jst, ist);
+          for (int istate = 0; istate != nstates; ++istate) { // state of T
+            if (info_->sssr() && (jst != istate || ist != istate))
+              continue;
+            if (info_->orthogonal_basis()) {
+              const double ijhJI = (*heff_)(istate, targetJ) * (*heff_)(istate, targetI);
+              l2 = lall_[istate]->at(ist)->copy();
+              l2->ax_plus_y(ijhJI, t2all_[istate]->at(ist));
+            } else {
+              l2 = lall_[istate]->at(ist);
+            }
+            t2 = t2all_[istate]->at(jst);
+            shared_ptr<Queue> queue = direct4
+                ? make_densityq_direct4(true, ist == jst, four_weights[istate])
+                : make_densityq(true, ist == jst);
+            while (!queue->done())
+              queue->next_compute();
+            result2d->ax_plus_y(1.0, den2);
           }
-          t2 = t2all_[istate]->at(jst);
-          shared_ptr<Queue> queue = direct4
-              ? make_densityq_direct4(true, ist == jst, four_weights[istate])
-              : make_densityq(true, ist == jst);
+        }
+      }
+      den2_ = result2d->matrix();
+    }
+
+    // first-order contribution from the lambda terms
+    {
+      den1->zero();
+      if (need_den2)
+        Den1->zero();
+      for (int jst = 0; jst != nstates; ++jst) { // bra
+        const double jheffJ = (*heff_)(jst, targetJ);
+        const double jheffI = (*heff_)(jst, targetI);
+        const double nnhJI = (jheffJ*jheffI + jheffI*jheffJ) * 0.5;
+        for (int ist = 0; ist != nstates; ++ist) { // ket
+          if (info_->sssr() && jst != ist)
+            continue;
+          if (info_->nact())
+            set_rdm(jst, ist);
+
+          if (info_->orthogonal_basis()) {
+            l2 = lall_[jst]->at(ist)->copy();
+            l2->ax_plus_y(nnhJI, t2all_[jst]->at(ist));
+          } else {
+            l2 = lall_[jst]->at(ist);
+          }
+          shared_ptr<Queue> queue = make_density1q(false, ist == jst);
           while (!queue->done())
             queue->next_compute();
-          result2->ax_plus_y(1.0, den2);
+
+          if (need_den2) {
+            shared_ptr<Queue> queue2 = make_density2q(false, ist == jst);
+            while (!queue2->done())
+              queue2->next_compute();
+          }
         }
       }
+      den1_->ax_plus_y(1.0, den1->matrix());
+      if (need_den2)
+        Den1_->ax_plus_y(1.0, Den1);
     }
-    den2_ = result2->matrix();
-  }
-
-
-  // first-order contribution from the lambda terms
-  {
-    den1->zero();
-    if (need_den2)
-      Den1->zero();
-    for (int jst = 0; jst != nstates; ++jst) { // bra
-      const double jheffJ = (*heff_)(jst, targetJ);
-      const double jheffI = (*heff_)(jst, targetI);
-      const double nnhJI = (jheffJ*jheffI + jheffI*jheffJ) * 0.5;
-      for (int ist = 0; ist != nstates; ++ist) { // ket
-        if (info_->sssr() && jst != ist)
-          continue;
-        if (info_->nact())
-          set_rdm(jst, ist);
-
-        if (info_->orthogonal_basis()) {
-          l2 = lall_[jst]->at(ist)->copy();
-          const double t_weight = batch_density12 ? (2.0 * nnhJI) : nnhJI;
-          l2->ax_plus_y(t_weight, t2all_[jst]->at(ist));
-        } else if (batch_density12) {
-          l2 = lall_[jst]->at(ist)->copy();
-          l2->ax_plus_y(nnhJI, t2all_[jst]->at(ist));
-        } else {
-          l2 = lall_[jst]->at(ist);
-        }
-        shared_ptr<Queue> queue = make_density1q(false, ist == jst);
-        while (!queue->done())
-          queue->next_compute();
-
-        if (need_den2) {
-          shared_ptr<Queue> queue2 = make_density2q(false, ist == jst);
-          while (!queue2->done())
-            queue2->next_compute();
-        }
-      }
-    }
-    den1_->ax_plus_y(1.0, den1->matrix());
-    if (need_den2)
-      Den1_->ax_plus_y(1.0, Den1);
   }
 
   // because of the convention...
@@ -482,29 +879,52 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
     struct CachedDeci {
       shared_ptr<Tensor> d0, d1, d2, d3, d4;
     };
-    auto capture_deci_of = [](MSCASPT2& obj) -> CachedDeci {
-      return CachedDeci{obj.den0ci->copy(), obj.den1ci->copy(), obj.den2ci->copy(), obj.den3ci->copy(), obj.den4ci->copy()};
-    };
-    auto add_cached_deci_to = [](MSCASPT2& obj, const CachedDeci& c, double factor) {
-      if (factor == 0.0) return;
-      obj.den0cit->ax_plus_y(factor, c.d0);
-      obj.den1cit->ax_plus_y(factor, c.d1);
-      obj.den2cit->ax_plus_y(factor, c.d2);
-      obj.den3cit->ax_plus_y(factor, c.d3);
-      obj.den4cit->ax_plus_y(factor, c.d4);
+    auto init_deci_worker = [&](MSCASPT2& worker) {
+      if (info_->nact() && den0ci) {
+        worker.den0ci  = den0ci->clone();
+        worker.den1ci  = den1ci->clone();
+        worker.den2ci  = den2ci->clone();
+        worker.den3ci  = den3ci->clone();
+        worker.den4ci  = den4ci->clone();
+        worker.den0cit = den0cit->clone();
+        worker.den1cit = den1cit->clone();
+        worker.den2cit = den2cit->clone();
+        worker.den3cit = den3cit->clone();
+        worker.den4cit = den4cit->clone();
+      }
     };
 
-    const auto& opt_cfg = ::bagel::smith_opt::active_config();
-    const bool can_deci_par = (opt_cfg.state_parallel != "off") && info_->sssr()
-                              && mpi__ && mpi__->world_size() == 1 && nstates > 1;
+    const bool deci_windows_local =
+        ::bagel::smith_opt::tensor_window_is_local(h1_) &&
+        ::bagel::smith_opt::tensor_window_is_local(f1_) &&
+        ::bagel::smith_opt::tensor_window_is_local(v2_) &&
+        ::bagel::smith_opt::tensor_window_is_local(den0ci) &&
+        ::bagel::smith_opt::tensor_window_is_local(den1ci) &&
+        ::bagel::smith_opt::tensor_window_is_local(den2ci) &&
+        ::bagel::smith_opt::tensor_window_is_local(den3ci) &&
+        ::bagel::smith_opt::tensor_window_is_local(den4ci) &&
+        ::bagel::smith_opt::tensor_window_is_local(den0cit) &&
+        ::bagel::smith_opt::tensor_window_is_local(den1cit) &&
+        ::bagel::smith_opt::tensor_window_is_local(den2cit) &&
+        ::bagel::smith_opt::tensor_window_is_local(den3cit) &&
+        ::bagel::smith_opt::tensor_window_is_local(den4cit) &&
+        ::bagel::smith_opt::multitensor_vec_windows_are_local(t2all_) &&
+        ::bagel::smith_opt::multitensor_vec_windows_are_local(lall_);
+
+    const bool can_deci_par =
+        ::bagel::smith_opt::can_parallel_smith_states(opt_cfg, deci_windows_local, nstates) &&
+        info_->sssr();
     const size_t t2_bytes = (t2all_.empty() || !t2all_[0]->at(0)) ? 0 : t2all_[0]->at(0)->size_alloc() * sizeof(double);
     const size_t den4_bytes = den4ci ? den4ci->size_alloc() * sizeof(double) : 0;
-    const size_t deci_worker_bytes = std::max<size_t>(64ull * 1024 * 1024, 4 * t2_bytes + 12 * den4_bytes);
-    const size_t state_budget_bytes = opt_cfg.state_memory_mb * 1024ull * 1024ull;
+    const size_t deci_worker_bytes = std::max<size_t>(64ull * 1024 * 1024, 3 * t2_bytes + 12 * den4_bytes);
+    const size_t deci_extra_reserved =
+        static_cast<size_t>(nstates) * static_cast<size_t>(nstates) * 3 * den4_bytes;
+    const size_t deci_budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+        opt_cfg, ::bagel::smith_opt::StateMemoryPhase::Deci, deci_worker_bytes, deci_extra_reserved);
     const auto deci_sched = can_deci_par
         ? ::bagel::thread_budget::choose_state_schedule(
               nstates, ::bagel::thread_budget::total_threads(),
-              deci_worker_bytes, state_budget_bytes,
+              deci_worker_bytes, deci_budget_bytes,
               opt_cfg.state_teams, opt_cfg.state_inner_threads)
         : ::bagel::thread_budget::StateSchedule{1, ::bagel::thread_budget::total_threads()};
     if (deci_sched.outer_teams > 1 && opt_cfg.state_check) {
@@ -513,59 +933,121 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         throw std::runtime_error("state_check failed: f1_/v2_ not local_rma before deci state-parallel");
     }
 
-    vector<CachedDeci> deci3_cache;
+    // Cross-target host-memory cache for deci3(T_k) & deci4(T_k) (pure std::vector<double>, zero RMAWindow).
+    // Depends strictly on converged T_k and MO integrals, never on target Lambda or Heff.
+    shared_ptr<const DeciTCachePayload> cached_t;
+    vector<HostDeci> deci3_local_host;
+    const vector<HostDeci>* deci3_host_ptr = nullptr;
+    const vector<HostDeci>* deci4_host_ptr = nullptr;
     if (batch_queues) {
-      deci3_cache.resize(nstates);
-      if (deci_sched.outer_teams > 1) {
-        std::exception_ptr first_exc;
-        std::mutex exc_mu;
-        ::bagel::thread_budget::ScopedNestedBudget nested(deci_sched.outer_teams, deci_sched.inner_threads);
+      const std::array<size_t, 5> den_sizes = {{
+          den0ci->storage_window().localsize(),
+          den1ci->storage_window().localsize(),
+          den2ci->storage_window().localsize(),
+          den3ci->storage_window().localsize(),
+          den4ci->storage_window().localsize()
+      }};
+      size_t one_state_bytes = 0;
+      for (size_t sz : den_sizes) one_state_bytes += sz * sizeof(double);
+      constexpr size_t max_cache_bytes = 512ull * 1024ull * 1024ull;
+      const bool can_cross_target_cache =
+          (mpi__->size() == 1) && info_->sssr() &&
+          (2ull * static_cast<size_t>(nstates) * one_state_bytes <= max_cache_bytes);
+
+      if (can_cross_target_cache)
+        cached_t = DeciTCache::instance().lookup(info_, v2_, h1_, f1_, t2all_, nstates, den_sizes);
+
+      if (cached_t) {
+        deci3_host_ptr = &cached_t->deci3;
+        deci4_host_ptr = &cached_t->deci4;
+        cout << "MSCASPT2_BATCH_DECI34 states=" << nstates << " cache=hit" << endl;
+      } else {
+        auto built_payload = can_cross_target_cache ? make_shared<DeciTCachePayload>() : nullptr;
+        vector<HostDeci>& d3_dst = built_payload ? built_payload->deci3 : deci3_local_host;
+        d3_dst.resize(nstates);
+        if (built_payload) built_payload->deci4.resize(nstates);
+
+        if (deci_sched.outer_teams > 1) {
+          ::bagel::thread_budget::ScopedNestedBudget nested(deci_sched.outer_teams, deci_sched.inner_threads);
+          ::bagel::thread_budget::ParallelExceptionSlot exc;
 #ifdef _OPENMP
-        #pragma omp parallel num_threads(deci_sched.outer_teams) proc_bind(spread)
+          #pragma omp parallel num_threads(deci_sched.outer_teams) proc_bind(spread)
 #endif
-        {
-          ::bagel::thread_budget::ScopedWorkerBudget wb(deci_sched.inner_threads);
-          MSCASPT2 worker(*this, StateWorkerTag{});
+          {
+            ::bagel::thread_budget::ScopedWorkerBudget wb(deci_sched.inner_threads);
+            unique_ptr<MSCASPT2> worker;
+            exc.run([&]() {
+              worker.reset(new MSCASPT2(*this, StateWorkerTag{}));
+              init_deci_worker(*worker);
+            });
 #ifdef _OPENMP
-          #pragma omp for schedule(dynamic, 1)
+            #pragma omp for schedule(dynamic, 1)
 #endif
+            for (int k = 0; k < nstates; ++k) {
+              if (exc.has_exception() || !worker) continue;
+              exc.run([&]() {
+                worker->l2 = worker->t2all_[k]->at(k);
+                auto dec3 = worker->make_deci3q(/*zero=*/true);
+                while (!dec3->done())
+                  dec3->next_compute();
+                d3_dst[k] = capture_host_deci(*worker->den0ci, *worker->den1ci, *worker->den2ci,
+                                              *worker->den3ci, *worker->den4ci);
+                if (built_payload) {
+                  auto dec4 = worker->make_deci4q(/*zero=*/true);
+                  while (!dec4->done())
+                    dec4->next_compute();
+                  built_payload->deci4[k] = capture_host_deci(*worker->den0ci, *worker->den1ci, *worker->den2ci,
+                                                              *worker->den3ci, *worker->den4ci);
+                }
+              });
+            }
+          }
+          exc.rethrow_if_any();
+        } else {
           for (int k = 0; k < nstates; ++k) {
-            try {
-              worker.l2 = worker.t2all_[k]->at(k);
-              auto dec3 = worker.make_deci3q(/*zero=*/true);
-              while (!dec3->done())
-                dec3->next_compute();
-              deci3_cache[k] = capture_deci_of(worker);
-            } catch (...) {
-              std::lock_guard<std::mutex> lock(exc_mu);
-              if (!first_exc) first_exc = std::current_exception();
+            l2 = t2all_[k]->at(k);
+            auto dec3 = make_deci3q(/*zero=*/true);
+            while (!dec3->done())
+              dec3->next_compute();
+            d3_dst[k] = capture_host_deci(*den0ci, *den1ci, *den2ci, *den3ci, *den4ci);
+            if (built_payload) {
+              auto dec4 = make_deci4q(/*zero=*/true);
+              while (!dec4->done())
+                dec4->next_compute();
+              built_payload->deci4[k] = capture_host_deci(*den0ci, *den1ci, *den2ci, *den3ci, *den4ci);
             }
           }
         }
-        if (first_exc) std::rethrow_exception(first_exc);
-      } else {
-        for (int k = 0; k != nstates; ++k) {
-          l2 = t2all_[k]->at(k);
-          auto dec3 = make_deci3q(/*zero=*/true);
-          while (!dec3->done())
-            dec3->next_compute();
-          deci3_cache[k] = capture_deci_of(*this);
+        if (built_payload) {
+          DeciTCache::instance().store(info_, v2_, h1_, f1_, t2all_, nstates, den_sizes, built_payload);
+          cached_t = built_payload;
+          deci3_host_ptr = &cached_t->deci3;
+          deci4_host_ptr = &cached_t->deci4;
+          cout << "MSCASPT2_BATCH_DECI34 states=" << nstates << " cache=miss" << endl;
+        } else {
+          deci3_host_ptr = &deci3_local_host;
+          cout << "MSCASPT2_BATCH_DECI34 states=" << nstates << " cache=bypass" << endl;
         }
       }
-      cout << "MSCASPT2_BATCH_DECI34 states=" << nstates << endl;
     }
 
     auto eval_mst = [&](MSCASPT2& obj, const int mst, vector<CachedDeci>& row_out) {
       const double mheffJ = (*obj.heff_)(mst, targetJ);
       const double mheffI = (*obj.heff_)(mst, targetI);
       shared_ptr<Queue> dec;
-      CachedDeci deci4_mst;
+      HostDeci deci4_mst_local;
+      const HostDeci* deci4_mst_ptr = nullptr;
       if (batch_queues) {
-        obj.l2 = obj.t2all_[mst]->at(mst);
-        auto dec4 = obj.make_deci4q(/*zero=*/true);
-        while (!dec4->done())
-          dec4->next_compute();
-        deci4_mst = capture_deci_of(obj);
+        if (deci4_host_ptr) {
+          deci4_mst_ptr = &(*deci4_host_ptr)[mst];
+        } else {
+          obj.l2 = obj.t2all_[mst]->at(mst);
+          auto dec4 = obj.make_deci4q(/*zero=*/true);
+          while (!dec4->done())
+            dec4->next_compute();
+          deci4_mst_local = capture_host_deci(*obj.den0ci, *obj.den1ci, *obj.den2ci, *obj.den3ci, *obj.den4ci);
+          deci4_mst_ptr = &deci4_mst_local;
+        }
       }
 
       row_out.resize(nstates);
@@ -583,7 +1065,8 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
 
           if (!obj.info_->sssr() || nst == lst) {
             if (batch_queues) {
-              add_cached_deci_to(obj, deci3_cache[nst], lmhJI);
+              add_host_deci_to(lmhJI, (*deci3_host_ptr)[nst],
+                               *obj.den0cit, *obj.den1cit, *obj.den2cit, *obj.den3cit, *obj.den4cit);
             } else {
               obj.l2 = obj.t2all_[lst]->at(nst);
               dec = obj.make_deci3q(/*zero=*/true);
@@ -595,7 +1078,8 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
 
           if (!obj.info_->sssr() || mst == lst) {
             if (batch_queues) {
-              add_cached_deci_to(obj, deci4_mst, lnhJI);
+              add_host_deci_to(lnhJI, *deci4_mst_ptr,
+                               *obj.den0cit, *obj.den1cit, *obj.den2cit, *obj.den3cit, *obj.den4cit);
             } else {
               obj.l2 = obj.t2all_[lst]->at(mst);
               dec = obj.make_deci4q(/*zero=*/true);
@@ -621,8 +1105,10 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
           if (batch_queues) {
             const double mmhJI = (mheffJ * mheffI + mheffI * mheffJ) * 0.5;
             if (obj.info_->orthogonal_basis()) {
-              add_cached_deci_to(obj, deci3_cache[mst], mmhJI);
-              add_cached_deci_to(obj, deci4_mst, mmhJI);
+              add_host_deci_to(mmhJI, (*deci3_host_ptr)[mst],
+                               *obj.den0cit, *obj.den1cit, *obj.den2cit, *obj.den3cit, *obj.den4cit);
+              add_host_deci_to(mmhJI, *deci4_mst_ptr,
+                               *obj.den0cit, *obj.den1cit, *obj.den2cit, *obj.den3cit, *obj.den4cit);
             }
             if (l_is_zero) {
               obj.den0ci->zero(); obj.den1ci->zero(); obj.den2ci->zero(); obj.den3ci->zero(); obj.den4ci->zero();
@@ -718,28 +1204,27 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
 
     if (deci_sched.outer_teams > 1) {
       vector<vector<CachedDeci>> all_rows(nstates);
-      std::exception_ptr first_exc;
-      std::mutex exc_mu;
       ::bagel::thread_budget::ScopedNestedBudget nested(deci_sched.outer_teams, deci_sched.inner_threads);
+      ::bagel::thread_budget::ParallelExceptionSlot exc;
 #ifdef _OPENMP
       #pragma omp parallel num_threads(deci_sched.outer_teams) proc_bind(spread)
 #endif
       {
         ::bagel::thread_budget::ScopedWorkerBudget wb(deci_sched.inner_threads);
-        MSCASPT2 worker(*this, StateWorkerTag{});
+        unique_ptr<MSCASPT2> worker;
+        exc.run([&]() {
+          worker.reset(new MSCASPT2(*this, StateWorkerTag{}));
+          init_deci_worker(*worker);
+        });
 #ifdef _OPENMP
         #pragma omp for schedule(dynamic, 1)
 #endif
         for (int mst = 0; mst < nstates; ++mst) {
-          try {
-            eval_mst(worker, mst, all_rows[mst]);
-          } catch (...) {
-            std::lock_guard<std::mutex> lock(exc_mu);
-            if (!first_exc) first_exc = std::current_exception();
-          }
+          if (exc.has_exception() || !worker) continue;
+          exc.run([&]() { eval_mst(*worker, mst, all_rows[mst]); });
         }
       }
-      if (first_exc) std::rethrow_exception(first_exc);
+      exc.rethrow_if_any();
       for (int mst = 0; mst != nstates; ++mst) {
         for (int nst = 0; nst != nstates; ++nst) {
           den0ciall->emplace(nst, mst, std::move(all_rows[mst][nst].d0));
@@ -774,7 +1259,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
   if (info_->shift_imag() && info_->shift() != 0.0) {
     shared_ptr<Matrix> dshift;
     // smith_accel: smith_opt.dshift_mode = gen (default) | legacy | check
-    const std::string& dshift_mode = ::bagel::smith_opt::active_config().dshift_mode;
+    const std::string& dshift_mode = opt_cfg.dshift_mode;
     const bool dshift_legacy = (dshift_mode == "legacy");
     const bool dshift_need_ci = !prune_nocider || dshift_legacy || (dshift_mode == "check") || !info_->sssr();
     tie(dshift, etensor1_, etensor2_, etensor3_, etensor4_, nimag_) =
@@ -788,6 +1273,13 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
       vector<double> nl;
       tie(dl, l1, l2, l3, l4, nl) = make_d2_imag(nullptr, /*legacy=*/true, /*need_ci=*/true);
       timer.tick_print("dshift (legacy, check mode)");
+      if (!all_finite_array(dshift->data(), dshift->size()) || !all_finite_array(dl->data(), dl->size()) ||
+          !all_finite_vecrdm(etensor1_) || !all_finite_vecrdm(etensor2_) ||
+          !all_finite_vecrdm(etensor3_) || !all_finite_vecrdm(etensor4_) ||
+          !all_finite_vecrdm(l1) || !all_finite_vecrdm(l2) || !all_finite_vecrdm(l3) || !all_finite_vecrdm(l4) ||
+          !all_finite_array(nimag_.data(), nimag_.size()) || !all_finite_array(nl.data(), nl.size())) {
+        throw std::runtime_error("dshift check failed: non-finite values in generated or legacy dshift output");
+      }
       double d[5] = {0.0}, r[5] = {0.0};
       d[0] = dshift_contract::max_abs_diff(dshift->data(), dl->data(), dl->size());
       r[0] = dshift_contract::max_abs(dl->data(), dl->size());
@@ -795,13 +1287,62 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
       dshift_contract::vec_max_abs_diff(etensor2_, l2, d[2], r[2]);
       dshift_contract::vec_max_abs_diff(etensor3_, l3, d[3], r[3]);
       dshift_contract::vec_max_abs_diff(etensor4_, l4, d[4], r[4]);
-      double dn = 0.0;
-      for (size_t i = 0; i != nl.size(); ++i) dn = max(dn, fabs(nl[i] - nimag_[i]));
+      double dn = 0.0, rn = 0.0;
+      for (size_t i = 0; i != nl.size(); ++i) {
+        dn = max(dn, fabs(nl[i] - nimag_[i]));
+        rn = max(rn, fabs(nl[i]));
+      }
       const char* names[5] = {"dshift", "e1", "e2", "e3", "e4"};
       cout << "    * dshift check (generated vs legacy): max|diff| (max|legacy|)" << endl;
       for (int i = 0; i != 5; ++i)
         cout << "      o " << setw(8) << names[i] << scientific << setprecision(3) << setw(12) << d[i] << "  (" << r[i] << ")" << endl;
-      cout << "      o    nimag" << scientific << setprecision(3) << setw(12) << dn << defaultfloat << endl;
+      cout << "      o    nimag" << scientific << setprecision(3) << setw(12) << dn << "  (" << rn << ")" << defaultfloat << endl;
+
+      constexpr double check_tol = 1.0e-10;
+      for (int i = 0; i != 5; ++i) {
+        const double bound = check_tol * std::max(1.0, r[i]);
+        if (!(d[i] <= bound)) {
+          ostringstream oss;
+          oss << "dshift check failed (unpruned): " << names[i] << " max|diff|=" << scientific << d[i]
+              << " exceeds bound " << bound << " (max|legacy|=" << r[i] << ")";
+          throw std::runtime_error(oss.str());
+        }
+      }
+      if (!(dn <= check_tol * std::max(1.0, rn))) {
+        ostringstream oss;
+        oss << "dshift check failed (unpruned): nimag max|diff|=" << scientific << dn
+            << " exceeds bound " << check_tol * std::max(1.0, rn);
+        throw std::runtime_error(oss.str());
+      }
+
+      if (info_->sssr()) {
+        shared_ptr<Matrix> dp;
+        shared_ptr<VecRDM<1>> p1;
+        shared_ptr<VecRDM<2>> p2;
+        shared_ptr<VecRDM<3>> p3, p4;
+        vector<double> np;
+        tie(dp, p1, p2, p3, p4, np) = make_d2_imag(nullptr, /*legacy=*/false, /*need_ci=*/false);
+        timer.tick_print("dshift (pruned nocider, check mode)");
+        if (!all_finite_array(dp->data(), dp->size()) || !all_finite_vecrdm(p4) ||
+            !all_finite_array(np.data(), np.size())) {
+          throw std::runtime_error("dshift check failed: non-finite values in pruned nocider dshift output");
+        }
+        const double dp_diff = dshift_contract::max_abs_diff(dp->data(), dl->data(), dl->size());
+        double dp4_diff = 0.0, rp4 = 0.0;
+        dshift_contract::vec_max_abs_diff(p4, l4, dp4_diff, rp4);
+        double dnp = 0.0;
+        for (size_t i = 0; i != nl.size(); ++i) dnp = max(dnp, fabs(nl[i] - np[i]));
+        cout << "    * dshift check (pruned nocider vs legacy): dshift=" << scientific << setprecision(3) << dp_diff
+             << " e4=" << dp4_diff << " nimag=" << dnp << defaultfloat << endl;
+        if (!(dp_diff <= check_tol * std::max(1.0, r[0])) ||
+            !(dp4_diff <= check_tol * std::max(1.0, r[4])) ||
+            !(dnp <= check_tol * std::max(1.0, rn))) {
+          ostringstream oss;
+          oss << "dshift check failed (pruned nocider): dshift=" << scientific << dp_diff
+              << " e4=" << dp4_diff << " nimag=" << dnp;
+          throw std::runtime_error(oss.str());
+        }
+      }
     }
     *den2_ += *dshift;
     timer.tick_print("dshift");
@@ -811,9 +1352,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
     const int active_begin = info_->nclosed() - info_->ncore();
     const int nact = info_->nact();
     const auto ci = info_->ciwfn()->civectors();
-    const auto& opt_cfg = ::bagel::smith_opt::active_config();
-    const bool can_d4_par = (opt_cfg.state_parallel != "off") && mpi__
-                            && mpi__->world_size() == 1 && nstates > 1;
+    const bool can_d4_par = ::bagel::smith_opt::can_parallel_local_states(opt_cfg, nstates);
     auto* parent_native_ctx = native_csf::current();
     const size_t p = static_cast<size_t>(nact) * static_cast<size_t>(nact);
     const size_t h = p * (p + 1) / 2;
@@ -824,11 +1363,12 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         (has_csf_hint ? std::min<size_t>(ndet, 65536) : ndet) * (h + p) * sizeof(double));
     const size_t first_bytes = has_csf_hint ? 0 : (ndet * p * sizeof(double));
     const size_t d4_worker_bytes = slab_bytes + first_bytes + 64ull * 1024 * 1024;
-    const size_t state_budget_bytes = opt_cfg.state_memory_mb * 1024ull * 1024ull;
+    const size_t d4_budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+        opt_cfg, ::bagel::smith_opt::StateMemoryPhase::Direct4, d4_worker_bytes, 0);
     const auto d4_sched = can_d4_par
         ? ::bagel::thread_budget::choose_state_schedule(
               nstates, ::bagel::thread_budget::total_threads(),
-              d4_worker_bytes, state_budget_bytes,
+              d4_worker_bytes, d4_budget_bytes,
               opt_cfg.state_teams, opt_cfg.state_inner_threads)
         : ::bagel::thread_budget::StateSchedule{1, ::bagel::thread_budget::total_threads()};
 
@@ -838,9 +1378,8 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
       for (int state = 0; state != nstates; ++state)
         lowers[state] = feed_rdm(state, state, false);
       vector<shared_ptr<RDM<1>>> actions(nstates);
-      std::exception_ptr first_exc;
-      std::mutex exc_mu;
       ::bagel::thread_budget::ScopedNestedBudget nested(d4_sched.outer_teams, d4_sched.inner_threads);
+      ::bagel::thread_budget::ParallelExceptionSlot exc;
 #ifdef _OPENMP
       #pragma omp parallel num_threads(d4_sched.outer_teams) proc_bind(spread)
 #endif
@@ -851,16 +1390,14 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         #pragma omp for schedule(dynamic, 1)
 #endif
         for (int state = 0; state < nstates; ++state) {
-          try {
+          if (exc.has_exception()) continue;
+          exc.run([&]() {
             actions[state] = rdm4_vjp(ci, state, *four_weights[state],
                                       *get<1>(lowers[state]), *get<2>(lowers[state]));
-          } catch (...) {
-            std::lock_guard<std::mutex> lock(exc_mu);
-            if (!first_exc) first_exc = std::current_exception();
-          }
+          });
         }
       }
-      if (first_exc) std::rethrow_exception(first_exc);
+      exc.rethrow_if_any();
       for (int state = 0; state != nstates; ++state)
         for (int col = 0; col != nact; ++col)
           for (int row = 0; row != nact; ++row)

@@ -32,7 +32,10 @@
 #include <src/smith/caspt2/denominator_view.h>
 #include <src/util/parallel/resources.h>
 #include <src/util/parallel/thread_budget.h>
+#include <algorithm>
+#include <cmath>
 #include <mutex>
+#include <stdexcept>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -50,7 +53,7 @@ bool dshift_fast_enabled() {
   if (enabled) {
     static std::once_flag announced;
     std::call_once(announced, []() {
-      std::cout << "DSHIFT_FAST active (omp_fused_arbs_arbi_airj_aibj)" << std::endl;
+      std::cout << "DSHIFT_FAST active (exact_lowrank_arst_rist_omp_algebraic)" << std::endl;
     });
   }
   return enabled;
@@ -61,15 +64,117 @@ inline size_t dshift_block_offset(const Tensor_<double>& t, const Args&... idx) 
   return std::get<1>(t.storage_window().locate(generate_hash_key(idx...)));
 }
 
-void fast_dshift_simple2(
+struct DegPair {
+  size_t i;
+  size_t j;
+};
+
+vector<DegPair> find_degenerate_pairs(const double* phi, const size_t n) {
+  vector<DegPair> pairs;
+  for (size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(phi[i]))
+      throw std::runtime_error("dshift: non-finite denominator eigenvalue phi");
+  }
+  if (n <= 1) return pairs;
+  vector<size_t> order(n);
+  for (size_t i = 0; i < n; ++i) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](const size_t a, const size_t b) {
+    return phi[a] < phi[b];
+  });
+  for (size_t a = 0; a < n; ++a) {
+    const size_t ia = order[a];
+    const double pa = phi[ia];
+    for (size_t b = a + 1; b < n; ++b) {
+      const size_t ib = order[b];
+      if (phi[ib] - pa > 1.0e-12) break;
+      const size_t lo = std::min(ia, ib);
+      const size_t hi = std::max(ia, ib);
+      pairs.push_back(DegPair{lo, hi});
+    }
+  }
+  return pairs;
+}
+
+// Convert B = shift2 * L_left * T^T and optional C = shift2 * (L_left * c_ext) * T^T
+// in-place into exact symmetric Z (smallz) and W = -2*largex + largeq, preserving
+// the exact |phi_i - phi_j| <= 1e-12 off-diagonal zeroing rule without dividing by phi_i - phi_j.
+void finalize_zw_inplace(Matrix& B_to_Z, Matrix* C_to_W, const double* phi) {
+  const size_t n = B_to_Z.ndim();
+  if (n == 0) return;
+  double* bz = B_to_Z.data();
+  double* cw = C_to_W ? C_to_W->data() : nullptr;
+  for (size_t i = 0; i < n; ++i) {
+    const double bii = bz[i + n * i];
+    bz[i + n * i] = -bii;
+    if (cw) {
+      const double cii = cw[i + n * i];
+      cw[i + n * i] = 4.0 * phi[i] * bii + 2.0 * cii;
+    }
+  }
+  for (size_t j = 0; j < n; ++j) {
+    const double pj = phi[j];
+    for (size_t i = j + 1; i < n; ++i) {
+      const double pi = phi[i];
+      const double bsum = bz[i + n * j] + bz[j + n * i];
+      const bool nondeg = (std::abs(pi - pj) > 1.0e-12);
+      const double zij = nondeg ? (-0.5 * bsum) : 0.0;
+      bz[i + n * j] = zij;
+      bz[j + n * i] = zij;
+      if (cw) {
+        const double csum = cw[i + n * j] + cw[j + n * i];
+        const double wij = (nondeg ? 1.0 : 0.5) * (pi + pj) * bsum + csum;
+        cw[i + n * j] = wij;
+        cw[j + n * i] = wij;
+      }
+    }
+  }
+}
+
+// In-place cache-blocked M <- M + M^T for square column-major m x m matrix.
+void symmetrize_add_transpose_inplace(double* M, const size_t m, const int inner_nth) {
+  constexpr size_t BS = 32;
+  const size_t nb = (m + BS - 1) / BS;
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(dynamic, 1) num_threads(inner_nth) proc_bind(close) if (inner_nth > 1 && m * m >= dshift_contract::ParallelThreshold)
+#endif
+  for (size_t bj = 0; bj < nb; ++bj) {
+    const size_t j0 = bj * BS;
+    const size_t j1 = std::min(m, j0 + BS);
+    // Diagonal tile
+    for (size_t j = j0; j < j1; ++j) {
+      M[j + m * j] *= 2.0;
+      for (size_t i = j + 1; i < j1; ++i) {
+        const double s = M[i + m * j] + M[j + m * i];
+        M[i + m * j] = s;
+        M[j + m * i] = s;
+      }
+    }
+    // Strictly lower tiles paired with upper transpose tiles
+    for (size_t bi = bj + 1; bi < nb; ++bi) {
+      const size_t i0 = bi * BS;
+      const size_t i1 = std::min(m, i0 + BS);
+      for (size_t j = j0; j < j1; ++j) {
+        for (size_t i = i0; i < i1; ++i) {
+          const double s = M[i + m * j] + M[j + m * i];
+          M[i + m * j] = s;
+          M[j + m * i] = s;
+        }
+      }
+    }
+  }
+}
+
+void fast_dshift_simple2_alg(
     const Tensor_<double>& t, const Tensor_<double>& l,
     const Tensor_<double>* d, const CASPT2::DenominatorView* dview,
     const int istate, const int iext,
     const IndexRange& interm, const IndexRange& r0, const IndexRange& r1,
     const double s0, const double s1,
     const size_t ncore, const double shift2,
-    Matrix& dshift, Matrix& smallz, Matrix& largey, Matrix& largeq, double& nimag_st) {
+    const double* phi_vec, const bool need_w,
+    Matrix& dshift, Matrix& B_mat, Matrix* C_mat, double& nimag_st) {
   const long nint = interm.size();
+  (void)iext;
   if (nint == 0) return;
   struct Tile2 { Index i0, i1; };
   vector<Tile2> tiles;
@@ -83,17 +188,18 @@ void fast_dshift_simple2(
   const double* db = dview ? nullptr : d->storage_window().local_data();
   const double* eig_ptr = dview ? dview->eig_ptr() : nullptr;
   const double e0_state = dview ? dview->e0(istate) : 0.0;
-  const double* phi_ptr = dview ? dview->phi_ptr(istate, iext) : nullptr;
   const size_t nmo = dshift.ndim();
   const int nth = ::bagel::thread_budget::worker_threads();
   const int nthreads = (nth > 1 && tiles.size() >= 4) ? nth : 1;
+  const size_t nn = static_cast<size_t>(nint) * static_cast<size_t>(nint);
 
   vector<vector<double>> loc_dshift(nthreads, vector<double>(nmo, 0.0));
-  vector<vector<double>> loc_smallz(nthreads, vector<double>(nint, 0.0));
-  vector<vector<double>> loc_largey(nthreads, vector<double>(nint * nint, 0.0));
-  vector<vector<double>> loc_largeq(nthreads, vector<double>(nint * nint, 0.0));
+  vector<vector<double>> loc_B(nthreads, vector<double>(nn, 0.0));
+  vector<vector<double>> loc_C;
+  if (need_w) loc_C.assign(nthreads, vector<double>(nn, 0.0));
   vector<double> loc_nimag(nthreads, 0.0);
 
+  ::bagel::thread_budget::ParallelExceptionSlot exc;
 #ifdef _OPENMP
   #pragma omp parallel num_threads(nthreads) proc_bind(close) if(nthreads > 1)
 #endif
@@ -103,108 +209,123 @@ void fast_dshift_simple2(
 #else
     const int tid = 0;
 #endif
-#ifdef HAVE_MKL_H
-    const int old_mkl = (nthreads > 1) ? mkl_set_num_threads_local(1) : 0;
-#endif
+    ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(nthreads > 1 ? 1 : 0);
     double* ds = loc_dshift[tid].data();
-    double* sz_d = loc_smallz[tid].data();
-    double* ly = loc_largey[tid].data();
-    double* lq = loc_largeq[tid].data();
+    double* lb_acc = loc_B[tid].data();
+    double* lc_acc = need_w ? loc_C[tid].data() : nullptr;
     double nm = 0.0;
-    vector<double> T, L, Y, Z, XT(nint * nint);
+    vector<double> T, L, LC;
     const int n = static_cast<int>(nint);
-    const double one = 1.0, zero = 0.0, minus = -shift2;
+    const double one = 1.0;
 
 #ifdef _OPENMP
     #pragma omp for schedule(dynamic, 1)
 #endif
     for (size_t idx = 0; idx < tiles.size(); ++idx) {
-      const Index& i0 = tiles[idx].i0;
-      const Index& i1 = tiles[idx].i1;
-      const size_t n0 = i0.size(), n1 = i1.size();
-      const size_t ncol = n0 * n1;
-      const size_t matsz = static_cast<size_t>(nint) * ncol;
-      if (T.size() < matsz) { T.resize(matsz); L.resize(matsz); Y.resize(matsz); Z.resize(matsz); }
+      if (exc.has_exception()) continue;
+      exc.run([&]() {
+        const Index& i0 = tiles[idx].i0;
+        const Index& i1 = tiles[idx].i1;
+        const size_t n0 = i0.size(), n1 = i1.size();
+        const size_t ncol = n0 * n1;
+        const size_t matsz = static_cast<size_t>(nint) * ncol;
+        if (T.size() < matsz) {
+          T.resize(matsz);
+          L.resize(matsz);
+          if (need_w) LC.resize(matsz);
+        }
 
-      for (auto& io : interm) {
-        const size_t rows = io.size(), off = io.offset();
-        const size_t boff = dshift_block_offset(t, io, i0, i1);
-        const double* tp = tb + boff;
-        const double* lp = lb + boff;
-        const double* dp = db ? (db + boff) : nullptr;
-        const double* pp = phi_ptr ? (phi_ptr + off) : nullptr;
-        for (size_t c1 = 0; c1 < n1; ++c1) {
-          const size_t j1i = i1.offset() + c1 - ncore;
-          const double e1 = eig_ptr ? (-s1 * eig_ptr[i1.offset() + c1] - e0_state) : 0.0;
-          double sum1 = 0.0;
-          for (size_t c0 = 0; c0 < n0; ++c0) {
-            const size_t j0i = i0.offset() + c0 - ncore;
-            const double eo = eig_ptr ? (e1 - s0 * eig_ptr[i0.offset() + c0]) : 0.0;
-            const size_t col = c0 + n0 * c1;
-            const size_t src0 = rows * col;
-            const size_t dst0 = off + static_cast<size_t>(nint) * col;
-            double sum0 = 0.0;
-            for (size_t r = 0; r < rows; ++r) {
-              const double tv = tp[src0 + r];
-              const double lv = lp[src0 + r];
-              const double dv = pp ? (eo + pp[r]) : dp[src0 + r];
-              T[dst0 + r] = tv;
-              L[dst0 + r] = lv;
-              Y[dst0 + r] = tv * dv;
-              Z[dst0 + r] = lv * dv;
-              const double lam = shift2 * lv * tv;
-              sum0 += lam;
-              sz_d[off + r] -= lam;
+        for (auto& io : interm) {
+          const size_t rows = io.size(), off = io.offset();
+          const size_t boff = dshift_block_offset(t, io, i0, i1);
+          const double* tp = tb + boff;
+          const double* lp = lb + boff;
+          const double* dp = db ? (db + boff) : nullptr;
+          for (size_t c1 = 0; c1 < n1; ++c1) {
+            const size_t j1i = i1.offset() + c1 - ncore;
+            const double e1 = eig_ptr ? (-s1 * eig_ptr[i1.offset() + c1] - e0_state) : 0.0;
+            double sum1 = 0.0;
+            for (size_t c0 = 0; c0 < n0; ++c0) {
+              const size_t j0i = i0.offset() + c0 - ncore;
+              const double eo = eig_ptr ? (e1 - s0 * eig_ptr[i0.offset() + c0]) : 0.0;
+              const size_t col = c0 + n0 * c1;
+              const size_t src0 = rows * col;
+              const size_t dst0 = off + static_cast<size_t>(nint) * col;
+              double sum0 = 0.0;
+              if (need_w) {
+                if (eig_ptr) {
+                  for (size_t r = 0; r < rows; ++r) {
+                    const double tv = tp[src0 + r];
+                    const double lv = lp[src0 + r];
+                    T[dst0 + r] = tv;
+                    L[dst0 + r] = lv;
+                    LC[dst0 + r] = lv * eo;
+                    sum0 += shift2 * lv * tv;
+                  }
+                } else {
+                  const double* pp = phi_vec + off;
+                  for (size_t r = 0; r < rows; ++r) {
+                    const double tv = tp[src0 + r];
+                    const double lv = lp[src0 + r];
+                    const double ce = dp[src0 + r] - pp[r];
+                    T[dst0 + r] = tv;
+                    L[dst0 + r] = lv;
+                    LC[dst0 + r] = lv * ce;
+                    sum0 += shift2 * lv * tv;
+                  }
+                }
+              } else {
+                for (size_t r = 0; r < rows; ++r) {
+                  const double tv = tp[src0 + r];
+                  const double lv = lp[src0 + r];
+                  T[dst0 + r] = tv;
+                  L[dst0 + r] = lv;
+                  sum0 += shift2 * lv * tv;
+                }
+              }
+              ds[j0i] += s0 * sum0;
+              sum1 += sum0;
             }
-            ds[j0i] += s0 * sum0;
-            sum1 += sum0;
+            ds[j1i] += s1 * sum1;
+            nm -= sum1;
           }
-          ds[j1i] += s1 * sum1;
-          nm -= sum1;
         }
-      }
-      const int k = static_cast<int>(ncol);
-      if (n > 0 && k > 0) {
-        dgemm_("N", "T", n, n, k, shift2, Z.data(), n, T.data(), n, zero, XT.data(), n);
-        for (size_t q = 0; q < static_cast<size_t>(nint * nint); ++q) {
-          ly[q] += XT[q];
-          lq[q] += XT[q];
+        const int k = static_cast<int>(ncol);
+        if (n > 0 && k > 0) {
+          dgemm_("N", "T", n, n, k, shift2, L.data(), n, T.data(), n, one, lb_acc, n);
+          if (need_w)
+            dgemm_("N", "T", n, n, k, shift2, LC.data(), n, T.data(), n, one, lc_acc, n);
         }
-        dgemm_("N", "T", n, n, k, minus, L.data(), n, Y.data(), n, one, ly, n);
-        dgemm_("N", "T", n, n, k, shift2, T.data(), n, Z.data(), n, one, lq, n);
-      }
+      });
     }
     loc_nimag[tid] = nm;
-#ifdef HAVE_MKL_H
-    if (nthreads > 1) mkl_set_num_threads_local(old_mkl);
-#endif
   }
+  exc.rethrow_if_any();
 
+  double* b_out = B_mat.data();
+  double* c_out = need_w ? C_mat->data() : nullptr;
   for (int tid = 0; tid < nthreads; ++tid) {
     for (size_t p = 0; p < nmo; ++p)
       dshift.element(p, p) += loc_dshift[tid][p];
-    for (long r = 0; r < nint; ++r)
-      smallz.element(r, r) += loc_smallz[tid][r];
-    double* ly_out = largey.data();
-    double* lq_out = largeq.data();
-    const size_t nn = static_cast<size_t>(nint * nint);
     for (size_t q = 0; q < nn; ++q) {
-      ly_out[q] += loc_largey[tid][q];
-      lq_out[q] += loc_largeq[tid][q];
+      b_out[q] += loc_B[tid][q];
+      if (c_out) c_out[q] += loc_C[tid][q];
     }
     nimag_st += loc_nimag[tid];
   }
 }
 
-void fast_dshift_simple1(
+void fast_dshift_simple1_alg(
     const Tensor_<double>& t, const Tensor_<double>& l,
     const Tensor_<double>* d, const CASPT2::DenominatorView* dview,
     const int istate, const int iext,
     const IndexRange& interm, const IndexRange& r0,
     const double s0,
     const size_t ncore, const double shift2,
-    Matrix& dshift, Matrix& smallz, Matrix& largey, Matrix& largeq, double& nimag_st) {
+    const double* phi_vec, const bool need_w,
+    Matrix& dshift, Matrix& B_mat, Matrix* C_mat, double& nimag_st) {
   const long nint = interm.size();
+  (void)iext;
   if (nint == 0) return;
   vector<Index> tiles;
   for (auto& i0 : r0)
@@ -216,17 +337,18 @@ void fast_dshift_simple1(
   const double* db = dview ? nullptr : d->storage_window().local_data();
   const double* eig_ptr = dview ? dview->eig_ptr() : nullptr;
   const double e0_state = dview ? dview->e0(istate) : 0.0;
-  const double* phi_ptr = dview ? dview->phi_ptr(istate, iext) : nullptr;
   const size_t nmo = dshift.ndim();
   const int nth = ::bagel::thread_budget::worker_threads();
   const int nthreads = (nth > 1 && tiles.size() >= 4) ? nth : 1;
+  const size_t nn = static_cast<size_t>(nint) * static_cast<size_t>(nint);
 
   vector<vector<double>> loc_dshift(nthreads, vector<double>(nmo, 0.0));
-  vector<vector<double>> loc_smallz(nthreads, vector<double>(nint, 0.0));
-  vector<vector<double>> loc_largey(nthreads, vector<double>(nint * nint, 0.0));
-  vector<vector<double>> loc_largeq(nthreads, vector<double>(nint * nint, 0.0));
+  vector<vector<double>> loc_B(nthreads, vector<double>(nn, 0.0));
+  vector<vector<double>> loc_C;
+  if (need_w) loc_C.assign(nthreads, vector<double>(nn, 0.0));
   vector<double> loc_nimag(nthreads, 0.0);
 
+  ::bagel::thread_budget::ParallelExceptionSlot exc;
 #ifdef _OPENMP
   #pragma omp parallel num_threads(nthreads) proc_bind(close) if(nthreads > 1)
 #endif
@@ -236,98 +358,113 @@ void fast_dshift_simple1(
 #else
     const int tid = 0;
 #endif
-#ifdef HAVE_MKL_H
-    const int old_mkl = (nthreads > 1) ? mkl_set_num_threads_local(1) : 0;
-#endif
+    ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(nthreads > 1 ? 1 : 0);
     double* ds = loc_dshift[tid].data();
-    double* sz_d = loc_smallz[tid].data();
-    double* ly = loc_largey[tid].data();
-    double* lq = loc_largeq[tid].data();
+    double* lb_acc = loc_B[tid].data();
+    double* lc_acc = need_w ? loc_C[tid].data() : nullptr;
     double nm = 0.0;
-    vector<double> T, L, Y, Z, XT(nint * nint);
+    vector<double> T, L, LC;
     const int n = static_cast<int>(nint);
-    const double one = 1.0, zero = 0.0, minus = -shift2;
+    const double one = 1.0;
 
 #ifdef _OPENMP
     #pragma omp for schedule(dynamic, 1)
 #endif
     for (size_t idx = 0; idx < tiles.size(); ++idx) {
-      const Index& i0 = tiles[idx];
-      const size_t n0 = i0.size();
-      const size_t matsz = static_cast<size_t>(nint) * n0;
-      if (T.size() < matsz) { T.resize(matsz); L.resize(matsz); Y.resize(matsz); Z.resize(matsz); }
+      if (exc.has_exception()) continue;
+      exc.run([&]() {
+        const Index& i0 = tiles[idx];
+        const size_t n0 = i0.size();
+        const size_t matsz = static_cast<size_t>(nint) * n0;
+        if (T.size() < matsz) {
+          T.resize(matsz);
+          L.resize(matsz);
+          if (need_w) LC.resize(matsz);
+        }
 
-      for (auto& io : interm) {
-        const size_t rows = io.size(), off = io.offset();
-        const size_t boff = dshift_block_offset(t, io, i0);
-        const double* tp = tb + boff;
-        const double* lp = lb + boff;
-        const double* dp = db ? (db + boff) : nullptr;
-        const double* pp = phi_ptr ? (phi_ptr + off) : nullptr;
-        for (size_t c0 = 0; c0 < n0; ++c0) {
-          const size_t j0i = i0.offset() + c0 - ncore;
-          const double eo = eig_ptr ? (-s0 * eig_ptr[i0.offset() + c0] - e0_state) : 0.0;
-          const size_t src0 = rows * c0;
-          const size_t dst0 = off + static_cast<size_t>(nint) * c0;
-          double sum0 = 0.0;
-          for (size_t r = 0; r < rows; ++r) {
-            const double tv = tp[src0 + r];
-            const double lv = lp[src0 + r];
-            const double dv = pp ? (eo + pp[r]) : dp[src0 + r];
-            T[dst0 + r] = tv;
-            L[dst0 + r] = lv;
-            Y[dst0 + r] = tv * dv;
-            Z[dst0 + r] = lv * dv;
-            const double lam = shift2 * lv * tv;
-            sum0 += lam;
-            sz_d[off + r] -= lam;
+        for (auto& io : interm) {
+          const size_t rows = io.size(), off = io.offset();
+          const size_t boff = dshift_block_offset(t, io, i0);
+          const double* tp = tb + boff;
+          const double* lp = lb + boff;
+          const double* dp = db ? (db + boff) : nullptr;
+          for (size_t c0 = 0; c0 < n0; ++c0) {
+            const size_t j0i = i0.offset() + c0 - ncore;
+            const double eo = eig_ptr ? (-s0 * eig_ptr[i0.offset() + c0] - e0_state) : 0.0;
+            const size_t src0 = rows * c0;
+            const size_t dst0 = off + static_cast<size_t>(nint) * c0;
+            double sum0 = 0.0;
+            if (need_w) {
+              if (eig_ptr) {
+                for (size_t r = 0; r < rows; ++r) {
+                  const double tv = tp[src0 + r];
+                  const double lv = lp[src0 + r];
+                  T[dst0 + r] = tv;
+                  L[dst0 + r] = lv;
+                  LC[dst0 + r] = lv * eo;
+                  sum0 += shift2 * lv * tv;
+                }
+              } else {
+                const double* pp = phi_vec + off;
+                for (size_t r = 0; r < rows; ++r) {
+                  const double tv = tp[src0 + r];
+                  const double lv = lp[src0 + r];
+                  const double ce = dp[src0 + r] - pp[r];
+                  T[dst0 + r] = tv;
+                  L[dst0 + r] = lv;
+                  LC[dst0 + r] = lv * ce;
+                  sum0 += shift2 * lv * tv;
+                }
+              }
+            } else {
+              for (size_t r = 0; r < rows; ++r) {
+                const double tv = tp[src0 + r];
+                const double lv = lp[src0 + r];
+                T[dst0 + r] = tv;
+                L[dst0 + r] = lv;
+                sum0 += shift2 * lv * tv;
+              }
+            }
+            ds[j0i] += s0 * sum0;
+            nm -= sum0;
           }
-          ds[j0i] += s0 * sum0;
-          nm -= sum0;
         }
-      }
-      const int k = static_cast<int>(n0);
-      if (n > 0 && k > 0) {
-        dgemm_("N", "T", n, n, k, shift2, Z.data(), n, T.data(), n, zero, XT.data(), n);
-        for (size_t q = 0; q < static_cast<size_t>(nint * nint); ++q) {
-          ly[q] += XT[q];
-          lq[q] += XT[q];
+        const int k = static_cast<int>(n0);
+        if (n > 0 && k > 0) {
+          dgemm_("N", "T", n, n, k, shift2, L.data(), n, T.data(), n, one, lb_acc, n);
+          if (need_w)
+            dgemm_("N", "T", n, n, k, shift2, LC.data(), n, T.data(), n, one, lc_acc, n);
         }
-        dgemm_("N", "T", n, n, k, minus, L.data(), n, Y.data(), n, one, ly, n);
-        dgemm_("N", "T", n, n, k, shift2, T.data(), n, Z.data(), n, one, lq, n);
-      }
+      });
     }
     loc_nimag[tid] = nm;
-#ifdef HAVE_MKL_H
-    if (nthreads > 1) mkl_set_num_threads_local(old_mkl);
-#endif
   }
+  exc.rethrow_if_any();
 
+  double* b_out = B_mat.data();
+  double* c_out = need_w ? C_mat->data() : nullptr;
   for (int tid = 0; tid < nthreads; ++tid) {
     for (size_t p = 0; p < nmo; ++p)
       dshift.element(p, p) += loc_dshift[tid][p];
-    for (long r = 0; r < nint; ++r)
-      smallz.element(r, r) += loc_smallz[tid][r];
-    double* ly_out = largey.data();
-    double* lq_out = largeq.data();
-    const size_t nn = static_cast<size_t>(nint * nint);
     for (size_t q = 0; q < nn; ++q) {
-      ly_out[q] += loc_largey[tid][q];
-      lq_out[q] += loc_largeq[tid][q];
+      b_out[q] += loc_B[tid][q];
+      if (c_out) c_out[q] += loc_C[tid][q];
     }
     nimag_st += loc_nimag[tid];
   }
 }
 
-void fast_dshift_covar3(
+void fast_dshift_covar3_alg(
     const Tensor_<double>& t, const Tensor_<double>& l,
     const Tensor_<double>* d, const CASPT2::DenominatorView* dview,
     const int istate, const int iext,
     const IndexRange& interm, const IndexRange& r0, const IndexRange& r1, const IndexRange& r2,
     const double s0, const double s1, const double s2,
     const size_t ncore, const double shift2,
-    Matrix& dshift, Matrix& smallz, Matrix& largey, Matrix& largeq, double& nimag_st) {
+    const double* phi_vec, const bool need_w,
+    Matrix& dshift, Matrix& B_mat, Matrix* C_mat, double& nimag_st) {
   const long nint = interm.size();
+  (void)iext;
   if (nint == 0) return;
   struct Tile3 { Index i0, i1, i2; };
   vector<Tile3> tiles;
@@ -342,17 +479,18 @@ void fast_dshift_covar3(
   const double* db = dview ? nullptr : d->storage_window().local_data();
   const double* eig_ptr = dview ? dview->eig_ptr() : nullptr;
   const double e0_state = dview ? dview->e0(istate) : 0.0;
-  const double* phi_ptr = dview ? dview->phi_ptr(istate, iext) : nullptr;
   const size_t nmo = dshift.ndim();
   const int nth = ::bagel::thread_budget::worker_threads();
   const int nthreads = (nth > 1 && tiles.size() >= 4) ? nth : 1;
+  const size_t nn = static_cast<size_t>(nint) * static_cast<size_t>(nint);
 
   vector<vector<double>> loc_dshift(nthreads, vector<double>(nmo, 0.0));
-  vector<vector<double>> loc_smallz(nthreads, vector<double>(nint, 0.0));
-  vector<vector<double>> loc_largey(nthreads, vector<double>(nint * nint, 0.0));
-  vector<vector<double>> loc_largeq(nthreads, vector<double>(nint * nint, 0.0));
+  vector<vector<double>> loc_B(nthreads, vector<double>(nn, 0.0));
+  vector<vector<double>> loc_C;
+  if (need_w) loc_C.assign(nthreads, vector<double>(nn, 0.0));
   vector<double> loc_nimag(nthreads, 0.0);
 
+  ::bagel::thread_budget::ParallelExceptionSlot exc;
 #ifdef _OPENMP
   #pragma omp parallel num_threads(nthreads) proc_bind(close) if(nthreads > 1)
 #endif
@@ -362,114 +500,119 @@ void fast_dshift_covar3(
 #else
     const int tid = 0;
 #endif
-#ifdef HAVE_MKL_H
-    const int old_mkl = (nthreads > 1) ? mkl_set_num_threads_local(1) : 0;
-#endif
+    ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(nthreads > 1 ? 1 : 0);
     double* ds = loc_dshift[tid].data();
-    double* sz_d = loc_smallz[tid].data();
-    double* ly = loc_largey[tid].data();
-    double* lq = loc_largeq[tid].data();
+    double* lb_acc = loc_B[tid].data();
+    double* lc_acc = need_w ? loc_C[tid].data() : nullptr;
     double nm = 0.0;
-    vector<double> T, Lo, To, X, Y, Z, XT(nint * nint);
+    vector<double> T, Lo, LoC;
     const int n = static_cast<int>(nint);
-    const double one = 1.0, zero = 0.0, minus = -shift2;
+    const double one = 1.0;
 
 #ifdef _OPENMP
     #pragma omp for schedule(dynamic, 1)
 #endif
     for (size_t idx = 0; idx < tiles.size(); ++idx) {
-      const Index& i0 = tiles[idx].i0;
-      const Index& i1 = tiles[idx].i1;
-      const Index& i2 = tiles[idx].i2;
-      const size_t n0 = i0.size(), n1 = i1.size(), n2 = i2.size();
-      const size_t ncol = n0 * n1 * n2;
-      const size_t matsz = static_cast<size_t>(nint) * ncol;
-      if (T.size() < matsz) {
-        T.resize(matsz); Lo.resize(matsz); To.resize(matsz);
-        X.resize(matsz); Y.resize(matsz); Z.resize(matsz);
-      }
+      if (exc.has_exception()) continue;
+      exc.run([&]() {
+        const Index& i0 = tiles[idx].i0;
+        const Index& i1 = tiles[idx].i1;
+        const Index& i2 = tiles[idx].i2;
+        const size_t n0 = i0.size(), n1 = i1.size(), n2 = i2.size();
+        const size_t ncol = n0 * n1 * n2;
+        const size_t matsz = static_cast<size_t>(nint) * ncol;
+        if (T.size() < matsz) {
+          T.resize(matsz);
+          Lo.resize(matsz);
+          if (need_w) LoC.resize(matsz);
+        }
 
-      for (auto& io : interm) {
-        const size_t rows = io.size(), off = io.offset();
-        const size_t boff = dshift_block_offset(t, io, i0, i1, i2);
-        const size_t swoff = dshift_block_offset(t, io, i2, i1, i0);
-        const double* tp = tb + boff;
-        const double* lp = lb + boff;
-        const double* dp = db ? (db + boff) : nullptr;
-        const double* pp = phi_ptr ? (phi_ptr + off) : nullptr;
-        const double* tswp = tb + swoff;
-        const double* lswp = lb + swoff;
-        for (size_t c2 = 0; c2 < n2; ++c2) {
-          const size_t j2i = i2.offset() + c2 - ncore;
-          const double e2 = eig_ptr ? (-s2 * eig_ptr[i2.offset() + c2] - e0_state) : 0.0;
-          double sum2 = 0.0;
-          for (size_t c1 = 0; c1 < n1; ++c1) {
-            const size_t j1i = i1.offset() + c1 - ncore;
-            const double e21 = eig_ptr ? (e2 - s1 * eig_ptr[i1.offset() + c1]) : 0.0;
-            double sum1 = 0.0;
-            for (size_t c0 = 0; c0 < n0; ++c0) {
-              const size_t j0i = i0.offset() + c0 - ncore;
-              const double eo = eig_ptr ? (e21 - s0 * eig_ptr[i0.offset() + c0]) : 0.0;
-              const size_t col = c0 + n0 * (c1 + n1 * c2);
-              const size_t col_sw = c2 + n2 * (c1 + n1 * c0);
-              const size_t src0 = rows * col;
-              const size_t sw0 = rows * col_sw;
-              const size_t dst0 = off + static_cast<size_t>(nint) * col;
-              double sum0 = 0.0;
-              for (size_t r = 0; r < rows; ++r) {
-                const double tv = tp[src0 + r];
-                const double lv = lp[src0 + r];
-                const double dv = pp ? (eo + pp[r]) : dp[src0 + r];
-                const double lov = 2.0 * lv - lswp[sw0 + r];
-                const double tov = 2.0 * tv - tswp[sw0 + r];
-                T[dst0 + r] = tv;
-                Lo[dst0 + r] = lov;
-                To[dst0 + r] = tov;
-                X[dst0 + r] = lov * dv;
-                Y[dst0 + r] = tv * dv;
-                Z[dst0 + r] = lv * dv;
-                const double lam = shift2 * lov * tv;
-                sum0 += lam;
-                sz_d[off + r] -= lam;
+        for (auto& io : interm) {
+          const size_t rows = io.size(), off = io.offset();
+          const size_t boff = dshift_block_offset(t, io, i0, i1, i2);
+          const size_t swoff = dshift_block_offset(t, io, i2, i1, i0);
+          const double* tp = tb + boff;
+          const double* lp = lb + boff;
+          const double* dp = db ? (db + boff) : nullptr;
+          const double* lswp = lb + swoff;
+          for (size_t c2 = 0; c2 < n2; ++c2) {
+            const size_t j2i = i2.offset() + c2 - ncore;
+            const double e2 = eig_ptr ? (-s2 * eig_ptr[i2.offset() + c2] - e0_state) : 0.0;
+            double sum2 = 0.0;
+            for (size_t c1 = 0; c1 < n1; ++c1) {
+              const size_t j1i = i1.offset() + c1 - ncore;
+              const double e21 = eig_ptr ? (e2 - s1 * eig_ptr[i1.offset() + c1]) : 0.0;
+              double sum1 = 0.0;
+              for (size_t c0 = 0; c0 < n0; ++c0) {
+                const size_t j0i = i0.offset() + c0 - ncore;
+                const double eo = eig_ptr ? (e21 - s0 * eig_ptr[i0.offset() + c0]) : 0.0;
+                const size_t col = c0 + n0 * (c1 + n1 * c2);
+                const size_t col_sw = c2 + n2 * (c1 + n1 * c0);
+                const size_t src0 = rows * col;
+                const size_t sw0 = rows * col_sw;
+                const size_t dst0 = off + static_cast<size_t>(nint) * col;
+                double sum0 = 0.0;
+                if (need_w) {
+                  if (eig_ptr) {
+                    for (size_t r = 0; r < rows; ++r) {
+                      const double tv = tp[src0 + r];
+                      const double lov = 2.0 * lp[src0 + r] - lswp[sw0 + r];
+                      T[dst0 + r] = tv;
+                      Lo[dst0 + r] = lov;
+                      LoC[dst0 + r] = lov * eo;
+                      sum0 += shift2 * lov * tv;
+                    }
+                  } else {
+                    const double* pp = phi_vec + off;
+                    for (size_t r = 0; r < rows; ++r) {
+                      const double tv = tp[src0 + r];
+                      const double lov = 2.0 * lp[src0 + r] - lswp[sw0 + r];
+                      const double ce = dp[src0 + r] - pp[r];
+                      T[dst0 + r] = tv;
+                      Lo[dst0 + r] = lov;
+                      LoC[dst0 + r] = lov * ce;
+                      sum0 += shift2 * lov * tv;
+                    }
+                  }
+                } else {
+                  for (size_t r = 0; r < rows; ++r) {
+                    const double tv = tp[src0 + r];
+                    const double lov = 2.0 * lp[src0 + r] - lswp[sw0 + r];
+                    T[dst0 + r] = tv;
+                    Lo[dst0 + r] = lov;
+                    sum0 += shift2 * lov * tv;
+                  }
+                }
+                ds[j0i] += s0 * sum0;
+                sum1 += sum0;
               }
-              ds[j0i] += s0 * sum0;
-              sum1 += sum0;
+              ds[j1i] += s1 * sum1;
+              sum2 += sum1;
             }
-            ds[j1i] += s1 * sum1;
-            sum2 += sum1;
+            ds[j2i] += s2 * sum2;
+            nm -= sum2;
           }
-          ds[j2i] += s2 * sum2;
-          nm -= sum2;
         }
-      }
-      const int k = static_cast<int>(ncol);
-      if (n > 0 && k > 0) {
-        dgemm_("N", "T", n, n, k, shift2, X.data(), n, T.data(), n, zero, XT.data(), n);
-        for (size_t q = 0; q < static_cast<size_t>(nint * nint); ++q) {
-          ly[q] += XT[q];
-          lq[q] += XT[q];
+        const int k = static_cast<int>(ncol);
+        if (n > 0 && k > 0) {
+          dgemm_("N", "T", n, n, k, shift2, Lo.data(), n, T.data(), n, one, lb_acc, n);
+          if (need_w)
+            dgemm_("N", "T", n, n, k, shift2, LoC.data(), n, T.data(), n, one, lc_acc, n);
         }
-        dgemm_("N", "T", n, n, k, minus, Lo.data(), n, Y.data(), n, one, ly, n);
-        dgemm_("N", "T", n, n, k, shift2, To.data(), n, Z.data(), n, one, lq, n);
-      }
+      });
     }
     loc_nimag[tid] = nm;
-#ifdef HAVE_MKL_H
-    if (nthreads > 1) mkl_set_num_threads_local(old_mkl);
-#endif
   }
+  exc.rethrow_if_any();
 
+  double* b_out = B_mat.data();
+  double* c_out = need_w ? C_mat->data() : nullptr;
   for (int tid = 0; tid < nthreads; ++tid) {
     for (size_t p = 0; p < nmo; ++p)
       dshift.element(p, p) += loc_dshift[tid][p];
-    for (long r = 0; r < nint; ++r)
-      smallz.element(r, r) += loc_smallz[tid][r];
-    double* ly_out = largey.data();
-    double* lq_out = largeq.data();
-    const size_t nn = static_cast<size_t>(nint * nint);
     for (size_t q = 0; q < nn; ++q) {
-      ly_out[q] += loc_largey[tid][q];
-      lq_out[q] += loc_largeq[tid][q];
+      b_out[q] += loc_B[tid][q];
+      if (c_out) c_out[q] += loc_C[tid][q];
     }
     nimag_st += loc_nimag[tid];
   }
@@ -503,6 +646,7 @@ void fast_dshift_aibj(
   vector<vector<double>> loc_dshift(nthreads, vector<double>(nmo, 0.0));
   vector<double> loc_nimag(nthreads, 0.0);
 
+  ::bagel::thread_budget::ParallelExceptionSlot exc;
 #ifdef _OPENMP
   #pragma omp parallel num_threads(nthreads) proc_bind(close) if(nthreads > 1)
 #endif
@@ -518,45 +662,1070 @@ void fast_dshift_aibj(
     #pragma omp for schedule(dynamic, 1)
 #endif
     for (size_t idx = 0; idx < tiles.size(); ++idx) {
-      const auto& tb4 = tiles[idx];
-      const size_t n0 = tb4.n0, n1 = tb4.n1, n2 = tb4.n2, n3 = tb4.n3;
-      const double* pt = tb + tb4.off0;
-      const double* pl0 = lb + tb4.off0;
-      const double* pl1 = lb + tb4.off1;
-      for (size_t j3 = 0; j3 < n3; ++j3) {
-        double sum3 = 0.0;
-        for (size_t j2 = 0; j2 < n2; ++j2) {
-          double sum2 = 0.0;
-          for (size_t j1 = 0; j1 < n1; ++j1) {
-            const size_t base0 = n0 * (j1 + n1 * (j2 + n2 * j3));
-            const size_t base1 = n0 * (j3 + n3 * (j2 + n2 * j1));
-            const double* at = pt + base0;
-            const double* al0 = pl0 + base0;
-            const double* al1 = pl1 + base1;
-            double sum1 = 0.0;
-            for (size_t j0 = 0; j0 < n0; ++j0) {
-              const double lam = shift2 * (8.0 * al0[j0] - 4.0 * al1[j0]) * at[j0];
-              ds[tb4.o0 + j0] += lam;
-              sum1 += lam;
+      if (exc.has_exception()) continue;
+      exc.run([&]() {
+        const auto& tb4 = tiles[idx];
+        const size_t n0 = tb4.n0, n1 = tb4.n1, n2 = tb4.n2, n3 = tb4.n3;
+        const double* pt = tb + tb4.off0;
+        const double* pl0 = lb + tb4.off0;
+        const double* pl1 = lb + tb4.off1;
+        for (size_t j3 = 0; j3 < n3; ++j3) {
+          double sum3 = 0.0;
+          for (size_t j2 = 0; j2 < n2; ++j2) {
+            double sum2 = 0.0;
+            for (size_t j1 = 0; j1 < n1; ++j1) {
+              const size_t base0 = n0 * (j1 + n1 * (j2 + n2 * j3));
+              const size_t base1 = n0 * (j3 + n3 * (j2 + n2 * j1));
+              const double* at = pt + base0;
+              const double* al0 = pl0 + base0;
+              const double* al1 = pl1 + base1;
+              double sum1 = 0.0;
+              for (size_t j0 = 0; j0 < n0; ++j0) {
+                const double lam = shift2 * (8.0 * al0[j0] - 4.0 * al1[j0]) * at[j0];
+                ds[tb4.o0 + j0] += lam;
+                sum1 += lam;
+              }
+              ds[tb4.o1 + j1] -= sum1;
+              sum2 += sum1;
             }
-            ds[tb4.o1 + j1] -= sum1;
-            sum2 += sum1;
+            ds[tb4.o2 + j2] += sum2;
+            sum3 += sum2;
           }
-          ds[tb4.o2 + j2] += sum2;
-          sum3 += sum2;
+          ds[tb4.o3 + j3] -= sum3;
+          nm += sum3;
         }
-        ds[tb4.o3 + j3] -= sum3;
-        nm += sum3;
-      }
+      });
     }
     loc_nimag[tid] = nm;
   }
+  exc.rethrow_if_any();
 
   for (int tid = 0; tid < nthreads; ++tid) {
     for (size_t p = 0; p < nmo; ++p)
       dshift.element(p, p) += loc_dshift[tid][p];
     nimag_istate += loc_nimag[tid];
     nimag_is -= loc_nimag[tid];
+  }
+}
+
+// Reusable scratch workspace for fused per-state arst/rist projection & contraction.
+struct Simple1StateScratch {
+  vector<double> T_mat;
+  vector<double> L_mat;
+  vector<double> P_mat;
+  vector<double> R_mat;
+  vector<double> A_cat;
+  vector<double> B_cat;
+  vector<double> Mbuf;
+};
+
+// Exact projected M_Z = V^T Z V and (if use_ci) M_W = V^T (-2X + Q) V for SS-SR arst/rist.
+// Automatically selects low-rank factorized projection (rank k = nvirt or nclo) whenever
+// cheaper than dense n x n projection and degeneracy rank <= n/2, with exact sparse
+// degenerate-pair correction on |phi_i - phi_j| <= 1e-12.
+template <typename OnMZ, typename OnMW>
+void eval_simple1_projected_zw(
+    const Tensor_<double>& t, const Tensor_<double>& l,
+    const Tensor_<double>* dp_raw, const CASPT2::DenominatorView* dview,
+    const int istate, const int iext,
+    const IndexRange& interm, const IndexRange& r0,
+    const double s0, const size_t ncore, const double shift2,
+    const MatView& V, const double* phi_vec, const bool use_ci,
+    Matrix& dshift_out, double& nimag_st,
+    Simple1StateScratch& ws,
+    OnMZ&& on_mz, OnMW&& on_mw) {
+  const size_t n = static_cast<size_t>(interm.size());
+  (void)iext;
+  const size_t m = static_cast<size_t>(V.mdim());
+  const size_t k = static_cast<size_t>(r0.size());
+  if (n == 0 || m == 0 || k == 0) return;
+
+  const int inner_nth = ::bagel::thread_budget::worker_threads();
+  const vector<DegPair> deg_pairs = find_degenerate_pairs(phi_vec, n);
+
+  vector<size_t> deg_idx;
+  vector<size_t> deg_pos;
+  if (!deg_pairs.empty()) {
+    deg_pos.assign(n, static_cast<size_t>(-1));
+    for (const auto& pr : deg_pairs) {
+      if (deg_pos[pr.i] == static_cast<size_t>(-1)) {
+        deg_pos[pr.i] = deg_idx.size();
+        deg_idx.push_back(pr.i);
+      }
+      if (deg_pos[pr.j] == static_cast<size_t>(-1)) {
+        deg_pos[pr.j] = deg_idx.size();
+        deg_idx.push_back(pr.j);
+      }
+    }
+  }
+  const size_t r_deg = deg_idx.size();
+
+  const double dn = static_cast<double>(n);
+  const double dm = static_cast<double>(m);
+  const double dk = static_cast<double>(k);
+  const double dr = static_cast<double>(r_deg);
+  const double flops_fact = use_ci
+      ? (2.0 * dm * dk * (4.0 * dn + 3.0 * dm) + 4.0 * dr * dm * (dr + dm))
+      : (2.0 * dm * dk * (2.0 * dn + dm) + 2.0 * dr * dm * (dr + dm));
+  const double flops_dense = use_ci
+      ? (4.0 * dn * dn * dk + 4.0 * dn * dm * (dn + dm))
+      : (2.0 * dn * dn * dk + 2.0 * dn * dm * (dn + dm));
+
+  const bool use_factorized = (r_deg <= n / 2) && (flops_fact < flops_dense);
+  if (ws.Mbuf.size() < m * m) ws.Mbuf.resize(m * m);
+
+  if (!use_factorized) {
+    // Exact dense algebraic path (still avoids largey/largex and division by phi_i - phi_j).
+    Matrix B_mat(n, n, true);
+    Matrix C_mat;
+    if (use_ci) C_mat = Matrix(n, n, true);
+    fast_dshift_simple1_alg(t, l, dp_raw, dview, istate, iext, interm, r0, s0, ncore, shift2,
+                            phi_vec, use_ci, dshift_out, B_mat, use_ci ? &C_mat : nullptr, nimag_st);
+    finalize_zw_inplace(B_mat, use_ci ? &C_mat : nullptr, phi_vec);
+    const int ni = static_cast<int>(n), mi = static_cast<int>(m), ldv = static_cast<int>(V.ndim());
+    const double one = 1.0, zero = 0.0;
+    vector<double> Qbuf(n * m);
+    dgemm_("T", "N", ni, mi, ni, one, B_mat.data(), ni, V.data(), ldv, zero, Qbuf.data(), ni);
+    dgemm_("T", "N", mi, mi, ni, one, Qbuf.data(), ni, V.data(), ldv, zero, ws.Mbuf.data(), mi);
+    on_mz(ws.Mbuf.data());
+    if (use_ci) {
+      dgemm_("T", "N", ni, mi, ni, one, C_mat.data(), ni, V.data(), ldv, zero, Qbuf.data(), ni);
+      dgemm_("T", "N", mi, mi, ni, one, Qbuf.data(), ni, V.data(), ldv, zero, ws.Mbuf.data(), mi);
+      on_mw(ws.Mbuf.data());
+    }
+    return;
+  }
+
+  // Exact low-rank factorized path:
+  //   V^T Z V = -0.5*shift2 * (UL * UT^T + UT * UL^T) + V_deg^T dZ_deg V_deg
+  //   V^T W V = shift2 * (UP * UT^T + UL * UR^T + transpose) + V_deg^T dW_deg V_deg
+  const size_t nk = n * k;
+  if (ws.T_mat.size() < nk) ws.T_mat.resize(nk);
+  if (ws.L_mat.size() < nk) ws.L_mat.resize(nk);
+  if (use_ci) {
+    if (ws.P_mat.size() < nk) ws.P_mat.resize(nk);
+    if (ws.R_mat.size() < nk) ws.R_mat.resize(nk);
+  }
+
+  const double* tb = t.storage_window().local_data();
+  const double* lb = l.storage_window().local_data();
+  const double* db = dview ? nullptr : dp_raw->storage_window().local_data();
+  const double* eig_ptr = dview ? dview->eig_ptr() : nullptr;
+  const double e0_state = dview ? dview->e0(istate) : 0.0;
+
+  // Pack contiguous n x k matrices and accumulate diagonal dshift & nimag.
+  struct ExtTile { Index idx; size_t col_off; };
+  vector<ExtTile> tiles;
+  {
+    size_t col_off = 0;
+    for (auto& i0 : r0) {
+      tiles.push_back(ExtTile{i0, col_off});
+      col_off += i0.size();
+    }
+  }
+  const int pack_nth = (inner_nth > 1 && tiles.size() >= 4 && nk >= dshift_contract::ParallelThreshold) ? inner_nth : 1;
+  double nm_total = 0.0;
+  ::bagel::thread_budget::ParallelExceptionSlot exc_pack;
+#ifdef _OPENMP
+  #pragma omp parallel num_threads(pack_nth) proc_bind(close) reduction(+:nm_total) if (pack_nth > 1)
+#endif
+  {
+    double nm_loc = 0.0;
+#ifdef _OPENMP
+    #pragma omp for schedule(static)
+#endif
+    for (size_t tidx = 0; tidx < tiles.size(); ++tidx) {
+      if (exc_pack.has_exception()) continue;
+      exc_pack.run([&]() {
+        const Index& i0 = tiles[tidx].idx;
+        const size_t n0 = i0.size();
+        const size_t cbase = tiles[tidx].col_off;
+        vector<double> col_sum(n0, 0.0);
+        for (auto& io : interm) {
+          const size_t rows = io.size(), off = io.offset();
+          const size_t boff = dshift_block_offset(t, io, i0);
+          const double* tp = tb + boff;
+          const double* lp = lb + boff;
+          const double* dp = db ? (db + boff) : nullptr;
+          const double* pp = phi_vec + off;
+          for (size_t c0 = 0; c0 < n0; ++c0) {
+            const double eo = eig_ptr ? (-s0 * eig_ptr[i0.offset() + c0] - e0_state) : 0.0;
+            const size_t src0 = rows * c0;
+            const size_t dst0 = off + n * (cbase + c0);
+            double sum0 = 0.0;
+            if (use_ci) {
+              if (eig_ptr) {
+                const double half_eo = 0.5 * eo;
+                for (size_t r = 0; r < rows; ++r) {
+                  const double tv = tp[src0 + r];
+                  const double lv = lp[src0 + r];
+                  const double w = pp[r] + half_eo;
+                  ws.T_mat[dst0 + r] = tv;
+                  ws.L_mat[dst0 + r] = lv;
+                  ws.P_mat[dst0 + r] = lv * w;
+                  ws.R_mat[dst0 + r] = tv * w;
+                  sum0 += shift2 * lv * tv;
+                }
+              } else {
+                for (size_t r = 0; r < rows; ++r) {
+                  const double tv = tp[src0 + r];
+                  const double lv = lp[src0 + r];
+                  const double w = 0.5 * (pp[r] + dp[src0 + r]);
+                  ws.T_mat[dst0 + r] = tv;
+                  ws.L_mat[dst0 + r] = lv;
+                  ws.P_mat[dst0 + r] = lv * w;
+                  ws.R_mat[dst0 + r] = tv * w;
+                  sum0 += shift2 * lv * tv;
+                }
+              }
+            } else {
+              for (size_t r = 0; r < rows; ++r) {
+                const double tv = tp[src0 + r];
+                const double lv = lp[src0 + r];
+                ws.T_mat[dst0 + r] = tv;
+                ws.L_mat[dst0 + r] = lv;
+                sum0 += shift2 * lv * tv;
+              }
+            }
+            col_sum[c0] += sum0;
+          }
+        }
+        // Distinct tiles have disjoint external orbital ranges -> disjoint dshift diagonal entries.
+        for (size_t c0 = 0; c0 < n0; ++c0) {
+          const size_t j0i = i0.offset() + c0 - ncore;
+          dshift_out.element(j0i, j0i) += s0 * col_sum[c0];
+          nm_loc -= col_sum[c0];
+        }
+      });
+    }
+    nm_total += nm_loc;
+  }
+  exc_pack.rethrow_if_any();
+  nimag_st += nm_total;
+
+  // Precompute sparse degenerate-pair correction factors if any |phi_i - phi_j| <= 1e-12.
+  vector<double> V_deg, dZ_deg, dW_deg, tmp_deg;
+  if (r_deg > 0) {
+    V_deg.resize(r_deg * m);
+    const double* vptr = V.data();
+    const size_t ldv_s = static_cast<size_t>(V.ndim());
+    for (size_t col = 0; col < m; ++col) {
+      const double* vc = vptr + col * ldv_s;
+      double* vd = V_deg.data() + col * r_deg;
+      for (size_t a = 0; a < r_deg; ++a)
+        vd[a] = vc[deg_idx[a]];
+    }
+    dZ_deg.assign(r_deg * r_deg, 0.0);
+    if (use_ci) dW_deg.assign(r_deg * r_deg, 0.0);
+    for (const auto& pr : deg_pairs) {
+      const size_t i = pr.i, j = pr.j;
+      double bsym = 0.0;
+      for (size_t e = 0; e < k; ++e) {
+        const size_t base = n * e;
+        bsym += ws.L_mat[i + base] * ws.T_mat[j + base] + ws.T_mat[i + base] * ws.L_mat[j + base];
+      }
+      const double dz = 0.5 * shift2 * bsym;
+      const size_t a = deg_pos[i], b = deg_pos[j];
+      dZ_deg[a + r_deg * b] = dz;
+      dZ_deg[b + r_deg * a] = dz;
+      if (use_ci) {
+        const double dw = -(phi_vec[i] + phi_vec[j]) * dz;
+        dW_deg[a + r_deg * b] = dw;
+        dW_deg[b + r_deg * a] = dw;
+      }
+    }
+    tmp_deg.resize(r_deg * m);
+  }
+
+  const int ni = static_cast<int>(n), mi = static_cast<int>(m), ki = static_cast<int>(k);
+  const int ldv = static_cast<int>(V.ndim());
+  const int ld_ab = use_ci ? (2 * ki) : ki;
+  const size_t ab_sz = static_cast<size_t>(ld_ab) * m;
+  if (ws.A_cat.size() < ab_sz) ws.A_cat.resize(ab_sz);
+  if (ws.B_cat.size() < ab_sz) ws.B_cat.resize(ab_sz);
+
+  const double one = 1.0, zero = 0.0;
+  if (use_ci) {
+    // A_cat = [UPt; ULt] (2k x m), B_cat = [UTt; URt] (2k x m)
+    dgemm_("T", "N", ki, mi, ni, one, ws.P_mat.data(), ni, V.data(), ldv, zero, ws.A_cat.data(), ld_ab);
+    dgemm_("T", "N", ki, mi, ni, one, ws.L_mat.data(), ni, V.data(), ldv, zero, ws.A_cat.data() + ki, ld_ab);
+    dgemm_("T", "N", ki, mi, ni, one, ws.T_mat.data(), ni, V.data(), ldv, zero, ws.B_cat.data(), ld_ab);
+    dgemm_("T", "N", ki, mi, ni, one, ws.R_mat.data(), ni, V.data(), ldv, zero, ws.B_cat.data() + ki, ld_ab);
+    dgemm_("T", "N", mi, mi, ki, -0.5 * shift2, ws.A_cat.data() + ki, ld_ab, ws.B_cat.data(), ld_ab, zero, ws.Mbuf.data(), mi);
+  } else {
+    dgemm_("T", "N", ki, mi, ni, one, ws.L_mat.data(), ni, V.data(), ldv, zero, ws.A_cat.data(), ld_ab);
+    dgemm_("T", "N", ki, mi, ni, one, ws.T_mat.data(), ni, V.data(), ldv, zero, ws.B_cat.data(), ld_ab);
+    dgemm_("T", "N", mi, mi, ki, -0.5 * shift2, ws.A_cat.data(), ld_ab, ws.B_cat.data(), ld_ab, zero, ws.Mbuf.data(), mi);
+  }
+  symmetrize_add_transpose_inplace(ws.Mbuf.data(), m, inner_nth);
+  if (r_deg > 0) {
+    const int ri = static_cast<int>(r_deg);
+    dgemm_("N", "N", ri, mi, ri, one, dZ_deg.data(), ri, V_deg.data(), ri, zero, tmp_deg.data(), ri);
+    dgemm_("T", "N", mi, mi, ri, one, V_deg.data(), ri, tmp_deg.data(), ri, one, ws.Mbuf.data(), mi);
+  }
+  on_mz(ws.Mbuf.data());
+
+  if (use_ci) {
+    dgemm_("T", "N", mi, mi, 2 * ki, shift2, ws.A_cat.data(), ld_ab, ws.B_cat.data(), ld_ab, zero, ws.Mbuf.data(), mi);
+    symmetrize_add_transpose_inplace(ws.Mbuf.data(), m, inner_nth);
+    if (r_deg > 0) {
+      const int ri = static_cast<int>(r_deg);
+      dgemm_("N", "N", ri, mi, ri, one, dW_deg.data(), ri, V_deg.data(), ri, zero, tmp_deg.data(), ri);
+      dgemm_("T", "N", mi, mi, ri, one, V_deg.data(), ri, tmp_deg.data(), ri, one, ws.Mbuf.data(), mi);
+    }
+    on_mw(ws.Mbuf.data());
+  }
+}
+
+void scatter_arst_rmat(const double* M, const size_t nact, double* out_Rmat, const int inner_nth) {
+  const size_t n2 = nact * nact;
+  const size_t m = n2 * nact;
+#ifdef _OPENMP
+  #pragma omp parallel for collapse(2) schedule(static) num_threads(inner_nth) proc_bind(close) if (inner_nth > 1 && m * m >= dshift_contract::ParallelThreshold)
+#endif
+  for (size_t j3 = 0; j3 < nact; ++j3) {
+    for (size_t j0 = 0; j0 < nact; ++j0) {
+      for (size_t j4 = 0; j4 < nact; ++j4) {
+        for (size_t j5 = 0; j5 < nact; ++j5) {
+          const size_t q = j3 + nact * (j4 + nact * j5);
+          const double* src_q = M + m * q + j0;
+          double* dst_base = out_Rmat + n2 * (j5 + nact * (j4 + nact * (j0 + nact * j3)));
+          for (size_t j2 = 0; j2 < nact; ++j2) {
+            const double* src = src_q + n2 * j2;
+            double* dst = dst_base + nact * j2;
+            for (size_t j1 = 0; j1 < nact; ++j1)
+              dst[j1] = src[nact * j1];
+          }
+        }
+      }
+    }
+  }
+}
+
+void scatter_arst_ci(const double* M, const size_t nact, double* out_e3, double* out_e2, const int inner_nth) {
+  const size_t n2 = nact * nact;
+  const size_t m = n2 * nact;
+#ifdef _OPENMP
+  #pragma omp parallel num_threads(inner_nth) proc_bind(close) if (inner_nth > 1 && m * m >= dshift_contract::ParallelThreshold)
+#endif
+  {
+#ifdef _OPENMP
+    #pragma omp for collapse(2) schedule(static)
+#endif
+    for (size_t j3 = 0; j3 < nact; ++j3) {
+      for (size_t j2 = 0; j2 < nact; ++j2) {
+        for (size_t j4 = 0; j4 < nact; ++j4) {
+          for (size_t j5 = 0; j5 < nact; ++j5) {
+            const size_t q = j3 + nact * (j4 + nact * j5);
+            const double* src_q = M + m * q + j2;
+            double* dst_base = out_e3 + n2 * (j5 + nact * (j4 + nact * (j2 + nact * j3)));
+            for (size_t j1 = 0; j1 < nact; ++j1) {
+              const double* src = src_q + n2 * j1;
+              double* dst = dst_base + nact * j1;
+              for (size_t j0 = 0; j0 < nact; ++j0)
+                dst[j0] += src[nact * j0];
+            }
+          }
+        }
+      }
+    }
+#ifdef _OPENMP
+    #pragma omp for collapse(2) schedule(static)
+#endif
+    for (size_t j3 = 0; j3 < nact; ++j3) {
+      for (size_t j2 = 0; j2 < nact; ++j2) {
+        for (size_t j4 = 0; j4 < nact; ++j4) {
+          double* dst = out_e2 + nact * (j4 + nact * (j2 + nact * j3));
+          for (size_t j1 = 0; j1 < nact; ++j1) {
+            const size_t q = j3 + nact * (j4 + nact * j1);
+            const double* src = M + m * q + j2 + n2 * j1;
+            for (size_t j0 = 0; j0 < nact; ++j0)
+              dst[j0] += src[nact * j0];
+          }
+        }
+      }
+    }
+  }
+}
+
+void scatter_rist_rmat(const double* M, const size_t nact, double* out_Rmat, const int inner_nth) {
+  const size_t n2 = nact * nact;
+  const size_t m = n2 * nact;
+#ifdef _OPENMP
+  #pragma omp parallel for collapse(2) schedule(static) num_threads(inner_nth) proc_bind(close) if (inner_nth > 1 && m * m >= dshift_contract::ParallelThreshold)
+#endif
+  for (size_t j3 = 0; j3 < nact; ++j3) {
+    for (size_t j4 = 0; j4 < nact; ++j4) {
+      for (size_t j2 = 0; j2 < nact; ++j2) {
+        for (size_t j5 = 0; j5 < nact; ++j5) {
+          const size_t q = j3 + nact * (j4 + nact * j5);
+          const double* src = M + m * q + n2 * j2;
+          double* dst = out_Rmat + n2 * (j5 + nact * (j2 + nact * (j4 + nact * j3)));
+          std::copy_n(src, n2, dst);
+        }
+      }
+    }
+  }
+}
+
+void scatter_rist_ci(const double* M, const size_t nact, double* out_e3, double* out_e2, double* out_e1, const int inner_nth) {
+  const size_t n2 = nact * nact;
+  const size_t m = n2 * nact;
+#ifdef _OPENMP
+  #pragma omp parallel num_threads(inner_nth) proc_bind(close) if (inner_nth > 1 && m * m >= dshift_contract::ParallelThreshold)
+#endif
+  {
+#ifdef _OPENMP
+    #pragma omp for collapse(2) schedule(static)
+#endif
+    for (size_t j3 = 0; j3 < nact; ++j3) {
+      for (size_t j4 = 0; j4 < nact; ++j4) {
+        for (size_t j2 = 0; j2 < nact; ++j2) {
+          for (size_t j5 = 0; j5 < nact; ++j5) {
+            const size_t q = j3 + nact * (j4 + nact * j5);
+            const double* src = M + m * q + n2 * j2;
+            double* dst = out_e3 + n2 * (j5 + nact * (j2 + nact * (j4 + nact * j3)));
+            for (size_t k = 0; k < n2; ++k)
+              dst[k] -= src[k];
+          }
+        }
+      }
+    }
+    // Fused e2 partial traces (zero cross-panel contention):
+    //   e2(a, b, c, j3) += sum_x [ -M(a,b,x, j3,x,c) + 2*M(a,b,x, j3,c,x)
+    //                              -M(c,x,b, j3,x,a) -   M(a,x,b, j3,c,x) ]
+#ifdef _OPENMP
+    #pragma omp for collapse(2) schedule(static)
+#endif
+    for (size_t j3 = 0; j3 < nact; ++j3) {
+      for (size_t c = 0; c < nact; ++c) {
+        for (size_t b = 0; b < nact; ++b) {
+          double* dst = out_e2 + nact * (b + nact * (c + nact * j3));
+          for (size_t x = 0; x < nact; ++x) {
+            const double* m1 = M + m * (j3 + nact * (x + nact * c)) + nact * (b + nact * x);
+            const double* m2 = M + m * (j3 + nact * (c + nact * x)) + nact * (b + nact * x);
+            const double* m4 = M + m * (j3 + nact * (c + nact * x)) + nact * (x + nact * b);
+            for (size_t a = 0; a < nact; ++a) {
+              const double v3 = M[c + nact * (x + nact * b) + m * (j3 + nact * (x + nact * a))];
+              dst[a] += -m1[a] + 2.0 * m2[a] - v3 - m4[a];
+            }
+          }
+        }
+      }
+    }
+#ifdef _OPENMP
+    #pragma omp for schedule(static)
+#endif
+    for (size_t j3 = 0; j3 < nact; ++j3) {
+      double* dst = out_e1 + nact * j3;
+      for (size_t y = 0; y < nact; ++y) {
+        for (size_t x = 0; x < nact; ++x) {
+          const double* m_same = M + m * (j3 + nact * (x + nact * y)) + nact * (x + nact * y);
+          const double* m_swap = M + m * (j3 + nact * (y + nact * x)) + nact * (x + nact * y);
+          for (size_t a = 0; a < nact; ++a)
+            dst[a] += 2.0 * m_same[a] - m_swap[a];
+        }
+      }
+    }
+  }
+}
+
+// Contract two 6-index (n^6) tensors over 5 modes leaving `mode` free (zero temporary 8MB buffers).
+// !trans_c: C(p, q) += alpha * sum R(..., p, ...) * D(..., q, ...)
+//  trans_c: C(p, q) += alpha * sum D(..., p, ...) * R(..., q, ...)
+void contract_6_mode(const double alpha, const double* R, const double* D,
+                     const int mode, const size_t n, double* C, const size_t ldc,
+                     const bool trans_c, const int inner_nth) {
+  size_t L = 1;
+  for (int d = 0; d < mode; ++d) L *= n;
+  size_t O = 1;
+  for (int d = mode + 1; d < 6; ++d) O *= n;
+  const size_t slice_stride = L * n;
+  const double* X = trans_c ? D : R;
+  const double* Y = trans_c ? R : D;
+  const size_t n2 = n * n;
+
+  if (L >= 64) {
+    const int ni = static_cast<int>(n), Li = static_cast<int>(L), ldci = static_cast<int>(ldc);
+    for (size_t o = 0; o < O; ++o) {
+      dgemm_("T", "N", ni, ni, Li, alpha,
+             X + o * slice_stride, Li, Y + o * slice_stride, Li, 1.0, C, ldci);
+    }
+    return;
+  }
+
+  const int par_nth = (inner_nth > 1 && O * n2 >= dshift_contract::ParallelThreshold) ? inner_nth : 1;
+  vector<vector<double>> loc_acc(par_nth, vector<double>(n2, 0.0));
+#ifdef _OPENMP
+  #pragma omp parallel num_threads(par_nth) proc_bind(close) if (par_nth > 1)
+#endif
+  {
+#ifdef _OPENMP
+    const int tid = (par_nth > 1) ? omp_get_thread_num() : 0;
+#else
+    const int tid = 0;
+#endif
+    double* acc = loc_acc[tid].data();
+#ifdef _OPENMP
+    #pragma omp for schedule(static)
+#endif
+    for (size_t o = 0; o < O; ++o) {
+      const double* xo = X + o * slice_stride;
+      const double* yo = Y + o * slice_stride;
+      for (size_t q = 0; q < n; ++q) {
+        const double* yq = yo + q * L;
+        double* acq = acc + q * n;
+        for (size_t p = 0; p < n; ++p) {
+          const double* xp = xo + p * L;
+          double s = 0.0;
+          for (size_t l = 0; l < L; ++l) s += xp[l] * yq[l];
+          acq[p] += s;
+        }
+      }
+    }
+  }
+  for (int tid = 0; tid < par_nth; ++tid) {
+    const double* acc = loc_acc[tid].data();
+    for (size_t q = 0; q < n; ++q)
+      for (size_t p = 0; p < n; ++p)
+        C[p + ldc * q] += alpha * acc[p + n * q];
+  }
+}
+
+// In-place 6-index mode-product with n x n matrix F:
+//   trans_f == 'N': E3(..., p, ...) += alpha * sum_q R(..., q, ...) * F(q, p)
+//   trans_f == 'T': E3(..., p, ...) += alpha * sum_q R(..., q, ...) * F(p, q)
+void apply_fock_mode_6(const double alpha, const double* R, const double* F, const size_t ldf,
+                       const char trans_f, const int mode, const size_t n, double* E3,
+                       const int inner_nth) {
+  size_t L = 1;
+  for (int d = 0; d < mode; ++d) L *= n;
+  size_t O = 1;
+  for (int d = mode + 1; d < 6; ++d) O *= n;
+  const size_t slice_stride = L * n;
+
+  if (L >= 64) {
+    const int ni = static_cast<int>(n), Li = static_cast<int>(L), ldfi = static_cast<int>(ldf);
+    const char tf_str[2] = {trans_f, '\0'};
+    for (size_t o = 0; o < O; ++o) {
+      dgemm_("N", tf_str, Li, ni, ni, alpha,
+             R + o * slice_stride, Li, F, ldfi, 1.0, E3 + o * slice_stride, Li);
+    }
+    return;
+  }
+
+  // Pack F_eff(q, p) = alpha * (trans_f == 'N' ? F(q, p) : F(p, q)) into contiguous n x n
+  vector<double> feff(n * n);
+  for (size_t p = 0; p < n; ++p)
+    for (size_t q = 0; q < n; ++q)
+      feff[q + n * p] = alpha * (trans_f == 'N' ? F[q + ldf * p] : F[p + ldf * q]);
+
+  const int par_nth = (inner_nth > 1 && O * slice_stride >= dshift_contract::ParallelThreshold) ? inner_nth : 1;
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(static) num_threads(par_nth) proc_bind(close) if (par_nth > 1)
+#endif
+  for (size_t o = 0; o < O; ++o) {
+    const double* ro = R + o * slice_stride;
+    double* eo = E3 + o * slice_stride;
+    for (size_t p = 0; p < n; ++p) {
+      const double* fp = feff.data() + p * n;
+      double* ep = eo + p * L;
+      for (size_t q = 0; q < n; ++q) {
+        const double fq = fp[q];
+        const double* rq = ro + q * L;
+        for (size_t l = 0; l < L; ++l)
+          ep[l] += fq * rq[l];
+      }
+    }
+  }
+}
+
+void contract_arst_stage3(
+    const size_t n, const double* R,
+    const RDM<1>* rdm1, const RDM<2>* rdm2, const RDM<3>* rdm3, const RDM<4>* rdm4,
+    const Matrix& fockact, const bool contract_rdm4, const bool use_ci,
+    double* dshift_act, const size_t ldd,
+    double* e2_ptr, double* e3_ptr, double* e4_ptr,
+    const int inner_nth) {
+  (void)rdm1;
+  if (n == 0) return;
+  const size_t n2 = n * n, n3 = n2 * n, n4 = n2 * n2, n6 = n4 * n2;
+  const int ni = static_cast<int>(n), n2i = static_cast<int>(n2);
+
+  // (1) e4 += 2 * R
+  blas::ax_plus_y_n(2.0, R, n6, e4_ptr);
+
+  // (2) dshift += R * rdm4 (when direct4 is off)
+  vector<double> tmp_n2(n2, 0.0);
+  if (contract_rdm4 && rdm4) {
+    dgemv_("T", static_cast<int>(n6), n2i, 1.0, rdm4->data(), static_cast<int>(n6), R, 1, 0.0, tmp_n2.data(), 1);
+    for (size_t j4 = 0; j4 < n; ++j4)
+      for (size_t j3 = 0; j3 < n; ++j3)
+        dshift_act[j3 + ldd * j4] += tmp_n2[j3 + n * j4];
+  }
+
+  // (3) Two 6-index mode contractions with rdm3
+  contract_6_mode(1.0, R, rdm3->data(), 2, n, dshift_act, ldd, /*trans_c=*/true, inner_nth);
+  contract_6_mode(1.0, R, rdm3->data(), 1, n, dshift_act, ldd, /*trans_c=*/false, inner_nth);
+
+  // (4) dshift(b, c) += R(a, b, c, d, e, f) * rdm2(a, d, e, f)
+  std::fill(tmp_n2.begin(), tmp_n2.end(), 0.0);
+  const double* d2 = rdm2->data();
+  for (size_t o = 0; o < n3; ++o) {
+    const double* rs = R + n3 * o;
+    const double* d2o = d2 + n * o;
+    for (size_t bc = 0; bc < n2; ++bc) {
+      const double* rcol = rs + n * bc;
+      double s = 0.0;
+      for (size_t a = 0; a < n; ++a) s += rcol[a] * d2o[a];
+      tmp_n2[bc] += s;
+    }
+  }
+  for (size_t c = 0; c < n; ++c)
+    for (size_t b = 0; b < n; ++b)
+      dshift_act[b + ldd * c] += tmp_n2[b + n * c];
+
+  // (5) Partial trace T_bc(a, d, e, f) = sum_x R(a, x, x, d, e, f)
+  vector<double> T_bc(n4, 0.0);
+  for (size_t o = 0; o < n3; ++o) {
+    const double* rs = R + n3 * o;
+    double* dst = T_bc.data() + n * o;
+    for (size_t x = 0; x < n; ++x) {
+      const double* rx = rs + n * (x + n * x);
+      for (size_t a = 0; a < n; ++a)
+        dst[a] += rx[a];
+    }
+  }
+  std::fill(tmp_n2.begin(), tmp_n2.end(), 0.0);
+  dgemv_("N", n2i, static_cast<int>(n4), 1.0, rdm3->data(), n2i, T_bc.data(), 1, 0.0, tmp_n2.data(), 1);
+  for (size_t j4 = 0; j4 < n; ++j4)
+    for (size_t j3 = 0; j3 < n; ++j3)
+      dshift_act[j3 + ldd * j4] += tmp_n2[j3 + n * j4];
+
+  if (use_ci) {
+    const double* fptr = fockact.data();
+    const size_t ldf = fockact.ndim();
+    vector<double> f_flat(n2);
+    for (size_t c = 0; c < n; ++c)
+      for (size_t b = 0; b < n; ++b)
+        f_flat[b + n * c] = fptr[b + ldf * c];
+
+    apply_fock_mode_6(2.0, R, fptr, ldf, 'T', 2, n, e3_ptr, inner_nth);
+    apply_fock_mode_6(2.0, R, fptr, ldf, 'N', 1, n, e3_ptr, inner_nth);
+
+    // e2(a, d, e, f) += 2 * sum_{b,c} R(a, b, c, d, e, f) * fock(b, c)
+    for (size_t o = 0; o < n3; ++o) {
+      const double* rs = R + n3 * o;
+      double* dst = e2_ptr + n * o;
+      for (size_t bc = 0; bc < n2; ++bc) {
+        const double fv = 2.0 * f_flat[bc];
+        const double* rcol = rs + n * bc;
+        for (size_t a = 0; a < n; ++a) dst[a] += fv * rcol[a];
+      }
+    }
+
+    // e3(j3, j4, a, d, e, f) += 2 * T_bc(a, d, e, f) * fock(j3, j4)
+    const int par_nth = (inner_nth > 1 && n6 >= dshift_contract::ParallelThreshold) ? inner_nth : 1;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(par_nth) proc_bind(close) if (par_nth > 1)
+#endif
+    for (size_t o = 0; o < n4; ++o) {
+      const double tv = 2.0 * T_bc[o];
+      double* dst = e3_ptr + n2 * o;
+      for (size_t k = 0; k < n2; ++k)
+        dst[k] += tv * f_flat[k];
+    }
+  }
+  (void)ni;
+}
+
+void contract_rist_stage3(
+    const size_t n, const double* R,
+    const RDM<1>* rdm1, const RDM<2>* rdm2, const RDM<3>* rdm3, const RDM<4>* rdm4,
+    const Matrix& fockact, const bool contract_rdm4, const bool use_ci,
+    double* dshift_act, const size_t ldd,
+    double* e1_ptr, double* e2_ptr, double* e3_ptr, double* e4_ptr,
+    const int inner_nth) {
+  if (n == 0) return;
+  const size_t n2 = n * n, n3 = n2 * n, n4 = n2 * n2, n5 = n4 * n, n6 = n4 * n2;
+  const int ni = static_cast<int>(n), n2i = static_cast<int>(n2), n3i = static_cast<int>(n3);
+  const int lddi = static_cast<int>(ldd);
+
+  // (1) e4 -= 2 * R
+  blas::ax_plus_y_n(-2.0, R, n6, e4_ptr);
+
+  // (2) Single-pass partial traces of R(a, b, c, d, e, f)
+  vector<double> T_de(n4, 0.0), T_cd(n4, 0.0), T_be(n4, 0.0), T_bc(n4, 0.0);
+  for (size_t f = 0; f < n; ++f) {
+    const double* Rf = R + n5 * f;
+    // T_de(a, b, c, f) = sum_x R(a, b, c, x, x, f)
+    double* tde_f = T_de.data() + n3 * f;
+    for (size_t x = 0; x < n; ++x) {
+      const double* src = Rf + n3 * (x + n * x);
+      for (size_t k = 0; k < n3; ++k) tde_f[k] += src[k];
+    }
+    // T_cd(a, b, e, f) = sum_x R(a, b, x, x, e, f)
+    double* tcd_f = T_cd.data() + n3 * f;
+    for (size_t e = 0; e < n; ++e) {
+      double* dst = tcd_f + n2 * e;
+      for (size_t x = 0; x < n; ++x) {
+        const double* src = Rf + n2 * (x + n * (x + n * e));
+        for (size_t k = 0; k < n2; ++k) dst[k] += src[k];
+      }
+    }
+    // T_be(a, c, d, f) = sum_x R(a, x, c, d, x, f)
+    double* tbe_f = T_be.data() + n3 * f;
+    for (size_t x = 0; x < n; ++x) {
+      const double* Rxe = Rf + n4 * x + n * x;
+      for (size_t d = 0; d < n; ++d) {
+        for (size_t c = 0; c < n; ++c) {
+          const double* src = Rxe + n2 * (c + n * d);
+          double* dst = tbe_f + n * (c + n * d);
+          for (size_t a = 0; a < n; ++a) dst[a] += src[a];
+        }
+      }
+    }
+    // T_bc(a, d, e, f) = sum_x R(a, x, x, d, e, f)
+    double* tbc_f = T_bc.data() + n3 * f;
+    for (size_t e = 0; e < n; ++e) {
+      for (size_t d = 0; d < n; ++d) {
+        double* dst = tbc_f + n * (d + n * e);
+        const double* Rde = Rf + n3 * (d + n * e);
+        for (size_t x = 0; x < n; ++x) {
+          const double* src = Rde + n * (x + n * x);
+          for (size_t a = 0; a < n; ++a) dst[a] += src[a];
+        }
+      }
+    }
+  }
+
+  vector<double> S1(n4), S2(n2, 0.0);
+  for (size_t i = 0; i < n4; ++i)
+    S1[i] = -T_de[i] + 2.0 * T_cd[i] - T_bc[i];
+  for (size_t f = 0; f < n; ++f) {
+    for (size_t x = 0; x < n; ++x) {
+      const double* tcd_x = T_cd.data() + n * (x + n * (x + n * f));
+      const double* tbc_x = T_bc.data() + n * (x + n * (x + n * f));
+      double* s2_f = S2.data() + n * f;
+      for (size_t a = 0; a < n; ++a)
+        s2_f[a] += 2.0 * tcd_x[a] - tbc_x[a];
+    }
+  }
+
+  vector<double> tmp_34(n2, 0.0);
+
+  // (3) dshift -= R * rdm4 (when direct4 is off)
+  if (contract_rdm4 && rdm4) {
+    dgemv_("T", static_cast<int>(n6), n2i, -1.0, rdm4->data(), static_cast<int>(n6), R, 1, 1.0, tmp_34.data(), 1);
+  }
+
+  // (4) Four 6-index mode contractions R * rdm3
+  const double* d3 = rdm3->data();
+  contract_6_mode(-1.0, R, d3, 4, n, dshift_act, ldd, /*trans_c=*/true, inner_nth);
+  contract_6_mode(-1.0, R, d3, 2, n, dshift_act, ldd, /*trans_c=*/true, inner_nth);
+  contract_6_mode(-1.0, R, d3, 3, n, dshift_act, ldd, /*trans_c=*/false, inner_nth);
+  contract_6_mode(-1.0, R, d3, 1, n, dshift_act, ldd, /*trans_c=*/false, inner_nth);
+
+  // (5) Trace * rdm3: S1(p,q,r,f) * rdm3(p,q, j3,j4, r,f) + (-T_be(a,c,d,f)) * rdm3(j3,j4, c,d, a,f)
+  for (size_t rf = 0; rf < n2; ++rf) {
+    dgemv_("T", n2i, n2i, 1.0, d3 + n4 * rf, n2i, S1.data() + n2 * rf, 1, 1.0, tmp_34.data(), 1);
+  }
+  vector<double> tmp_cda(n3);
+  for (size_t f = 0; f < n; ++f) {
+    const double* tbe_f = T_be.data() + n3 * f;
+    for (size_t a = 0; a < n; ++a)
+      for (size_t d = 0; d < n; ++d)
+        for (size_t c = 0; c < n; ++c)
+          tmp_cda[c + n * (d + n * a)] = tbe_f[a + n * (c + n * d)];
+    dgemv_("N", n2i, n3i, -1.0, d3 + n5 * f, n2i, tmp_cda.data(), 1, 1.0, tmp_34.data(), 1);
+  }
+
+  // (6) S2(a, f) * rdm2(j3, j4, a, f)
+  const double* d2 = rdm2->data();
+  dgemv_("N", n2i, n2i, 1.0, d2, n2i, S2.data(), 1, 1.0, tmp_34.data(), 1);
+
+  for (size_t j4 = 0; j4 < n; ++j4)
+    for (size_t j3 = 0; j3 < n; ++j3)
+      dshift_act[j3 + ldd * j4] += tmp_34[j3 + n * j4];
+
+  // (7) S1 * rdm2 (two groups) and T_be * rdm2 (two terms)
+  for (size_t f = 0; f < n; ++f) {
+    // dshift(j3, r) += sum_{pq} rdm2(p,q,j3,f) * S1(p,q,r,f)
+    dgemm_("T", "N", ni, ni, n2i, 1.0, d2 + n3 * f, n2i, S1.data() + n3 * f, n2i, 1.0, dshift_act, lddi);
+    // dshift(q, j4) += sum_{p,r} S1(p,q,r,f) * rdm2(p,j4,r,f)
+    for (size_t r = 0; r < n; ++r) {
+      const double* s1_rf = S1.data() + n2 * (r + n * f);
+      const double* d2_rf = d2 + n2 * (r + n * f);
+      for (size_t j4 = 0; j4 < n; ++j4) {
+        const double* d2c = d2_rf + n * j4;
+        for (size_t q = 0; q < n; ++q) {
+          const double* s1c = s1_rf + n * q;
+          double s = 0.0;
+          for (size_t p = 0; p < n; ++p) s += s1c[p] * d2c[p];
+          dshift_act[q + ldd * j4] += s;
+        }
+      }
+    }
+    // T_be * rdm2:
+    //   dshift(j3, c) -= sum_{a,d} T_be(a,c,d,f) * rdm2(j3,d,a,f)
+    //   dshift(d, j4) -= sum_{a,c} T_be(a,c,d,f) * rdm2(c,j4,a,f)
+    const double* tbe_f = T_be.data() + n3 * f;
+    const double* d2_f = d2 + n3 * f;
+    for (size_t a = 0; a < n; ++a) {
+      const double* d2_af = d2_f + n2 * a;
+      for (size_t d = 0; d < n; ++d) {
+        for (size_t c = 0; c < n; ++c) {
+          const double tv = tbe_f[a + n * (c + n * d)];
+          for (size_t j3 = 0; j3 < n; ++j3)
+            dshift_act[j3 + ldd * c] -= tv * d2_af[j3 + n * d];
+          for (size_t j4 = 0; j4 < n; ++j4)
+            dshift_act[d + ldd * j4] -= tv * d2_af[c + n * j4];
+        }
+      }
+    }
+  }
+
+  // (8) Four full R * rdm2 terms
+  {
+    // 2655: dshift(d, e) -= R(a,b,c, d,e, f) * rdm2(a,b,c, f)
+    vector<double> tmp_de(n2, 0.0);
+    for (size_t f = 0; f < n; ++f)
+      dgemv_("T", n3i, n2i, -1.0, R + n5 * f, n3i, d2 + n3 * f, 1, 1.0, tmp_de.data(), 1);
+    for (size_t e = 0; e < n; ++e)
+      for (size_t d = 0; d < n; ++d)
+        dshift_act[d + ldd * e] += tmp_de[d + n * e];
+
+    // 2656: dshift(d, c) += 2 * R(a,b, c,d, e,f) * rdm2(a,b, e,f)
+    vector<double> tmp_cd(n2, 0.0);
+    for (size_t ef = 0; ef < n2; ++ef)
+      dgemv_("T", n2i, n2i, 2.0, R + n4 * ef, n2i, d2 + n2 * ef, 1, 1.0, tmp_cd.data(), 1);
+    for (size_t c = 0; c < n; ++c)
+      for (size_t d = 0; d < n; ++d)
+        dshift_act[d + ldd * c] += tmp_cd[c + n * d];
+
+    // 2666: dshift(b, e) -= R(a,b,c,d,e,f) * rdm2(c,d,a,f)
+    vector<double> d2_acdf(n4);
+    for (size_t f = 0; f < n; ++f)
+      for (size_t d = 0; d < n; ++d)
+        for (size_t c = 0; c < n; ++c)
+          for (size_t a = 0; a < n; ++a)
+            d2_acdf[a + n * (c + n * (d + n * f))] = d2[c + n * (d + n * (a + n * f))];
+    vector<double> tmp_be(n2, 0.0);
+    for (size_t f = 0; f < n; ++f) {
+      const double* d2f_p = d2_acdf.data() + n3 * f;
+      for (size_t e = 0; e < n; ++e) {
+        double* dst_e = tmp_be.data() + n * e;
+        const double* Rfe = R + n4 * (e + n * f);
+        for (size_t d = 0; d < n; ++d) {
+          for (size_t c = 0; c < n; ++c) {
+            const double* dv = d2f_p + n * (c + n * d);
+            const double* R_slice = Rfe + n2 * (c + n * d);
+            for (size_t b = 0; b < n; ++b) {
+              const double* rb = R_slice + n * b;
+              double s = 0.0;
+              for (size_t a = 0; a < n; ++a) s += rb[a] * dv[a];
+              dst_e[b] -= s;
+            }
+          }
+        }
+      }
+    }
+    for (size_t e = 0; e < n; ++e)
+      for (size_t b = 0; b < n; ++b)
+        dshift_act[b + ldd * e] += tmp_be[b + n * e];
+
+    // 2667: dshift(b, c) -= R(a,b,c, d,e,f) * rdm2(a, d,e,f)
+    vector<double> tmp_bc(n2, 0.0);
+    for (size_t o = 0; o < n3; ++o) {
+      const double* rs = R + n3 * o;
+      const double* d2o = d2 + n * o;
+      for (size_t bc = 0; bc < n2; ++bc) {
+        const double* rcol = rs + n * bc;
+        double s = 0.0;
+        for (size_t a = 0; a < n; ++a) s += rcol[a] * d2o[a];
+        tmp_bc[bc] -= s;
+      }
+    }
+    for (size_t c = 0; c < n; ++c)
+      for (size_t b = 0; b < n; ++b)
+        dshift_act[b + ldd * c] += tmp_bc[b + n * c];
+  }
+
+  // (9) Four rdm1 terms: S1 * rdm1 + 2 * T_be * rdm1
+  const double* d1 = rdm1->data();
+  for (size_t f = 0; f < n; ++f) {
+    const double* d1_f = d1 + n * f;
+    const double* s1_f = S1.data() + n3 * f;
+    const double* tbe_f = T_be.data() + n3 * f;
+    for (size_t r = 0; r < n; ++r) {
+      for (size_t q = 0; q < n; ++q) {
+        const double* s1_qr = s1_f + n * (q + n * r);
+        const double* tbe_qr = tbe_f + n * (q + n * r);
+        double s_s1 = 0.0, s_be = 0.0;
+        for (size_t a = 0; a < n; ++a) {
+          s_s1 += s1_qr[a] * d1_f[a];
+          s_be += tbe_qr[a] * d1_f[a];
+        }
+        dshift_act[q + ldd * r] += s_s1;
+        dshift_act[r + ldd * q] += 2.0 * s_be;
+      }
+    }
+  }
+
+  if (!use_ci) return;
+
+  // (10) CI-derivative fockact_ terms (26 terms -> e3, e2, e1)
+  const double* fptr = fockact.data();
+  const size_t ldf = fockact.ndim();
+  const int ldfi = static_cast<int>(ldf);
+  vector<double> f_flat(n2), f_trans_flat(n2);
+  for (size_t c = 0; c < n; ++c) {
+    for (size_t b = 0; b < n; ++b) {
+      f_flat[b + n * c] = fptr[b + ldf * c];
+      f_trans_flat[c + n * b] = fptr[b + ldf * c];
+    }
+  }
+
+  // Four full R * fock -> e3
+  apply_fock_mode_6(-2.0, R, fptr, ldf, 'T', 4, n, e3_ptr, inner_nth);
+  apply_fock_mode_6(-2.0, R, fptr, ldf, 'T', 2, n, e3_ptr, inner_nth);
+  apply_fock_mode_6(-2.0, R, fptr, ldf, 'N', 3, n, e3_ptr, inner_nth);
+  apply_fock_mode_6(-2.0, R, fptr, ldf, 'N', 1, n, e3_ptr, inner_nth);
+
+  // Trace * fock -> e3:
+  //   e3(p, q, j3, j4, r, f) += 2 * S1(p, q, r, f) * fock(j3, j4)
+  //   e3(j3, j4, c, d, a, f) -= 2 * T_be(a, c, d, f) * fock(j3, j4)
+  const int par_nth = (inner_nth > 1 && n6 >= dshift_contract::ParallelThreshold) ? inner_nth : 1;
+#ifdef _OPENMP
+  #pragma omp parallel num_threads(par_nth) proc_bind(close) if (par_nth > 1)
+#endif
+  {
+#ifdef _OPENMP
+    #pragma omp for schedule(static)
+#endif
+    for (size_t rf = 0; rf < n2; ++rf) {
+      const double* s1_rf = S1.data() + n2 * rf;
+      double* e3_rf = e3_ptr + n4 * rf;
+      for (size_t j34 = 0; j34 < n2; ++j34) {
+        const double fv = 2.0 * f_flat[j34];
+        double* dst = e3_rf + n2 * j34;
+        for (size_t pq = 0; pq < n2; ++pq)
+          dst[pq] += fv * s1_rf[pq];
+      }
+    }
+#ifdef _OPENMP
+    #pragma omp for collapse(2) schedule(static)
+#endif
+    for (size_t f = 0; f < n; ++f) {
+      for (size_t a = 0; a < n; ++a) {
+        const double* tbe_f = T_be.data() + n3 * f;
+        double* e3_af = e3_ptr + n4 * (a + n * f);
+        for (size_t d = 0; d < n; ++d) {
+          for (size_t c = 0; c < n; ++c) {
+            const double tv = -2.0 * tbe_f[a + n * (c + n * d)];
+            double* dst = e3_af + n2 * (c + n * d);
+            for (size_t j34 = 0; j34 < n2; ++j34)
+              dst[j34] += tv * f_flat[j34];
+          }
+        }
+      }
+    }
+  }
+
+  // Trace * fock -> e2:
+  for (size_t f = 0; f < n; ++f) {
+    // e2(p, q, j3, f) += 2 * sum_r S1(p, q, r, f) * fock(j3, r)
+    dgemm_("N", "T", n2i, ni, ni, 2.0, S1.data() + n3 * f, n2i, fptr, ldfi, 1.0, e2_ptr + n3 * f, n2i);
+    // e2(p, j4, r, f) += 2 * sum_q S1(p, q, r, f) * fock(q, j4)
+    for (size_t r = 0; r < n; ++r) {
+      const double* s1_rf = S1.data() + n2 * (r + n * f);
+      double* e2_rf = e2_ptr + n2 * (r + n * f);
+      for (size_t j4 = 0; j4 < n; ++j4) {
+        double* dst = e2_rf + n * j4;
+        for (size_t q = 0; q < n; ++q) {
+          const double fv = 2.0 * fptr[q + ldf * j4];
+          const double* s1q = s1_rf + n * q;
+          for (size_t p = 0; p < n; ++p) dst[p] += fv * s1q[p];
+        }
+      }
+    }
+    // T_be * fock -> e2 (2684 & 2685)
+    const double* tbe_f = T_be.data() + n3 * f;
+    double* e2_f = e2_ptr + n3 * f;
+    for (size_t a = 0; a < n; ++a) {
+      double* e2_af = e2_f + n2 * a;
+      for (size_t d = 0; d < n; ++d) {
+        for (size_t c = 0; c < n; ++c) {
+          const double tv = -2.0 * tbe_f[a + n * (c + n * d)];
+          for (size_t j3 = 0; j3 < n; ++j3)
+            e2_af[j3 + n * d] += tv * fptr[j3 + ldf * c];
+          for (size_t j4 = 0; j4 < n; ++j4)
+            e2_af[c + n * j4] += tv * fptr[d + ldf * j4];
+        }
+      }
+    }
+  }
+  // S2 * fock -> e2 (2698 + 2699)
+  for (size_t af = 0; af < n2; ++af) {
+    const double sv = 2.0 * S2[af];
+    double* dst = e2_ptr + n2 * af;
+    for (size_t j34 = 0; j34 < n2; ++j34)
+      dst[j34] += sv * f_flat[j34];
+  }
+
+  // Four full R * fock -> e2 (2681, 2682, 2692, 2693)
+  for (size_t f = 0; f < n; ++f) {
+    // 2681: e2(a, b, c, f) -= 2 * sum_{d,e} R(a,b,c, d,e, f) * fock(d, e)
+    dgemv_("N", n3i, n2i, -2.0, R + n5 * f, n3i, f_flat.data(), 1, 1.0, e2_ptr + n3 * f, 1);
+    // 2682: e2(a, b, e, f) += 4 * sum_{c,d} R(a,b, c,d, e,f) * fock(d, c)
+    for (size_t e = 0; e < n; ++e)
+      dgemv_("N", n2i, n2i, 4.0, R + n4 * (e + n * f), n2i, f_trans_flat.data(), 1, 1.0, e2_ptr + n2 * (e + n * f), 1);
+  }
+  // 2692: e2(c, d, a, f) -= 2 * sum_{e,b} R(a, b, c, d, e, f) * fock(b, e)
+  for (size_t f = 0; f < n; ++f) {
+    double* e2_f = e2_ptr + n3 * f;
+    for (size_t e = 0; e < n; ++e) {
+      const double* fe = fptr + ldf * e;
+      const double* Rfe = R + n4 * (e + n * f);
+      for (size_t d = 0; d < n; ++d) {
+        for (size_t c = 0; c < n; ++c) {
+          const double* R_slice = Rfe + n2 * (c + n * d);
+          for (size_t b = 0; b < n; ++b) {
+            const double fv = -2.0 * fe[b];
+            const double* rb = R_slice + n * b;
+            for (size_t a = 0; a < n; ++a)
+              e2_f[c + n * (d + n * a)] += fv * rb[a];
+          }
+        }
+      }
+    }
+  }
+  // 2693: e2(a, d, e, f) -= 2 * sum_{b,c} R(a, b, c, d, e, f) * fock(b, c)
+  for (size_t o = 0; o < n3; ++o) {
+    const double* rs = R + n3 * o;
+    double* dst = e2_ptr + n * o;
+    for (size_t bc = 0; bc < n2; ++bc) {
+      const double fv = -2.0 * f_flat[bc];
+      const double* rcol = rs + n * bc;
+      for (size_t a = 0; a < n; ++a) dst[a] += fv * rcol[a];
+    }
+  }
+
+  // Four e1 terms (2686, 2690, 2695, 2697)
+  for (size_t f = 0; f < n; ++f) {
+    double* e1_f = e1_ptr + n * f;
+    const double* s1_f = S1.data() + n3 * f;
+    const double* tbe_f = T_be.data() + n3 * f;
+    for (size_t r = 0; r < n; ++r) {
+      for (size_t q = 0; q < n; ++q) {
+        const double fv1 = 2.0 * fptr[q + ldf * r];
+        const double fv2 = 4.0 * fptr[r + ldf * q];
+        const double* s1_qr = s1_f + n * (q + n * r);
+        const double* tbe_qr = tbe_f + n * (q + n * r);
+        for (size_t a = 0; a < n; ++a)
+          e1_f[a] += fv1 * s1_qr[a] + fv2 * tbe_qr[a];
+      }
+    }
   }
 }
 }
@@ -749,26 +1918,60 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
       (auto_rt::pt2_denom_mode() >= 2) && info_->sssr() && info_->shift_imag() && info_->shift() != 0.0 && mpi__->size() == 1;
   shared_ptr<const CASPT2::DenominatorView> dview = use_dview ? t_orthogonal_->denom_view() : nullptr;
   const bool use_fast_dshift = !legacy && mpi__->size() == 1 && (dshift_fast_enabled() || use_dview);
-  const bool state_par_dshift = (opt_cfg.state_parallel != "off") && info_->sssr() && !legacy
-      && mpi__ && mpi__->world_size() == 1 && nstates > 1;
-  if (use_fast_dshift && !use_dview && state_par_dshift)
-    t_orthogonal_->ensure_denom_materialized();
 
-  auto run_stage1_par = [&](auto&& fn) {
+  bool dshift_windows_local = true;
+  for (int st = 0; st < nstates && dshift_windows_local; ++st) {
+    if (!::bagel::smith_opt::multitensor_windows_are_local(t_orthogonal_->data(st)) ||
+        !::bagel::smith_opt::multitensor_windows_are_local(l_orthogonal_->data(st)))
+      dshift_windows_local = false;
+  }
+  if (dshift_windows_local) {
+    if (!::bagel::smith_opt::tensor_map_windows_are_local(rdm1all_) ||
+        !::bagel::smith_opt::tensor_map_windows_are_local(rdm2all_) ||
+        !::bagel::smith_opt::tensor_map_windows_are_local(rdm3all_) ||
+        (!direct4_weights && !::bagel::smith_opt::tensor_map_windows_are_local(rdm4all_)))
+      dshift_windows_local = false;
+  }
+  const bool want_state_par =
+      ::bagel::smith_opt::can_parallel_smith_states(opt_cfg, dshift_windows_local, nstates) &&
+      info_->sssr() && !legacy;
+  if (use_fast_dshift && !use_dview && want_state_par) {
+    t_orthogonal_->ensure_denom_materialized();
+    for (int st = 0; st < nstates && dshift_windows_local; ++st) {
+      if (!::bagel::smith_opt::multitensor_windows_are_local(t_orthogonal_->denom(st)))
+        dshift_windows_local = false;
+    }
+  }
+  const bool state_par_dshift =
+      ::bagel::smith_opt::can_parallel_smith_states(opt_cfg, dshift_windows_local, nstates) &&
+      info_->sssr() && !legacy;
+
+  auto make_phi_vec = [&](const int ext, const int st) -> vector<double> {
+    const size_t sz = t_orthogonal_->shalf(ext, st).ndim();
+    vector<double> out(sz);
+    for (size_t j = 0; j < sz; ++j)
+      out[j] = t_orthogonal_->phi(ext, st, j);
+    return out;
+  };
+
+  auto run_stage1_par = [&](const size_t extra_worker_bytes, auto&& fn) {
     if (state_par_dshift) {
       const int total_p = ::bagel::thread_budget::total_threads();
       const size_t nmo = dshift->ndim();
-      const size_t wbytes = nmo * nmo * sizeof(double) + 16ull * 1024ull * 1024ull;
+      const size_t wbytes = nmo * nmo * sizeof(double) + extra_worker_bytes + 8ull * 1024ull * 1024ull;
+      const size_t extra_reserved = static_cast<size_t>(nstates) * nmo * nmo * sizeof(double);
+      const size_t budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+          opt_cfg, ::bagel::smith_opt::StateMemoryPhase::DShift, wbytes, extra_reserved);
       const auto sched = ::bagel::thread_budget::choose_state_schedule(
-          static_cast<int>(nstates), total_p, wbytes,
-          opt_cfg.state_memory_mb * 1024ull * 1024ull,
+          static_cast<int>(nstates), total_p, wbytes, budget_bytes,
           opt_cfg.state_teams, opt_cfg.state_inner_threads);
       if (sched.outer_teams > 1) {
         vector<Matrix> loc_dshift;
         loc_dshift.reserve(nstates);
-        for (size_t s = 0; s != nstates; ++s)
+        for (int s = 0; s < nstates; ++s)
           loc_dshift.emplace_back(nmo, nmo, true);
         ::bagel::thread_budget::ScopedNestedBudget nested(sched.outer_teams, sched.inner_threads);
+        ::bagel::thread_budget::ParallelExceptionSlot exc;
 #ifdef _OPENMP
         #pragma omp parallel num_threads(sched.outer_teams) proc_bind(spread)
 #endif
@@ -777,10 +1980,13 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
 #ifdef _OPENMP
           #pragma omp for schedule(dynamic, 1)
 #endif
-          for (int istate = 0; istate < static_cast<int>(nstates); ++istate)
-            fn(istate, loc_dshift[istate]);
+          for (int istate = 0; istate < static_cast<int>(nstates); ++istate) {
+            if (exc.has_exception()) continue;
+            exc.run([&]() { fn(istate, loc_dshift[istate]); });
+          }
         }
-        for (size_t s = 0; s != nstates; ++s)
+        exc.rethrow_if_any();
+        for (int s = 0; s < nstates; ++s)
           *dshift += loc_dshift[s];
         return;
       }
@@ -790,40 +1996,114 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
   };
 
   for (int iext = Excitations::arbs; iext != Excitations::total; ++iext) {
+    const bool fused_simple1 = use_fast_dshift && info_->sssr() && !legacy && mpi__->size() == 1 &&
+        !opt_cfg.dshift_disable_trace && (iext == Excitations::arst || iext == Excitations::rist);
+
     auto smallzall = make_shared<Vec<Matrix>>();
     auto largexall = make_shared<Vec<Matrix>>();
     auto largeyall = make_shared<Vec<Matrix>>();
     auto largeqall = make_shared<Vec<Matrix>>();
 
-    for (int istate = 0; istate != nstates; ++istate) {
-      if (!info_->sssr() && istate != 0) continue;        // if ms-mr, only one needed
-      const size_t interm_size = (iext != Excitations::aibj) ? t_orthogonal_->shalf(iext, istate).ndim() : 1;
-      auto temp = make_shared<Matrix>(interm_size, interm_size, mpi__->world_size() == 1);
-      smallzall->emplace(istate, temp->copy());
-      largexall->emplace(istate, temp->copy());
-      largeyall->emplace(istate, temp->copy());
-      largeqall->emplace(istate, temp->copy());
+    if (iext != Excitations::aibj && !fused_simple1) {
+      for (int istate = 0; istate != nstates; ++istate) {
+        if (!info_->sssr() && istate != 0) continue;        // if ms-mr, only one needed
+        const size_t interm_size = t_orthogonal_->shalf(iext, istate).ndim();
+        const bool local_mat = (mpi__->world_size() == 1);
+        smallzall->emplace(istate, make_shared<Matrix>(interm_size, interm_size, local_mat));
+        if (use_fast_dshift) {
+          if (use_ci)
+            largeqall->emplace(istate, make_shared<Matrix>(interm_size, interm_size, local_mat));
+        } else {
+          largexall->emplace(istate, make_shared<Matrix>(interm_size, interm_size, local_mat));
+          largeyall->emplace(istate, make_shared<Matrix>(interm_size, interm_size, local_mat));
+          largeqall->emplace(istate, make_shared<Matrix>(interm_size, interm_size, local_mat));
+        }
+      }
     }
+
+    auto finalize_sector_zw = [&](const int ext) {
+      if (use_fast_dshift) {
+        for (int istate = 0; istate != nstates; ++istate) {
+          if (!info_->sssr() && istate != 0) continue;
+          shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
+          Matrix* largeq = use_ci ? (info_->sssr() ? largeqall->at(istate).get() : largeqall->at(0).get()) : nullptr;
+          const vector<double> phi_vec = make_phi_vec(ext, istate);
+          finalize_zw_inplace(*smallz, largeq, phi_vec.data());
+        }
+        return;
+      }
+      for (int istate = 0; istate != nstates; ++istate) {
+        if (!info_->sssr() && istate != 0) continue;
+        smallzall->at(istate)->allreduce();
+        largeyall->at(istate)->allreduce();
+        largeqall->at(istate)->allreduce();
+
+        shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
+        shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(istate) : largexall->at(0);
+        shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
+
+        const size_t interm_size = t_orthogonal_->shalf(ext, istate).ndim();
+
+        for (size_t j0o = 0; j0o != interm_size; ++j0o) {
+          for (size_t j1o = 0; j1o != interm_size; ++j1o) {
+            if (j1o == j0o) continue;
+            const double fdiff = t_orthogonal_->phi(ext, istate, j1o) - t_orthogonal_->phi(ext, istate, j0o);
+            smallz->element(j1o, j0o) = fabs(fdiff) > 1.0e-12 ? -0.5 * (largey->element(j1o, j0o) - largey->element(j0o, j1o)) / fdiff : 0.0;
+          }
+        }
+        for (size_t j0o = 0; j0o != interm_size; ++j0o) {
+          for (size_t j1o = 0; j1o != interm_size; ++j1o) {
+            largex->element(j1o, j0o) = 0.25 * (largey->element(j1o, j0o) + 2.0 * smallz->element(j1o, j0o) * t_orthogonal_->phi(ext, istate, j1o))
+                                      + 0.25 * (largey->element(j0o, j1o) + 2.0 * smallz->element(j0o, j1o) * t_orthogonal_->phi(ext, istate, j0o));
+          }
+        }
+      }
+    };
 
     switch (iext) {
       case Excitations::arbs:
+        if (use_fast_dshift && state_par_dshift) {
+          vector<const Tensor_<double>*> t_v(nstates), l_v(nstates), dp_v(nstates, nullptr);
+          vector<Matrix*> sz_v(nstates), lq_v(nstates, nullptr);
+          vector<vector<double>> phi_v(nstates);
+          size_t max_nint = 0;
+          for (int st = 0; st < nstates; ++st) {
+            t_v[st] = t_orthogonal_->data(st)->at(iext).get();
+            l_v[st] = l_orthogonal_->data(st)->at(iext).get();
+            if (!use_dview) dp_v[st] = t_orthogonal_->denom(st)->at(iext).get();
+            sz_v[st] = smallzall->at(st).get();
+            if (use_ci) lq_v[st] = largeqall->at(st).get();
+            phi_v[st] = make_phi_vec(iext, st);
+            max_nint = std::max(max_nint, phi_v[st].size());
+          }
+          run_stage1_par(4ull * max_nint * max_nint * sizeof(double), [&](int st, Matrix& dshift_out) {
+            const size_t dataindex = iext + static_cast<size_t>(st) * Excitations::total;
+            fast_dshift_simple2_alg(*t_v[st], *l_v[st], dp_v[st], dview.get(), st, iext,
+                                    t_orthogonal_->interm(dataindex), t_orthogonal_->virt(), t_orthogonal_->virt(),
+                                    -1.0, -1.0, ncore, shift2, phi_v[st].data(), use_ci,
+                                    dshift_out, *sz_v[st], lq_v[st], nimag[st]);
+          });
+        } else {
         for (int istate = 0; istate != nstates; ++istate) { // state of T
           const shared_ptr<Tensor_<double>> l = l_orthogonal_->data(istate)->at(iext);
           const shared_ptr<Tensor_<double>> t = t_orthogonal_->data(istate)->at(iext);
 
           const size_t dataindex = info_->sssr() ? iext + istate * Excitations::total : iext;
           shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
-          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(istate) : largeqall->at(0);
+          Matrix* largeq_ptr = (use_fast_dshift && !use_ci) ? nullptr : (info_->sssr() ? largeqall->at(istate).get() : largeqall->at(0).get());
 
           // smith_accel: amplitude-pair terms as dgemm over all intermediate tiles (pair block below kept for legacy mode)
           if (use_fast_dshift) {
             const Tensor_<double>* dp_raw = use_dview ? nullptr : t_orthogonal_->denom(istate)->at(iext).get();
-            fast_dshift_simple2(*t, *l, dp_raw, dview.get(), istate, iext,
-                                t_orthogonal_->interm(dataindex), t_orthogonal_->virt(), t_orthogonal_->virt(),
-                                -1.0, -1.0, ncore, shift2, *dshift, *smallz, *largey, *largeq, nimag[istate]);
+            const vector<double> phi_vec = make_phi_vec(iext, info_->sssr() ? istate : 0);
+            fast_dshift_simple2_alg(*t, *l, dp_raw, dview.get(), istate, iext,
+                                    t_orthogonal_->interm(dataindex), t_orthogonal_->virt(), t_orthogonal_->virt(),
+                                    -1.0, -1.0, ncore, shift2, phi_vec.data(), use_ci,
+                                    *dshift, *smallz, largeq_ptr, nimag[istate]);
             continue;
           }
+          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
+          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(istate) : largeqall->at(0);
           const shared_ptr<Tensor_<double>> d = t_orthogonal_->denom(istate)->at(iext);
           if (!legacy && mpi__->rank() == 0)
             dshift_contract::amplitude_pair_terms(*t, *l, *d, t_orthogonal_->interm(dataindex), shift2, *largey, *largeq, false, {t_orthogonal_->virt(), t_orthogonal_->virt()});
@@ -869,38 +2149,13 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 }
               }
         }
-        for (int istate = 0; istate != nstates; ++istate) {
-          if (!info_->sssr() && istate != 0) continue;
-          smallzall->at(istate)->allreduce();
-          largeyall->at(istate)->allreduce();
-          largeqall->at(istate)->allreduce();
-
-          shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
-          shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(istate) : largexall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
-
-          const size_t interm_size = t_orthogonal_->shalf(iext, istate).ndim();
-
-          for (size_t j0o = 0; j0o != interm_size; ++j0o) {
-            for (size_t j1o = 0; j1o != interm_size; ++j1o) {
-              if (j1o == j0o) continue;
-              const double fdiff = t_orthogonal_->phi(iext, istate, j1o) - t_orthogonal_->phi(iext, istate, j0o);
-              smallz->element(j1o, j0o) = fabs(fdiff) > 1.0e-12 ? -0.5 * (largey->element(j1o, j0o) - largey->element(j0o, j1o)) / fdiff : 0.0;
-            }
-          }
-          for (size_t j0o = 0; j0o != interm_size; ++j0o) {
-            for (size_t j1o = 0; j1o != interm_size; ++j1o) {
-              largex->element(j1o, j0o) = 0.25 * (largey->element(j1o, j0o) + 2.0 * smallz->element(j1o, j0o) * t_orthogonal_->phi(iext, istate, j1o))
-                                        + 0.25 * (largey->element(j0o, j1o) + 2.0 * smallz->element(j0o, j1o) * t_orthogonal_->phi(iext, istate, j0o));
-            }
-          }
         }
+        finalize_sector_zw(iext);
 
         for (size_t is = 0; is != nstates; ++is) {
           shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(is) : smallzall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(is) : largeyall->at(0);
-          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(is) : largeqall->at(0);
-          shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(is) : largexall->at(0);
+          shared_ptr<Matrix> largeq = (!use_fast_dshift || use_ci) ? (info_->sssr() ? largeqall->at(is) : largeqall->at(0)) : nullptr;
+          shared_ptr<Matrix> largex = !use_fast_dshift ? (info_->sssr() ? largexall->at(is) : largexall->at(0)) : nullptr;
           const size_t interm_size = t_orthogonal_->shalf(iext, is).ndim();
           for (size_t js = 0; js != nstates; ++js) {
             if (info_->sssr() && is != js) continue;
@@ -913,7 +2168,9 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
               MatView VmatI = t_orthogonal_->shalf(iext, is);
               MatView VmatJ = t_orthogonal_->shalf(iext, js);
               auto Qmat = make_shared<Matrix>((*smallz) % VmatI);
-              shared_ptr<Matrix> Pmat = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI) : nullptr;
+              shared_ptr<Matrix> Pmat = use_ci
+                  ? make_shared<Matrix>((use_fast_dshift ? (*largeq) : (-2.0 * (*largex) + (*largeq))) % VmatI)
+                  : nullptr;
               auto Rmat = make_shared<RDM<2>>(nact);
               // (2) form R_{tv,uw} = Q^U_{tv} V^{U}_{uw}
               if (legacy) {
@@ -974,25 +2231,52 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
         timer.tick_print("dshift arbs");
         break;
       case Excitations::arbi:
+        if (use_fast_dshift && state_par_dshift) {
+          vector<const Tensor_<double>*> t_v(nstates), l_v(nstates), dp_v(nstates, nullptr);
+          vector<Matrix*> sz_v(nstates), lq_v(nstates, nullptr);
+          vector<vector<double>> phi_v(nstates);
+          size_t max_nint = 0;
+          for (int st = 0; st < nstates; ++st) {
+            t_v[st] = t_orthogonal_->data(st)->at(iext).get();
+            l_v[st] = l_orthogonal_->data(st)->at(iext).get();
+            if (!use_dview) dp_v[st] = t_orthogonal_->denom(st)->at(iext).get();
+            sz_v[st] = smallzall->at(st).get();
+            if (use_ci) lq_v[st] = largeqall->at(st).get();
+            phi_v[st] = make_phi_vec(iext, st);
+            max_nint = std::max(max_nint, phi_v[st].size());
+          }
+          run_stage1_par(4ull * max_nint * max_nint * sizeof(double), [&](int st, Matrix& dshift_out) {
+            const size_t dataindex = iext + static_cast<size_t>(st) * Excitations::total;
+            fast_dshift_covar3_alg(*t_v[st], *l_v[st], dp_v[st], dview.get(), st, iext,
+                                   t_orthogonal_->interm(dataindex),
+                                   t_orthogonal_->virt(), t_orthogonal_->closed(), t_orthogonal_->virt(),
+                                   -1.0, +1.0, -1.0,
+                                   ncore, shift2, phi_v[st].data(), use_ci,
+                                   dshift_out, *sz_v[st], lq_v[st], nimag[st]);
+          });
+        } else {
         for (int istate = 0; istate != nstates; ++istate) { // state of T
           const shared_ptr<Tensor_<double>> l = l_orthogonal_->data(istate)->at(iext);
           const shared_ptr<Tensor_<double>> t = t_orthogonal_->data(istate)->at(iext);
 
           const size_t dataindex = info_->sssr() ? iext + istate * Excitations::total : iext;
           shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
-          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(istate) : largeqall->at(0);
+          Matrix* largeq_ptr = (use_fast_dshift && !use_ci) ? nullptr : (info_->sssr() ? largeqall->at(istate).get() : largeqall->at(0).get());
 
           // smith_accel: amplitude-pair terms as dgemm over all intermediate tiles (pair block below kept for legacy mode)
           if (use_fast_dshift) {
             const Tensor_<double>* dp_raw = use_dview ? nullptr : t_orthogonal_->denom(istate)->at(iext).get();
-            fast_dshift_covar3(*t, *l, dp_raw, dview.get(), istate, iext,
-                               t_orthogonal_->interm(dataindex),
-                               t_orthogonal_->virt(), t_orthogonal_->closed(), t_orthogonal_->virt(),
-                               -1.0, +1.0, -1.0,
-                               ncore, shift2, *dshift, *smallz, *largey, *largeq, nimag[istate]);
+            const vector<double> phi_vec = make_phi_vec(iext, info_->sssr() ? istate : 0);
+            fast_dshift_covar3_alg(*t, *l, dp_raw, dview.get(), istate, iext,
+                                   t_orthogonal_->interm(dataindex),
+                                   t_orthogonal_->virt(), t_orthogonal_->closed(), t_orthogonal_->virt(),
+                                   -1.0, +1.0, -1.0,
+                                   ncore, shift2, phi_vec.data(), use_ci,
+                                   *dshift, *smallz, largeq_ptr, nimag[istate]);
             continue;
           }
+          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
+          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(istate) : largeqall->at(0);
           const shared_ptr<Tensor_<double>> d = t_orthogonal_->denom(istate)->at(iext);
           if (!legacy && mpi__->rank() == 0)
             dshift_contract::amplitude_pair_terms(*t, *l, *d, t_orthogonal_->interm(dataindex), shift2, *largey, *largeq, true, {t_orthogonal_->virt(), t_orthogonal_->closed(), t_orthogonal_->virt()});
@@ -1053,37 +2337,12 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                   }
                 }
         }
-        for (int istate = 0; istate != nstates; ++istate) {
-          if (!info_->sssr() && istate != 0) continue;
-          smallzall->at(istate)->allreduce();
-          largeyall->at(istate)->allreduce();
-          largeqall->at(istate)->allreduce();
-
-          shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
-          shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(istate) : largexall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
-
-          const size_t interm_size = t_orthogonal_->shalf(iext, istate).ndim();
-
-          for (size_t j0o = 0; j0o != interm_size; ++j0o) {
-            for (size_t j1o = 0; j1o != interm_size; ++j1o) {
-              if (j1o == j0o) continue;
-              const double fdiff = t_orthogonal_->phi(iext, istate, j1o) - t_orthogonal_->phi(iext, istate, j0o);
-              smallz->element(j1o, j0o) = fabs(fdiff) > 1.0e-12 ? -0.5 * (largey->element(j1o, j0o) - largey->element(j0o, j1o)) / fdiff : 0.0;
-            }
-          }
-          for (size_t j0o = 0; j0o != interm_size; ++j0o) {
-            for (size_t j1o = 0; j1o != interm_size; ++j1o) {
-              largex->element(j1o, j0o) = 0.25 * (largey->element(j1o, j0o) + 2.0 * smallz->element(j1o, j0o) * t_orthogonal_->phi(iext, istate, j1o))
-                                        + 0.25 * (largey->element(j0o, j1o) + 2.0 * smallz->element(j0o, j1o) * t_orthogonal_->phi(iext, istate, j0o));
-            }
-          }
         }
+        finalize_sector_zw(iext);
         for (size_t is = 0; is != nstates; ++is) {
           shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(is) : smallzall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(is) : largeyall->at(0);
-          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(is) : largeqall->at(0);
-          shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(is) : largexall->at(0);
+          shared_ptr<Matrix> largeq = (!use_fast_dshift || use_ci) ? (info_->sssr() ? largeqall->at(is) : largeqall->at(0)) : nullptr;
+          shared_ptr<Matrix> largex = !use_fast_dshift ? (info_->sssr() ? largexall->at(is) : largexall->at(0)) : nullptr;
           const size_t interm_size = t_orthogonal_->shalf(iext, is).ndim();
           for (size_t js = 0; js != nstates; ++js) {
             if (info_->sssr() && is != js) continue;
@@ -1096,7 +2355,9 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
               MatView VmatI = t_orthogonal_->shalf(iext, is);
               MatView VmatJ = t_orthogonal_->shalf(iext, js);
               auto Qmat = make_shared<Matrix>((*smallz) % VmatI);
-              shared_ptr<Matrix> Pmat = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI) : nullptr;
+              shared_ptr<Matrix> Pmat = use_ci
+                  ? make_shared<Matrix>((use_fast_dshift ? (*largeq) : (-2.0 * (*largex) + (*largeq))) % VmatI)
+                  : nullptr;
               auto Rmat = make_shared<RDM<1>>(nact);
               // (2) form R_{tv,uw} = Q^U_{tv} V^{U}_{uw}
               if (legacy) {
@@ -1151,25 +2412,52 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
         timer.tick_print("dshift arbi");
         break;
       case Excitations::airj:
+        if (use_fast_dshift && state_par_dshift) {
+          vector<const Tensor_<double>*> t_v(nstates), l_v(nstates), dp_v(nstates, nullptr);
+          vector<Matrix*> sz_v(nstates), lq_v(nstates, nullptr);
+          vector<vector<double>> phi_v(nstates);
+          size_t max_nint = 0;
+          for (int st = 0; st < nstates; ++st) {
+            t_v[st] = t_orthogonal_->data(st)->at(iext).get();
+            l_v[st] = l_orthogonal_->data(st)->at(iext).get();
+            if (!use_dview) dp_v[st] = t_orthogonal_->denom(st)->at(iext).get();
+            sz_v[st] = smallzall->at(st).get();
+            if (use_ci) lq_v[st] = largeqall->at(st).get();
+            phi_v[st] = make_phi_vec(iext, st);
+            max_nint = std::max(max_nint, phi_v[st].size());
+          }
+          run_stage1_par(4ull * max_nint * max_nint * sizeof(double), [&](int st, Matrix& dshift_out) {
+            const size_t dataindex = iext + static_cast<size_t>(st) * Excitations::total;
+            fast_dshift_covar3_alg(*t_v[st], *l_v[st], dp_v[st], dview.get(), st, iext,
+                                   t_orthogonal_->interm(dataindex),
+                                   t_orthogonal_->closed(), t_orthogonal_->virt(), t_orthogonal_->closed(),
+                                   +1.0, -1.0, +1.0,
+                                   ncore, shift2, phi_v[st].data(), use_ci,
+                                   dshift_out, *sz_v[st], lq_v[st], nimag[st]);
+          });
+        } else {
         for (int istate = 0; istate != nstates; ++istate) { // state of T
           const shared_ptr<Tensor_<double>> l = l_orthogonal_->data(istate)->at(iext);
           const shared_ptr<Tensor_<double>> t = t_orthogonal_->data(istate)->at(iext);
 
           const size_t dataindex = info_->sssr() ? iext + istate * Excitations::total : iext;
           shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
-          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(istate) : largeqall->at(0);
+          Matrix* largeq_ptr = (use_fast_dshift && !use_ci) ? nullptr : (info_->sssr() ? largeqall->at(istate).get() : largeqall->at(0).get());
 
           // smith_accel: amplitude-pair terms as dgemm over all intermediate tiles (pair block below kept for legacy mode)
           if (use_fast_dshift) {
             const Tensor_<double>* dp_raw = use_dview ? nullptr : t_orthogonal_->denom(istate)->at(iext).get();
-            fast_dshift_covar3(*t, *l, dp_raw, dview.get(), istate, iext,
-                               t_orthogonal_->interm(dataindex),
-                               t_orthogonal_->closed(), t_orthogonal_->virt(), t_orthogonal_->closed(),
-                               +1.0, -1.0, +1.0,
-                               ncore, shift2, *dshift, *smallz, *largey, *largeq, nimag[istate]);
+            const vector<double> phi_vec = make_phi_vec(iext, info_->sssr() ? istate : 0);
+            fast_dshift_covar3_alg(*t, *l, dp_raw, dview.get(), istate, iext,
+                                   t_orthogonal_->interm(dataindex),
+                                   t_orthogonal_->closed(), t_orthogonal_->virt(), t_orthogonal_->closed(),
+                                   +1.0, -1.0, +1.0,
+                                   ncore, shift2, phi_vec.data(), use_ci,
+                                   *dshift, *smallz, largeq_ptr, nimag[istate]);
             continue;
           }
+          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
+          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(istate) : largeqall->at(0);
           const shared_ptr<Tensor_<double>> d = t_orthogonal_->denom(istate)->at(iext);
           if (!legacy && mpi__->rank() == 0)
             dshift_contract::amplitude_pair_terms(*t, *l, *d, t_orthogonal_->interm(dataindex), shift2, *largey, *largeq, true, {t_orthogonal_->closed(), t_orthogonal_->virt(), t_orthogonal_->closed()});
@@ -1230,37 +2518,12 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                   }
                 }
         }
-        for (int istate = 0; istate != nstates; ++istate) {
-          if (!info_->sssr() && istate != 0) continue;
-          smallzall->at(istate)->allreduce();
-          largeyall->at(istate)->allreduce();
-          largeqall->at(istate)->allreduce();
-
-          shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
-          shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(istate) : largexall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
-
-          const size_t interm_size = t_orthogonal_->shalf(iext, istate).ndim();
-
-          for (size_t j0o = 0; j0o != interm_size; ++j0o) {
-            for (size_t j1o = 0; j1o != interm_size; ++j1o) {
-              if (j1o == j0o) continue;
-              const double fdiff = t_orthogonal_->phi(iext, istate, j1o) - t_orthogonal_->phi(iext, istate, j0o);
-              smallz->element(j1o, j0o) = fabs(fdiff) > 1.0e-12 ? -0.5 * (largey->element(j1o, j0o) - largey->element(j0o, j1o)) / fdiff : 0.0;
-            }
-          }
-          for (size_t j0o = 0; j0o != interm_size; ++j0o) {
-            for (size_t j1o = 0; j1o != interm_size; ++j1o) {
-              largex->element(j1o, j0o) = 0.25 * (largey->element(j1o, j0o) + 2.0 * smallz->element(j1o, j0o) * t_orthogonal_->phi(iext, istate, j1o))
-                                        + 0.25 * (largey->element(j0o, j1o) + 2.0 * smallz->element(j0o, j1o) * t_orthogonal_->phi(iext, istate, j0o));
-            }
-          }
         }
+        finalize_sector_zw(iext);
         for (size_t is = 0; is != nstates; ++is) {
           shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(is) : smallzall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(is) : largeyall->at(0);
-          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(is) : largeqall->at(0);
-          shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(is) : largexall->at(0);
+          shared_ptr<Matrix> largeq = (!use_fast_dshift || use_ci) ? (info_->sssr() ? largeqall->at(is) : largeqall->at(0)) : nullptr;
+          shared_ptr<Matrix> largex = !use_fast_dshift ? (info_->sssr() ? largexall->at(is) : largexall->at(0)) : nullptr;
           const size_t interm_size = t_orthogonal_->shalf(iext, is).ndim();
           for (size_t js = 0; js != nstates; ++js) {
             if (info_->sssr() && is != js) continue;
@@ -1273,7 +2536,9 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
               MatView VmatI = t_orthogonal_->shalf(iext, is);
               MatView VmatJ = t_orthogonal_->shalf(iext, js);
               auto Qmat = make_shared<Matrix>((*smallz) % VmatI);
-              shared_ptr<Matrix> Pmat = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI) : nullptr;
+              shared_ptr<Matrix> Pmat = use_ci
+                  ? make_shared<Matrix>((use_fast_dshift ? (*largeq) : (-2.0 * (*largex) + (*largeq))) % VmatI)
+                  : nullptr;
               auto Rmat = make_shared<RDM<1>>(nact);
               // (2) form R_{tv,uw} = Q^U_{tv} V^{U}_{uw}
               if (legacy) {
@@ -1353,22 +2618,47 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
         timer.tick_print("dshift airj");
         break;
       case Excitations::risj:
+        if (use_fast_dshift && state_par_dshift) {
+          vector<const Tensor_<double>*> t_v(nstates), l_v(nstates), dp_v(nstates, nullptr);
+          vector<Matrix*> sz_v(nstates), lq_v(nstates, nullptr);
+          vector<vector<double>> phi_v(nstates);
+          size_t max_nint = 0;
+          for (int st = 0; st < nstates; ++st) {
+            t_v[st] = t_orthogonal_->data(st)->at(iext).get();
+            l_v[st] = l_orthogonal_->data(st)->at(iext).get();
+            if (!use_dview) dp_v[st] = t_orthogonal_->denom(st)->at(iext).get();
+            sz_v[st] = smallzall->at(st).get();
+            if (use_ci) lq_v[st] = largeqall->at(st).get();
+            phi_v[st] = make_phi_vec(iext, st);
+            max_nint = std::max(max_nint, phi_v[st].size());
+          }
+          run_stage1_par(4ull * max_nint * max_nint * sizeof(double), [&](int st, Matrix& dshift_out) {
+            const size_t dataindex = iext + static_cast<size_t>(st) * Excitations::total;
+            fast_dshift_simple2_alg(*t_v[st], *l_v[st], dp_v[st], dview.get(), st, iext,
+                                    t_orthogonal_->interm(dataindex), t_orthogonal_->closed(), t_orthogonal_->closed(),
+                                    +1.0, +1.0, ncore, shift2, phi_v[st].data(), use_ci,
+                                    dshift_out, *sz_v[st], lq_v[st], nimag[st]);
+          });
+        } else {
         for (int istate = 0; istate != nstates; ++istate) { // state of T
           const shared_ptr<Tensor_<double>> l = l_orthogonal_->data(istate)->at(iext);
           const shared_ptr<Tensor_<double>> t = t_orthogonal_->data(istate)->at(iext);
 
           const size_t dataindex = info_->sssr() ? iext + istate * Excitations::total : iext;
           shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
-          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(istate) : largeqall->at(0);
+          Matrix* largeq_ptr = (use_fast_dshift && !use_ci) ? nullptr : (info_->sssr() ? largeqall->at(istate).get() : largeqall->at(0).get());
 
           if (use_fast_dshift) {
             const Tensor_<double>* dp_raw = use_dview ? nullptr : t_orthogonal_->denom(istate)->at(iext).get();
-            fast_dshift_simple2(*t, *l, dp_raw, dview.get(), istate, iext,
-                                t_orthogonal_->interm(dataindex), t_orthogonal_->closed(), t_orthogonal_->closed(),
-                                +1.0, +1.0, ncore, shift2, *dshift, *smallz, *largey, *largeq, nimag[istate]);
+            const vector<double> phi_vec = make_phi_vec(iext, info_->sssr() ? istate : 0);
+            fast_dshift_simple2_alg(*t, *l, dp_raw, dview.get(), istate, iext,
+                                    t_orthogonal_->interm(dataindex), t_orthogonal_->closed(), t_orthogonal_->closed(),
+                                    +1.0, +1.0, ncore, shift2, phi_vec.data(), use_ci,
+                                    *dshift, *smallz, largeq_ptr, nimag[istate]);
             continue;
           }
+          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
+          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(istate) : largeqall->at(0);
           const shared_ptr<Tensor_<double>> d = t_orthogonal_->denom(istate)->at(iext);
 
           // smith_accel: amplitude-pair terms as dgemm over all intermediate tiles (pair block below kept for legacy mode)
@@ -1416,37 +2706,12 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 }
               }
         }
-        for (int istate = 0; istate != nstates; ++istate) {
-          if (!info_->sssr() && istate != 0) continue;
-          smallzall->at(istate)->allreduce();
-          largeyall->at(istate)->allreduce();
-          largeqall->at(istate)->allreduce();
-
-          shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
-          shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(istate) : largexall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
-
-          const size_t interm_size = t_orthogonal_->shalf(iext, istate).ndim();
-
-          for (size_t j0o = 0; j0o != interm_size; ++j0o) {
-            for (size_t j1o = 0; j1o != interm_size; ++j1o) {
-              if (j1o == j0o) continue;
-              const double fdiff = t_orthogonal_->phi(iext, istate, j1o) - t_orthogonal_->phi(iext, istate, j0o);
-              smallz->element(j1o, j0o) = fabs(fdiff) > 1.0e-12 ? -0.5 * (largey->element(j1o, j0o) - largey->element(j0o, j1o)) / fdiff : 0.0;
-            }
-          }
-          for (size_t j0o = 0; j0o != interm_size; ++j0o) {
-            for (size_t j1o = 0; j1o != interm_size; ++j1o) {
-              largex->element(j1o, j0o) = 0.25 * (largey->element(j1o, j0o) + 2.0 * smallz->element(j1o, j0o) * t_orthogonal_->phi(iext, istate, j1o))
-                                        + 0.25 * (largey->element(j0o, j1o) + 2.0 * smallz->element(j0o, j1o) * t_orthogonal_->phi(iext, istate, j0o));
-            }
-          }
         }
+        finalize_sector_zw(iext);
         for (size_t is = 0; is != nstates; ++is) {
           shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(is) : smallzall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(is) : largeyall->at(0);
-          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(is) : largeqall->at(0);
-          shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(is) : largexall->at(0);
+          shared_ptr<Matrix> largeq = (!use_fast_dshift || use_ci) ? (info_->sssr() ? largeqall->at(is) : largeqall->at(0)) : nullptr;
+          shared_ptr<Matrix> largex = !use_fast_dshift ? (info_->sssr() ? largexall->at(is) : largexall->at(0)) : nullptr;
           const size_t interm_size = t_orthogonal_->shalf(iext, is).ndim();
           for (size_t js = 0; js != nstates; ++js) {
             if (info_->sssr() && is != js) continue;
@@ -1459,7 +2724,9 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
               MatView VmatI = t_orthogonal_->shalf(iext, is);
               MatView VmatJ = t_orthogonal_->shalf(iext, js);
               auto Qmat = make_shared<Matrix>((*smallz) % VmatI);
-              shared_ptr<Matrix> Pmat = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % VmatI) : nullptr;
+              shared_ptr<Matrix> Pmat = use_ci
+                  ? make_shared<Matrix>((use_fast_dshift ? (*largeq) : (-2.0 * (*largex) + (*largeq))) % VmatI)
+                  : nullptr;
               auto Rmat = make_shared<RDM<2>>(nact);
               // (2) form R_{tv,uw} = Q^U_{tv} V^{U}_{uw}
               if (legacy) {
@@ -1679,22 +2946,47 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
         timer.tick_print("dshift risj");
         break;
       case Excitations::airs:
+        if (use_fast_dshift && state_par_dshift) {
+          vector<const Tensor_<double>*> t_v(nstates), l_v(nstates), dp_v(nstates, nullptr);
+          vector<Matrix*> sz_v(nstates), lq_v(nstates, nullptr);
+          vector<vector<double>> phi_v(nstates);
+          size_t max_nint = 0;
+          for (int st = 0; st < nstates; ++st) {
+            t_v[st] = t_orthogonal_->data(st)->at(iext).get();
+            l_v[st] = l_orthogonal_->data(st)->at(iext).get();
+            if (!use_dview) dp_v[st] = t_orthogonal_->denom(st)->at(iext).get();
+            sz_v[st] = smallzall->at(st).get();
+            if (use_ci) lq_v[st] = largeqall->at(st).get();
+            phi_v[st] = make_phi_vec(iext, st);
+            max_nint = std::max(max_nint, phi_v[st].size());
+          }
+          run_stage1_par(4ull * max_nint * max_nint * sizeof(double), [&](int st, Matrix& dshift_out) {
+            const size_t dataindex = iext + static_cast<size_t>(st) * Excitations::total;
+            fast_dshift_simple2_alg(*t_v[st], *l_v[st], dp_v[st], dview.get(), st, iext,
+                                    t_orthogonal_->interm(dataindex), t_orthogonal_->closed(), t_orthogonal_->virt(),
+                                    +1.0, -1.0, ncore, shift2, phi_v[st].data(), use_ci,
+                                    dshift_out, *sz_v[st], lq_v[st], nimag[st]);
+          });
+        } else {
         for (int istate = 0; istate != nstates; ++istate) { // state of T
           const shared_ptr<Tensor_<double>> l = l_orthogonal_->data(istate)->at(iext);
           const shared_ptr<Tensor_<double>> t = t_orthogonal_->data(istate)->at(iext);
 
           const size_t dataindex = info_->sssr() ? iext + istate * Excitations::total : iext;
           shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
-          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(istate) : largeqall->at(0);
+          Matrix* largeq_ptr = (use_fast_dshift && !use_ci) ? nullptr : (info_->sssr() ? largeqall->at(istate).get() : largeqall->at(0).get());
 
           if (use_fast_dshift) {
             const Tensor_<double>* dp_raw = use_dview ? nullptr : t_orthogonal_->denom(istate)->at(iext).get();
-            fast_dshift_simple2(*t, *l, dp_raw, dview.get(), istate, iext,
-                                t_orthogonal_->interm(dataindex), t_orthogonal_->closed(), t_orthogonal_->virt(),
-                                +1.0, -1.0, ncore, shift2, *dshift, *smallz, *largey, *largeq, nimag[istate]);
+            const vector<double> phi_vec = make_phi_vec(iext, info_->sssr() ? istate : 0);
+            fast_dshift_simple2_alg(*t, *l, dp_raw, dview.get(), istate, iext,
+                                    t_orthogonal_->interm(dataindex), t_orthogonal_->closed(), t_orthogonal_->virt(),
+                                    +1.0, -1.0, ncore, shift2, phi_vec.data(), use_ci,
+                                    *dshift, *smallz, largeq_ptr, nimag[istate]);
             continue;
           }
+          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
+          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(istate) : largeqall->at(0);
           const shared_ptr<Tensor_<double>> d = t_orthogonal_->denom(istate)->at(iext);
 
           // smith_accel: amplitude-pair terms as dgemm over all intermediate tiles (pair block below kept for legacy mode)
@@ -1742,37 +3034,12 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 }
               }
         }
-        for (int istate = 0; istate != nstates; ++istate) {
-          if (!info_->sssr() && istate != 0) continue;
-          smallzall->at(istate)->allreduce();
-          largeyall->at(istate)->allreduce();
-          largeqall->at(istate)->allreduce();
-
-          shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
-          shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(istate) : largexall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
-
-          const size_t interm_size = t_orthogonal_->shalf(iext, istate).ndim();
-
-          for (size_t j0o = 0; j0o != interm_size; ++j0o) {
-            for (size_t j1o = 0; j1o != interm_size; ++j1o) {
-              if (j1o == j0o) continue;
-              const double fdiff = t_orthogonal_->phi(iext, istate, j1o) - t_orthogonal_->phi(iext, istate, j0o);
-              smallz->element(j1o, j0o) = fabs(fdiff) > 1.0e-12 ? -0.5 * (largey->element(j1o, j0o) - largey->element(j0o, j1o)) / fdiff : 0.0;
-            }
-          }
-          for (size_t j0o = 0; j0o != interm_size; ++j0o) {
-            for (size_t j1o = 0; j1o != interm_size; ++j1o) {
-              largex->element(j1o, j0o) = 0.25 * (largey->element(j1o, j0o) + 2.0 * smallz->element(j1o, j0o) * t_orthogonal_->phi(iext, istate, j1o))
-                                        + 0.25 * (largey->element(j0o, j1o) + 2.0 * smallz->element(j0o, j1o) * t_orthogonal_->phi(iext, istate, j0o));
-            }
-          }
         }
+        finalize_sector_zw(iext);
         for (size_t is = 0; is != nstates; ++is) {
           shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(is) : smallzall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(is) : largeyall->at(0);
-          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(is) : largeqall->at(0);
-          shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(is) : largexall->at(0);
+          shared_ptr<Matrix> largeq = (!use_fast_dshift || use_ci) ? (info_->sssr() ? largeqall->at(is) : largeqall->at(0)) : nullptr;
+          shared_ptr<Matrix> largex = !use_fast_dshift ? (info_->sssr() ? largexall->at(is) : largexall->at(0)) : nullptr;
           const size_t interm_size = t_orthogonal_->shalf(iext, is).ndim();
           for (size_t js = 0; js != nstates; ++js) {
             if (info_->sssr() && is != js) continue;
@@ -1803,9 +3070,13 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 auto QmatA = make_shared<Matrix>(*smallz % (2.0 * (*VmatAI) - (*VmatBI)));
                 auto QmatB = make_shared<Matrix>(*smallz % (-1.0 * (*VmatAI)));
                 auto QmatC = make_shared<Matrix>(*smallz % (*VmatBI));
-                shared_ptr<Matrix> PmatA = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % (2.0 * (*VmatAI) - (*VmatBI))) : nullptr;
-                shared_ptr<Matrix> PmatB = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % (-1.0 * (*VmatAI))) : nullptr;
-                shared_ptr<Matrix> PmatC = use_ci ? make_shared<Matrix>((-2.0 * (*largex) + (*largeq)) % (*VmatBI)) : nullptr;
+                shared_ptr<Matrix> PmatA, PmatB, PmatC;
+                if (use_ci) {
+                  const Matrix wmat = use_fast_dshift ? (*largeq) : (-2.0 * (*largex) + (*largeq));
+                  PmatA = make_shared<Matrix>(wmat % (2.0 * (*VmatAI) - (*VmatBI)));
+                  PmatB = make_shared<Matrix>(wmat % (-1.0 * (*VmatAI)));
+                  PmatC = make_shared<Matrix>(wmat % (*VmatBI));
+                }
                 if (legacy) {
                 for (size_t j0 = 0; j0 != nact; ++j0) {
                   for (size_t j1 = 0; j1 != nact; ++j1) {
@@ -1892,8 +3163,12 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                       }
                   }
                   if (use_ci) {
-                    const Matrix weight = -2.0 * (*largex) + (*largeq);
-                    project(weight.data());
+                    if (use_fast_dshift) {
+                      project(largeq->data());
+                    } else {
+                      const Matrix weight = -2.0 * (*largex) + (*largeq);
+                      project(weight.data());
+                    }
                     auto& e2ji = *e2->at(js,is);
                     auto& e2ij = *e2->at(is,js);
                     auto& e1ji = *e1->at(js,is);
@@ -2003,22 +3278,153 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
         timer.tick_print("dshift airs");
         break;
       case Excitations::arst:
+        if (fused_simple1) {
+          if (nact > 0) {
+            const size_t nact2 = nact * nact;
+            const size_t nact3 = nact2 * nact;
+            const size_t nact6 = nact3 * nact3;
+            const size_t k_ext = t_orthogonal_->virt().size();
+            vector<const Tensor_<double>*> t_v(nstates), l_v(nstates), dp_v(nstates, nullptr);
+            vector<vector<double>> phi_v(nstates);
+            vector<RDM<2>*> e2_v(nstates, nullptr);
+            vector<RDM<3>*> e3_v(nstates, nullptr), e4_v(nstates, nullptr);
+            size_t max_nint = 0;
+            for (int is = 0; is < nstates; ++is) {
+              t_v[is] = t_orthogonal_->data(is)->at(iext).get();
+              l_v[is] = l_orthogonal_->data(is)->at(iext).get();
+              if (!use_dview) dp_v[is] = t_orthogonal_->denom(is)->at(iext).get();
+              phi_v[is] = make_phi_vec(iext, is);
+              max_nint = std::max(max_nint, phi_v[is].size());
+              if (use_ci) {
+                e2_v[is] = e2->at(is, is).get();
+                e3_v[is] = e3->at(is, is).get();
+              }
+              e4_v[is] = e4->at(is, is).get();
+            }
+
+            const size_t rdm_pair_bytes =
+                (nact2 + nact2 * nact2 + nact6 + (!direct4_weights ? nact6 * nact2 : 0)) * sizeof(double);
+            const size_t fact_bytes = (4ull * max_nint * k_ext + 4ull * k_ext * nact3) * sizeof(double);
+            const size_t dense_bytes = (2ull * max_nint * max_nint + max_nint * nact3) * sizeof(double);
+            const size_t nmo = dshift->ndim();
+            const size_t wbytes =
+                2ull * nact6 * sizeof(double) + std::max(fact_bytes, dense_bytes) +
+                nmo * nmo * sizeof(double) + (!cache_feed_rdm ? rdm_pair_bytes : 0ull) +
+                4ull * 1024ull * 1024ull;
+            const size_t extra_reserved =
+                (cache_feed_rdm ? static_cast<size_t>(nstates) * rdm_pair_bytes : 0ull) +
+                static_cast<size_t>(nstates) * nmo * nmo * sizeof(double);
+
+            int outer_arst = 1, inner_arst = ::bagel::thread_budget::worker_threads();
+            if (state_par_dshift) {
+              const size_t budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+                  opt_cfg, ::bagel::smith_opt::StateMemoryPhase::DShift, wbytes, extra_reserved);
+              const auto sched = ::bagel::thread_budget::choose_state_schedule(
+                  static_cast<int>(nstates), ::bagel::thread_budget::total_threads(), wbytes, budget_bytes,
+                  opt_cfg.state_teams, opt_cfg.state_inner_threads);
+              outer_arst = sched.outer_teams;
+              inner_arst = sched.inner_threads;
+            }
+
+            vector<FedRdms> rdm_st;
+            if (cache_feed_rdm) {
+              rdm_st.resize(nstates);
+              for (int is = 0; is < nstates; ++is)
+                rdm_st[is] = feed_rdm_cached(is, is, direct4_weights == nullptr);
+            }
+
+            auto run_arst_fused_state = [&](const int is, Matrix& dshift_out, Simple1StateScratch& ws,
+                                            vector<double>& rmat_buf) {
+              FedRdms rdms;
+              if (cache_feed_rdm) {
+                rdms = rdm_st[is];
+              } else {
+                gather_shift_rdms(rdms, nact, is, is, direct4_weights == nullptr,
+                                  rdm1all_, rdm2all_, rdm3all_, rdm4all_);
+              }
+              shared_ptr<RDM<1>> rdm1;
+              shared_ptr<RDM<2>> rdm2;
+              shared_ptr<RDM<3>> rdm3;
+              shared_ptr<RDM<4>> rdm4;
+              tie(rdm1, rdm2, rdm3, rdm4) = rdms;
+              const size_t dataindex = iext + static_cast<size_t>(is) * Excitations::total;
+              const MatView Vmat = t_orthogonal_->shalf(iext, is);
+              const int nth = ::bagel::thread_budget::worker_threads();
+              eval_simple1_projected_zw(
+                  *t_v[is], *l_v[is], dp_v[is], dview.get(), is, iext,
+                  t_orthogonal_->interm(dataindex), t_orthogonal_->virt(),
+                  -1.0, ncore, shift2, Vmat, phi_v[is].data(), use_ci,
+                  dshift_out, nimag[is], ws,
+                  [&](const double* mz_ptr) {
+                    scatter_arst_rmat(mz_ptr, nact, rmat_buf.data(), nth);
+                    contract_arst_stage3(
+                        nact, rmat_buf.data(),
+                        rdm1.get(), rdm2.get(), rdm3.get(), rdm4.get(),
+                        *fockact_, direct4_weights == nullptr, use_ci,
+                        dshift_out.element_ptr(nclo, nclo), dshift_out.ndim(),
+                        use_ci ? e2_v[is]->data() : nullptr,
+                        use_ci ? e3_v[is]->data() : nullptr,
+                        e4_v[is]->data(), nth);
+                  },
+                  [&](const double* mw_ptr) {
+                    scatter_arst_ci(mw_ptr, nact, e3_v[is]->data(), e2_v[is]->data(), nth);
+                  });
+            };
+
+            if (outer_arst > 1) {
+              vector<Matrix> loc_dshift;
+              loc_dshift.reserve(nstates);
+              for (int s = 0; s < nstates; ++s)
+                loc_dshift.emplace_back(nmo, nmo, true);
+              ::bagel::thread_budget::ScopedNestedBudget nested(outer_arst, inner_arst);
+              ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+              #pragma omp parallel num_threads(outer_arst) proc_bind(spread)
+#endif
+              {
+                ::bagel::thread_budget::ScopedWorkerBudget wb(inner_arst);
+                Simple1StateScratch ws;
+                vector<double> rmat_buf;
+                exc.run([&]() { rmat_buf.resize(nact6); });
+#ifdef _OPENMP
+                #pragma omp for schedule(dynamic, 1)
+#endif
+                for (int is = 0; is < nstates; ++is) {
+                  if (exc.has_exception()) continue;
+                  exc.run([&]() { run_arst_fused_state(is, loc_dshift[is], ws, rmat_buf); });
+                }
+              }
+              exc.rethrow_if_any();
+              for (int s = 0; s < nstates; ++s)
+                *dshift += loc_dshift[s];
+            } else {
+              Simple1StateScratch ws;
+              vector<double> rmat_buf(nact6);
+              for (int is = 0; is < nstates; ++is)
+                run_arst_fused_state(is, *dshift, ws, rmat_buf);
+            }
+          }
+        } else {
         if (use_fast_dshift && state_par_dshift) {
           vector<const Tensor_<double>*> t_v(nstates), l_v(nstates), dp_v(nstates, nullptr);
-          vector<Matrix*> sz_v(nstates), ly_v(nstates), lq_v(nstates);
-          for (int st = 0; st != static_cast<int>(nstates); ++st) {
+          vector<Matrix*> sz_v(nstates), lq_v(nstates, nullptr);
+          vector<vector<double>> phi_v(nstates);
+          size_t max_nint = 0;
+          for (int st = 0; st < nstates; ++st) {
             t_v[st] = t_orthogonal_->data(st)->at(iext).get();
             l_v[st] = l_orthogonal_->data(st)->at(iext).get();
             if (!use_dview) dp_v[st] = t_orthogonal_->denom(st)->at(iext).get();
             sz_v[st] = smallzall->at(st).get();
-            ly_v[st] = largeyall->at(st).get();
-            lq_v[st] = largeqall->at(st).get();
+            if (use_ci) lq_v[st] = largeqall->at(st).get();
+            phi_v[st] = make_phi_vec(iext, st);
+            max_nint = std::max(max_nint, phi_v[st].size());
           }
-          run_stage1_par([&](int st, Matrix& dshift_out) {
+          run_stage1_par(4ull * max_nint * max_nint * sizeof(double), [&](int st, Matrix& dshift_out) {
             const size_t dataindex = iext + static_cast<size_t>(st) * Excitations::total;
-            fast_dshift_simple1(*t_v[st], *l_v[st], dp_v[st], dview.get(), st, iext,
-                                t_orthogonal_->interm(dataindex), t_orthogonal_->virt(),
-                                -1.0, ncore, shift2, dshift_out, *sz_v[st], *ly_v[st], *lq_v[st], nimag[st]);
+            fast_dshift_simple1_alg(*t_v[st], *l_v[st], dp_v[st], dview.get(), st, iext,
+                                    t_orthogonal_->interm(dataindex), t_orthogonal_->virt(),
+                                    -1.0, ncore, shift2, phi_v[st].data(), use_ci,
+                                    dshift_out, *sz_v[st], lq_v[st], nimag[st]);
           });
         } else {
         for (int istate = 0; istate != nstates; ++istate) { // state of T
@@ -2027,16 +3433,19 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
 
           const size_t dataindex = info_->sssr() ? iext + istate * Excitations::total : iext;
           shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
-          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(istate) : largeqall->at(0);
+          Matrix* largeq_ptr = (use_fast_dshift && !use_ci) ? nullptr : (info_->sssr() ? largeqall->at(istate).get() : largeqall->at(0).get());
 
           if (use_fast_dshift) {
             const Tensor_<double>* dp_raw = use_dview ? nullptr : t_orthogonal_->denom(istate)->at(iext).get();
-            fast_dshift_simple1(*t, *l, dp_raw, dview.get(), istate, iext,
-                                t_orthogonal_->interm(dataindex), t_orthogonal_->virt(),
-                                -1.0, ncore, shift2, *dshift, *smallz, *largey, *largeq, nimag[istate]);
+            const vector<double> phi_vec = make_phi_vec(iext, info_->sssr() ? istate : 0);
+            fast_dshift_simple1_alg(*t, *l, dp_raw, dview.get(), istate, iext,
+                                    t_orthogonal_->interm(dataindex), t_orthogonal_->virt(),
+                                    -1.0, ncore, shift2, phi_vec.data(), use_ci,
+                                    *dshift, *smallz, largeq_ptr, nimag[istate]);
             continue;
           }
+          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
+          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(istate) : largeqall->at(0);
           const shared_ptr<Tensor_<double>> d = t_orthogonal_->denom(istate)->at(iext);
 
           // smith_accel: amplitude-pair terms as dgemm over all intermediate tiles (pair block below kept for legacy mode)
@@ -2078,71 +3487,47 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
             }
         }
         }
-        for (int istate = 0; istate != nstates; ++istate) {
-          if (!info_->sssr() && istate != 0) continue;
-          smallzall->at(istate)->allreduce();
-          largeyall->at(istate)->allreduce();
-          largeqall->at(istate)->allreduce();
-
-          shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
-          shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(istate) : largexall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
-
-          const size_t interm_size = t_orthogonal_->shalf(iext, istate).ndim();
-
-          for (size_t j0o = 0; j0o != interm_size; ++j0o) {
-            for (size_t j1o = 0; j1o != interm_size; ++j1o) {
-              if (j1o == j0o) continue;
-              const double fdiff = t_orthogonal_->phi(iext, istate, j1o) - t_orthogonal_->phi(iext, istate, j0o);
-              smallz->element(j1o, j0o) = fabs(fdiff) > 1.0e-12 ? -0.5 * (largey->element(j1o, j0o) - largey->element(j0o, j1o)) / fdiff : 0.0;
-            }
-          }
-          for (size_t j0o = 0; j0o != interm_size; ++j0o) {
-            for (size_t j1o = 0; j1o != interm_size; ++j1o) {
-              largex->element(j1o, j0o) = 0.25 * (largey->element(j1o, j0o) + 2.0 * smallz->element(j1o, j0o) * t_orthogonal_->phi(iext, istate, j1o))
-                                        + 0.25 * (largey->element(j0o, j1o) + 2.0 * smallz->element(j0o, j1o) * t_orthogonal_->phi(iext, istate, j0o));
-            }
-          }
-        }
+        finalize_sector_zw(iext);
         {
         vector<FedRdms> rdm_st;
-        vector<Matrix*> sz_v, lx_v, ly_v, lq_v;
+        vector<Matrix*> sz_v, lx_v, lq_v;
         vector<RDM<2>*> e2_v;
         vector<RDM<3>*> e3_v, e4_v;
         vector<Matrix> loc_dshift;
         int outer_arst = 1, inner_arst = 1;
         if (state_par_dshift) {
-          rdm_st.resize(nstates);
-          sz_v.resize(nstates); lx_v.resize(nstates); ly_v.resize(nstates); lq_v.resize(nstates);
-          e2_v.resize(nstates, nullptr); e3_v.resize(nstates, nullptr); e4_v.resize(nstates, nullptr);
-          for (size_t is = 0; is != nstates; ++is) {
-            rdm_st[is] = feed_rdm_cached(is, is, direct4_weights == nullptr);
-            sz_v[is] = smallzall->at(is).get();
-            lx_v[is] = largexall->at(is).get();
-            ly_v[is] = largeyall->at(is).get();
-            lq_v[is] = largeqall->at(is).get();
-            if (use_ci) {
-              e2_v[is] = e2->at(is, is).get();
-              e3_v[is] = e3->at(is, is).get();
-            }
-            e4_v[is] = e4->at(is, is).get();
-          }
           const size_t nact6 = nact * nact * nact * nact * nact * nact;
           const size_t wbytes = 3ull * nact6 * sizeof(double) + 4ull * 1024ull * 1024ull;
+          const size_t extra_reserved = static_cast<size_t>(nstates) * dshift->ndim() * dshift->mdim() * sizeof(double);
+          const size_t budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+              opt_cfg, ::bagel::smith_opt::StateMemoryPhase::DShift, wbytes, extra_reserved);
           const auto sched = ::bagel::thread_budget::choose_state_schedule(
-              static_cast<int>(nstates), ::bagel::thread_budget::total_threads(), wbytes,
-              opt_cfg.state_memory_mb * 1024ull * 1024ull,
+              static_cast<int>(nstates), ::bagel::thread_budget::total_threads(), wbytes, budget_bytes,
               opt_cfg.state_teams, opt_cfg.state_inner_threads);
           outer_arst = sched.outer_teams;
           inner_arst = sched.inner_threads;
           if (outer_arst > 1) {
+            rdm_st.resize(nstates);
+            sz_v.resize(nstates, nullptr); lx_v.resize(nstates, nullptr); lq_v.resize(nstates, nullptr);
+            e2_v.resize(nstates, nullptr); e3_v.resize(nstates, nullptr); e4_v.resize(nstates, nullptr);
+            for (int is = 0; is < nstates; ++is) {
+              rdm_st[is] = feed_rdm_cached(is, is, direct4_weights == nullptr);
+              sz_v[is] = smallzall->at(is).get();
+              if (!use_fast_dshift) lx_v[is] = largexall->at(is).get();
+              if (!use_fast_dshift || use_ci) lq_v[is] = largeqall->at(is).get();
+              if (use_ci) {
+                e2_v[is] = e2->at(is, is).get();
+                e3_v[is] = e3->at(is, is).get();
+              }
+              e4_v[is] = e4->at(is, is).get();
+            }
             loc_dshift.reserve(nstates);
-            for (size_t s = 0; s != nstates; ++s)
+            for (int s = 0; s < nstates; ++s)
               loc_dshift.emplace_back(dshift->ndim(), dshift->mdim(), true);
           }
         }
         auto run_arst_pair = [&](const size_t is, const size_t js, Matrix& dshift_out,
-                                 const Matrix& smallz_ref, const Matrix& largex_ref, const Matrix& largeq_ref,
+                                 const Matrix& smallz_ref, const Matrix* largex_ptr, const Matrix* largeq_ptr,
                                  const FedRdms& rdms, RDM<2>* e2_ptr, RDM<3>* e3_ptr, RDM<3>* e4_ptr) {
             const size_t interm_size = t_orthogonal_->shalf(iext, is).ndim();
             shared_ptr<RDM<1>> rdm1;
@@ -2154,7 +3539,9 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
               MatView VmatI = t_orthogonal_->shalf(iext, is);
               MatView VmatJ = t_orthogonal_->shalf(iext, js);
               auto Qmat = make_shared<Matrix>(smallz_ref % VmatI);
-              shared_ptr<Matrix> Pmat = use_ci ? make_shared<Matrix>((-2.0 * largex_ref + largeq_ref) % VmatI) : nullptr;
+              shared_ptr<Matrix> Pmat = use_ci
+                  ? make_shared<Matrix>((use_fast_dshift ? (*largeq_ptr) : (-2.0 * (*largex_ptr) + (*largeq_ptr))) % VmatI)
+                  : nullptr;
               auto Rmat = make_shared<RDM<3>>(nact);
               if (legacy) {
               for (size_t j0 = 0; j0 != nact; ++j0) {
@@ -2299,6 +3686,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
         };
         if (outer_arst > 1) {
           ::bagel::thread_budget::ScopedNestedBudget nested(outer_arst, inner_arst);
+          ::bagel::thread_budget::ParallelExceptionSlot exc;
 #ifdef _OPENMP
           #pragma omp parallel num_threads(outer_arst) proc_bind(spread)
 #endif
@@ -2307,20 +3695,25 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
 #ifdef _OPENMP
             #pragma omp for schedule(dynamic, 1)
 #endif
-            for (int is = 0; is < static_cast<int>(nstates); ++is)
-              run_arst_pair(is, is, loc_dshift[is], *sz_v[is], *lx_v[is], *lq_v[is],
-                            rdm_st[is], e2_v[is], e3_v[is], e4_v[is]);
+            for (int is = 0; is < static_cast<int>(nstates); ++is) {
+              if (exc.has_exception()) continue;
+              exc.run([&]() {
+                run_arst_pair(is, is, loc_dshift[is], *sz_v[is], lx_v[is], lq_v[is],
+                              rdm_st[is], e2_v[is], e3_v[is], e4_v[is]);
+              });
+            }
           }
+          exc.rethrow_if_any();
           for (size_t s = 0; s != nstates; ++s)
             *dshift += loc_dshift[s];
         } else {
           for (size_t is = 0; is != nstates; ++is) {
             shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(is) : smallzall->at(0);
-            shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(is) : largeqall->at(0);
-            shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(is) : largexall->at(0);
+            const Matrix* largeq_ptr = (!use_fast_dshift || use_ci) ? (info_->sssr() ? largeqall->at(is).get() : largeqall->at(0).get()) : nullptr;
+            const Matrix* largex_ptr = !use_fast_dshift ? (info_->sssr() ? largexall->at(is).get() : largexall->at(0).get()) : nullptr;
             for (size_t js = 0; js != nstates; ++js) {
               if (info_->sssr() && is != js) continue;
-              run_arst_pair(is, js, *dshift, *smallz, *largex, *largeq,
+              run_arst_pair(is, js, *dshift, *smallz, largex_ptr, largeq_ptr,
                             feed_rdm_cached(js, is, direct4_weights == nullptr),
                             use_ci ? e2->at(js, is).get() : nullptr,
                             use_ci ? e3->at(js, is).get() : nullptr,
@@ -2329,25 +3722,160 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
           }
         }
         }
+        }
         timer.tick_print("dshift arst");
         break;
       case Excitations::rist:
+        if (fused_simple1) {
+          if (nact > 0) {
+            const size_t nact2 = nact * nact;
+            const size_t nact3 = nact2 * nact;
+            const size_t nact6 = nact3 * nact3;
+            const size_t k_ext = t_orthogonal_->closed().size();
+            vector<const Tensor_<double>*> t_v(nstates), l_v(nstates), dp_v(nstates, nullptr);
+            vector<vector<double>> phi_v(nstates);
+            vector<RDM<1>*> e1_v(nstates, nullptr);
+            vector<RDM<2>*> e2_v(nstates, nullptr);
+            vector<RDM<3>*> e3_v(nstates, nullptr), e4_v(nstates, nullptr);
+            size_t max_nint = 0;
+            for (int is = 0; is < nstates; ++is) {
+              t_v[is] = t_orthogonal_->data(is)->at(iext).get();
+              l_v[is] = l_orthogonal_->data(is)->at(iext).get();
+              if (!use_dview) dp_v[is] = t_orthogonal_->denom(is)->at(iext).get();
+              phi_v[is] = make_phi_vec(iext, is);
+              max_nint = std::max(max_nint, phi_v[is].size());
+              if (use_ci) {
+                e1_v[is] = e1->at(is, is).get();
+                e2_v[is] = e2->at(is, is).get();
+                e3_v[is] = e3->at(is, is).get();
+              }
+              e4_v[is] = e4->at(is, is).get();
+            }
+
+            const size_t rdm_pair_bytes =
+                (nact2 + nact2 * nact2 + nact6 + (!direct4_weights ? nact6 * nact2 : 0)) * sizeof(double);
+            const size_t fact_bytes = (4ull * max_nint * k_ext + 4ull * k_ext * nact3) * sizeof(double);
+            const size_t dense_bytes = (2ull * max_nint * max_nint + max_nint * nact3) * sizeof(double);
+            const size_t nmo = dshift->ndim();
+            const size_t wbytes =
+                2ull * nact6 * sizeof(double) + std::max(fact_bytes, dense_bytes) +
+                nmo * nmo * sizeof(double) + (!cache_feed_rdm ? rdm_pair_bytes : 0ull) +
+                4ull * 1024ull * 1024ull;
+            const size_t extra_reserved =
+                (cache_feed_rdm ? static_cast<size_t>(nstates) * rdm_pair_bytes : 0ull) +
+                static_cast<size_t>(nstates) * nmo * nmo * sizeof(double);
+
+            int outer_rist = 1, inner_rist = ::bagel::thread_budget::worker_threads();
+            if (state_par_dshift) {
+              const size_t budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+                  opt_cfg, ::bagel::smith_opt::StateMemoryPhase::DShift, wbytes, extra_reserved);
+              const auto sched = ::bagel::thread_budget::choose_state_schedule(
+                  static_cast<int>(nstates), ::bagel::thread_budget::total_threads(), wbytes, budget_bytes,
+                  opt_cfg.state_teams, opt_cfg.state_inner_threads);
+              outer_rist = sched.outer_teams;
+              inner_rist = sched.inner_threads;
+            }
+
+            vector<FedRdms> rdm_st;
+            if (cache_feed_rdm) {
+              rdm_st.resize(nstates);
+              for (int is = 0; is < nstates; ++is)
+                rdm_st[is] = feed_rdm_cached(is, is, direct4_weights == nullptr);
+            }
+
+            auto run_rist_fused_state = [&](const int is, Matrix& dshift_out, Simple1StateScratch& ws,
+                                            vector<double>& rmat_buf) {
+              FedRdms rdms;
+              if (cache_feed_rdm) {
+                rdms = rdm_st[is];
+              } else {
+                gather_shift_rdms(rdms, nact, is, is, direct4_weights == nullptr,
+                                  rdm1all_, rdm2all_, rdm3all_, rdm4all_);
+              }
+              shared_ptr<RDM<1>> rdm1;
+              shared_ptr<RDM<2>> rdm2;
+              shared_ptr<RDM<3>> rdm3;
+              shared_ptr<RDM<4>> rdm4;
+              tie(rdm1, rdm2, rdm3, rdm4) = rdms;
+              const size_t dataindex = iext + static_cast<size_t>(is) * Excitations::total;
+              const MatView Vmat = t_orthogonal_->shalf(iext, is);
+              const int nth = ::bagel::thread_budget::worker_threads();
+              eval_simple1_projected_zw(
+                  *t_v[is], *l_v[is], dp_v[is], dview.get(), is, iext,
+                  t_orthogonal_->interm(dataindex), t_orthogonal_->closed(),
+                  +1.0, ncore, shift2, Vmat, phi_v[is].data(), use_ci,
+                  dshift_out, nimag[is], ws,
+                  [&](const double* mz_ptr) {
+                    scatter_rist_rmat(mz_ptr, nact, rmat_buf.data(), nth);
+                    contract_rist_stage3(
+                        nact, rmat_buf.data(),
+                        rdm1.get(), rdm2.get(), rdm3.get(), rdm4.get(),
+                        *fockact_, direct4_weights == nullptr, use_ci,
+                        dshift_out.element_ptr(nclo, nclo), dshift_out.ndim(),
+                        use_ci ? e1_v[is]->data() : nullptr,
+                        use_ci ? e2_v[is]->data() : nullptr,
+                        use_ci ? e3_v[is]->data() : nullptr,
+                        e4_v[is]->data(), nth);
+                  },
+                  [&](const double* mw_ptr) {
+                    scatter_rist_ci(mw_ptr, nact, e3_v[is]->data(), e2_v[is]->data(), e1_v[is]->data(), nth);
+                  });
+            };
+
+            if (outer_rist > 1) {
+              vector<Matrix> loc_dshift;
+              loc_dshift.reserve(nstates);
+              for (int s = 0; s < nstates; ++s)
+                loc_dshift.emplace_back(nmo, nmo, true);
+              ::bagel::thread_budget::ScopedNestedBudget nested(outer_rist, inner_rist);
+              ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+              #pragma omp parallel num_threads(outer_rist) proc_bind(spread)
+#endif
+              {
+                ::bagel::thread_budget::ScopedWorkerBudget wb(inner_rist);
+                Simple1StateScratch ws;
+                vector<double> rmat_buf;
+                exc.run([&]() { rmat_buf.resize(nact6); });
+#ifdef _OPENMP
+                #pragma omp for schedule(dynamic, 1)
+#endif
+                for (int is = 0; is < nstates; ++is) {
+                  if (exc.has_exception()) continue;
+                  exc.run([&]() { run_rist_fused_state(is, loc_dshift[is], ws, rmat_buf); });
+                }
+              }
+              exc.rethrow_if_any();
+              for (int s = 0; s < nstates; ++s)
+                *dshift += loc_dshift[s];
+            } else {
+              Simple1StateScratch ws;
+              vector<double> rmat_buf(nact6);
+              for (int is = 0; is < nstates; ++is)
+                run_rist_fused_state(is, *dshift, ws, rmat_buf);
+            }
+          }
+        } else {
         if (use_fast_dshift && state_par_dshift) {
           vector<const Tensor_<double>*> t_v(nstates), l_v(nstates), dp_v(nstates, nullptr);
-          vector<Matrix*> sz_v(nstates), ly_v(nstates), lq_v(nstates);
-          for (int st = 0; st != static_cast<int>(nstates); ++st) {
+          vector<Matrix*> sz_v(nstates), lq_v(nstates, nullptr);
+          vector<vector<double>> phi_v(nstates);
+          size_t max_nint = 0;
+          for (int st = 0; st < nstates; ++st) {
             t_v[st] = t_orthogonal_->data(st)->at(iext).get();
             l_v[st] = l_orthogonal_->data(st)->at(iext).get();
             if (!use_dview) dp_v[st] = t_orthogonal_->denom(st)->at(iext).get();
             sz_v[st] = smallzall->at(st).get();
-            ly_v[st] = largeyall->at(st).get();
-            lq_v[st] = largeqall->at(st).get();
+            if (use_ci) lq_v[st] = largeqall->at(st).get();
+            phi_v[st] = make_phi_vec(iext, st);
+            max_nint = std::max(max_nint, phi_v[st].size());
           }
-          run_stage1_par([&](int st, Matrix& dshift_out) {
+          run_stage1_par(4ull * max_nint * max_nint * sizeof(double), [&](int st, Matrix& dshift_out) {
             const size_t dataindex = iext + static_cast<size_t>(st) * Excitations::total;
-            fast_dshift_simple1(*t_v[st], *l_v[st], dp_v[st], dview.get(), st, iext,
-                                t_orthogonal_->interm(dataindex), t_orthogonal_->closed(),
-                                +1.0, ncore, shift2, dshift_out, *sz_v[st], *ly_v[st], *lq_v[st], nimag[st]);
+            fast_dshift_simple1_alg(*t_v[st], *l_v[st], dp_v[st], dview.get(), st, iext,
+                                    t_orthogonal_->interm(dataindex), t_orthogonal_->closed(),
+                                    +1.0, ncore, shift2, phi_v[st].data(), use_ci,
+                                    dshift_out, *sz_v[st], lq_v[st], nimag[st]);
           });
         } else {
         for (int istate = 0; istate != nstates; ++istate) { // state of T
@@ -2356,16 +3884,19 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
 
           const size_t dataindex = info_->sssr() ? iext + istate * Excitations::total : iext;
           shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
-          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(istate) : largeqall->at(0);
+          Matrix* largeq_ptr = (use_fast_dshift && !use_ci) ? nullptr : (info_->sssr() ? largeqall->at(istate).get() : largeqall->at(0).get());
 
           if (use_fast_dshift) {
             const Tensor_<double>* dp_raw = use_dview ? nullptr : t_orthogonal_->denom(istate)->at(iext).get();
-            fast_dshift_simple1(*t, *l, dp_raw, dview.get(), istate, iext,
-                                t_orthogonal_->interm(dataindex), t_orthogonal_->closed(),
-                                +1.0, ncore, shift2, *dshift, *smallz, *largey, *largeq, nimag[istate]);
+            const vector<double> phi_vec = make_phi_vec(iext, info_->sssr() ? istate : 0);
+            fast_dshift_simple1_alg(*t, *l, dp_raw, dview.get(), istate, iext,
+                                    t_orthogonal_->interm(dataindex), t_orthogonal_->closed(),
+                                    +1.0, ncore, shift2, phi_vec.data(), use_ci,
+                                    *dshift, *smallz, largeq_ptr, nimag[istate]);
             continue;
           }
+          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
+          shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(istate) : largeqall->at(0);
           const shared_ptr<Tensor_<double>> d = t_orthogonal_->denom(istate)->at(iext);
 
           // smith_accel: amplitude-pair terms as dgemm over all intermediate tiles (pair block below kept for legacy mode)
@@ -2407,73 +3938,49 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
             }
         }
         }
-        for (int istate = 0; istate != nstates; ++istate) {
-          if (!info_->sssr() && istate != 0) continue;
-          smallzall->at(istate)->allreduce();
-          largeyall->at(istate)->allreduce();
-          largeqall->at(istate)->allreduce();
-
-          shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(istate) : smallzall->at(0);
-          shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(istate) : largexall->at(0);
-          shared_ptr<Matrix> largey = info_->sssr() ? largeyall->at(istate) : largeyall->at(0);
-
-          const size_t interm_size = t_orthogonal_->shalf(iext, istate).ndim();
-
-          for (size_t j0o = 0; j0o != interm_size; ++j0o) {
-            for (size_t j1o = 0; j1o != interm_size; ++j1o) {
-              if (j1o == j0o) continue;
-              const double fdiff = t_orthogonal_->phi(iext, istate, j1o) - t_orthogonal_->phi(iext, istate, j0o);
-              smallz->element(j1o, j0o) = fabs(fdiff) > 1.0e-12 ? -0.5 * (largey->element(j1o, j0o) - largey->element(j0o, j1o)) / fdiff : 0.0;
-            }
-          }
-          for (size_t j0o = 0; j0o != interm_size; ++j0o) {
-            for (size_t j1o = 0; j1o != interm_size; ++j1o) {
-              largex->element(j1o, j0o) = 0.25 * (largey->element(j1o, j0o) + 2.0 * smallz->element(j1o, j0o) * t_orthogonal_->phi(iext, istate, j1o))
-                                        + 0.25 * (largey->element(j0o, j1o) + 2.0 * smallz->element(j0o, j1o) * t_orthogonal_->phi(iext, istate, j0o));
-            }
-          }
-        }
+        finalize_sector_zw(iext);
         {
         vector<FedRdms> rdm_st;
-        vector<Matrix*> sz_v, lx_v, ly_v, lq_v;
+        vector<Matrix*> sz_v, lx_v, lq_v;
         vector<RDM<1>*> e1_v;
         vector<RDM<2>*> e2_v;
         vector<RDM<3>*> e3_v, e4_v;
         vector<Matrix> loc_dshift;
         int outer_rist = 1, inner_rist = 1;
         if (state_par_dshift) {
-          rdm_st.resize(nstates);
-          sz_v.resize(nstates); lx_v.resize(nstates); ly_v.resize(nstates); lq_v.resize(nstates);
-          e1_v.resize(nstates, nullptr); e2_v.resize(nstates, nullptr); e3_v.resize(nstates, nullptr); e4_v.resize(nstates, nullptr);
-          for (size_t is = 0; is != nstates; ++is) {
-            rdm_st[is] = feed_rdm_cached(is, is, direct4_weights == nullptr);
-            sz_v[is] = smallzall->at(is).get();
-            lx_v[is] = largexall->at(is).get();
-            ly_v[is] = largeyall->at(is).get();
-            lq_v[is] = largeqall->at(is).get();
-            if (use_ci) {
-              e1_v[is] = e1->at(is, is).get();
-              e2_v[is] = e2->at(is, is).get();
-              e3_v[is] = e3->at(is, is).get();
-            }
-            e4_v[is] = e4->at(is, is).get();
-          }
           const size_t nact6 = nact * nact * nact * nact * nact * nact;
           const size_t wbytes = 3ull * nact6 * sizeof(double) + 4ull * 1024ull * 1024ull;
+          const size_t extra_reserved = static_cast<size_t>(nstates) * dshift->ndim() * dshift->mdim() * sizeof(double);
+          const size_t budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+              opt_cfg, ::bagel::smith_opt::StateMemoryPhase::DShift, wbytes, extra_reserved);
           const auto sched = ::bagel::thread_budget::choose_state_schedule(
-              static_cast<int>(nstates), ::bagel::thread_budget::total_threads(), wbytes,
-              opt_cfg.state_memory_mb * 1024ull * 1024ull,
+              static_cast<int>(nstates), ::bagel::thread_budget::total_threads(), wbytes, budget_bytes,
               opt_cfg.state_teams, opt_cfg.state_inner_threads);
           outer_rist = sched.outer_teams;
           inner_rist = sched.inner_threads;
           if (outer_rist > 1) {
+            rdm_st.resize(nstates);
+            sz_v.resize(nstates, nullptr); lx_v.resize(nstates, nullptr); lq_v.resize(nstates, nullptr);
+            e1_v.resize(nstates, nullptr); e2_v.resize(nstates, nullptr); e3_v.resize(nstates, nullptr); e4_v.resize(nstates, nullptr);
+            for (int is = 0; is < nstates; ++is) {
+              rdm_st[is] = feed_rdm_cached(is, is, direct4_weights == nullptr);
+              sz_v[is] = smallzall->at(is).get();
+              if (!use_fast_dshift) lx_v[is] = largexall->at(is).get();
+              if (!use_fast_dshift || use_ci) lq_v[is] = largeqall->at(is).get();
+              if (use_ci) {
+                e1_v[is] = e1->at(is, is).get();
+                e2_v[is] = e2->at(is, is).get();
+                e3_v[is] = e3->at(is, is).get();
+              }
+              e4_v[is] = e4->at(is, is).get();
+            }
             loc_dshift.reserve(nstates);
-            for (size_t s = 0; s != nstates; ++s)
+            for (int s = 0; s < nstates; ++s)
               loc_dshift.emplace_back(dshift->ndim(), dshift->mdim(), true);
           }
         }
         auto run_rist_pair = [&](const size_t is, const size_t js, Matrix& dshift_out,
-                                 const Matrix& smallz_ref, const Matrix& largex_ref, const Matrix& largeq_ref,
+                                 const Matrix& smallz_ref, const Matrix* largex_ptr, const Matrix* largeq_ptr,
                                  const FedRdms& rdms, RDM<1>* e1_ptr, RDM<2>* e2_ptr, RDM<3>* e3_ptr, RDM<3>* e4_ptr) {
             const size_t interm_size = t_orthogonal_->shalf(iext, is).ndim();
             shared_ptr<RDM<1>> rdm1;
@@ -2485,7 +3992,9 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
               MatView VmatI = t_orthogonal_->shalf(iext, is);
               MatView VmatJ = t_orthogonal_->shalf(iext, js);
               auto Qmat = make_shared<Matrix>(smallz_ref % VmatI);
-              shared_ptr<Matrix> Pmat = use_ci ? make_shared<Matrix>((-2.0 * largex_ref + largeq_ref) % VmatI) : nullptr;
+              shared_ptr<Matrix> Pmat = use_ci
+                  ? make_shared<Matrix>((use_fast_dshift ? (*largeq_ptr) : (-2.0 * (*largex_ptr) + (*largeq_ptr))) % VmatI)
+                  : nullptr;
               auto Rmat = make_shared<RDM<3>>(nact);
               if (legacy) {
               for (size_t j0 = 0; j0 != nact; ++j0) {
@@ -2819,6 +4328,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
         };
         if (outer_rist > 1) {
           ::bagel::thread_budget::ScopedNestedBudget nested(outer_rist, inner_rist);
+          ::bagel::thread_budget::ParallelExceptionSlot exc;
 #ifdef _OPENMP
           #pragma omp parallel num_threads(outer_rist) proc_bind(spread)
 #endif
@@ -2827,20 +4337,25 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
 #ifdef _OPENMP
             #pragma omp for schedule(dynamic, 1)
 #endif
-            for (int is = 0; is < static_cast<int>(nstates); ++is)
-              run_rist_pair(is, is, loc_dshift[is], *sz_v[is], *lx_v[is], *lq_v[is],
-                            rdm_st[is], e1_v[is], e2_v[is], e3_v[is], e4_v[is]);
+            for (int is = 0; is < static_cast<int>(nstates); ++is) {
+              if (exc.has_exception()) continue;
+              exc.run([&]() {
+                run_rist_pair(is, is, loc_dshift[is], *sz_v[is], lx_v[is], lq_v[is],
+                              rdm_st[is], e1_v[is], e2_v[is], e3_v[is], e4_v[is]);
+              });
+            }
           }
+          exc.rethrow_if_any();
           for (size_t s = 0; s != nstates; ++s)
             *dshift += loc_dshift[s];
         } else {
           for (size_t is = 0; is != nstates; ++is) {
             shared_ptr<Matrix> smallz = info_->sssr() ? smallzall->at(is) : smallzall->at(0);
-            shared_ptr<Matrix> largeq = info_->sssr() ? largeqall->at(is) : largeqall->at(0);
-            shared_ptr<Matrix> largex = info_->sssr() ? largexall->at(is) : largexall->at(0);
+            const Matrix* largeq_ptr = (!use_fast_dshift || use_ci) ? (info_->sssr() ? largeqall->at(is).get() : largeqall->at(0).get()) : nullptr;
+            const Matrix* largex_ptr = !use_fast_dshift ? (info_->sssr() ? largexall->at(is).get() : largexall->at(0).get()) : nullptr;
             for (size_t js = 0; js != nstates; ++js) {
               if (info_->sssr() && is != js) continue;
-              run_rist_pair(is, js, *dshift, *smallz, *largex, *largeq,
+              run_rist_pair(is, js, *dshift, *smallz, largex_ptr, largeq_ptr,
                             feed_rdm_cached(js, is, direct4_weights == nullptr),
                             use_ci ? e1->at(js, is).get() : nullptr,
                             use_ci ? e2->at(js, is).get() : nullptr,
@@ -2850,9 +4365,21 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
           }
         }
         }
+        }
         timer.tick_print("dshift rist");
         break;
       case Excitations::aibj:
+        if (use_fast_dshift && state_par_dshift) {
+          vector<const Tensor_<double>*> t_v(nstates), l_v(nstates);
+          for (int st = 0; st < nstates; ++st) {
+            t_v[st] = t_orthogonal_->data(st)->at(iext).get();
+            l_v[st] = l_orthogonal_->data(st)->at(iext).get();
+          }
+          run_stage1_par(0, [&](int st, Matrix& dshift_out) {
+            fast_dshift_aibj(*t_v[st], *l_v[st], t_orthogonal_->closed(), t_orthogonal_->virt(),
+                             ncore, shift2, dshift_out, nimag[st], nimag[st]);
+          });
+        } else {
         for (int istate = 0; istate != nstates; ++istate) { // state of T
           for (int is = 0; is != nstates; ++is) {
             if (info_->sssr() && is != istate) continue;
@@ -2899,6 +4426,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                     }
                   }
           }
+        }
         }
         timer.tick_print("dshift aibj");
         break;
