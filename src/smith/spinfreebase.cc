@@ -33,6 +33,9 @@
 #include <cstdlib>
 #include <iomanip>
 #include <limits>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <src/ci/fci/fci.h>
 #include <src/ci/fci/csf_rdm4.h>
 #include <src/smith/extrap.h>
@@ -1388,6 +1391,301 @@ void SpinFreeMethod<DataType>::remove_offdiagonal_block(std::shared_ptr<Matrix> 
 #define SPINFREEMETHOD_DETAIL
 #include <src/smith/spinfreebase_update.cpp>
 #undef SPINFREEMETHOD_DETAIL
+
+namespace {
+
+template<int Rank>
+shared_ptr<RDM<Rank>> combine_two_rdms_impl(const RDM<Rank>& a, const double wa,
+                                            const RDM<Rank>& b, const double wb) {
+  auto out = make_shared<RDM<Rank>>(a.norb());
+  const size_t sz = out->size();
+  double* dst = out->data();
+  if (wa == 0.0 && wb == 0.0) {
+    fill_n(dst, sz, 0.0);
+    return out;
+  }
+  const double* pa = a.data();
+  const double* pb = b.data();
+  const int wt = ::bagel::thread_budget::worker_threads();
+  bool in_par = false;
+#ifdef _OPENMP
+  in_par = (omp_in_parallel() != 0);
+  #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && !in_par && sz >= 16384)
+#endif
+  for (size_t i = 0; i < sz; ++i)
+    dst[i] = wa * pa[i] + wb * pb[i];
+  return out;
+}
+
+shared_ptr<Tensor_<double>> combine_two_tensors_impl(const Tensor_<double>& a, const double wa,
+                                                     const Tensor_<double>& b, const double wb) {
+  auto out = a.clone();
+  if (wa == 0.0 && wb == 0.0) return out;
+  if (out->storage_window().is_local_storage() &&
+      a.storage_window().is_local_storage() &&
+      b.storage_window().is_local_storage()) {
+    const int wt = ::bagel::thread_budget::worker_threads();
+    bool in_par = false;
+#ifdef _OPENMP
+    in_par = (omp_in_parallel() != 0);
+#endif
+    RMAWindow<double>::visit_local(
+        {&a.storage_window(), &b.storage_window()}, {&out->storage_window()},
+        [wa, wb, wt, in_par](size_t n, const vector<const double*>& in, const vector<double*>& outp) {
+          const double* const pa = in[0];
+          const double* const pb = in[1];
+          double* const dst = outp[0];
+#ifdef _OPENMP
+          #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && !in_par && n >= 16384)
+#endif
+          for (size_t i = 0; i < n; ++i)
+            dst[i] = wa * pa[i] + wb * pb[i];
+        });
+    return out;
+  }
+  if (wa != 0.0) out->ax_plus_y(wa, a);
+  if (wb != 0.0) out->ax_plus_y(wb, b);
+  return out;
+}
+
+double max_abs_tensor_diff(const Tensor_<double>& a, const Tensor_<double>& b) {
+  if (a.storage_window().is_local_storage() && b.storage_window().is_local_storage()) {
+    double maxd = 0.0;
+    RMAWindow<double>::visit_local(
+        {&a.storage_window(), &b.storage_window()}, {},
+        [&maxd](size_t n, const vector<const double*>& in, const vector<double*>&) {
+          const double* const pa = in[0];
+          const double* const pb = in[1];
+          for (size_t i = 0; i < n; ++i) {
+            const double d = std::abs(pa[i] - pb[i]);
+            if (d > maxd) maxd = d;
+          }
+        });
+    return maxd;
+  }
+  auto diff = a.copy();
+  diff->ax_plus_y(-1.0, b);
+  return diff->norm();
+}
+
+} // namespace
+
+shared_ptr<RDM<1>> TargetKetTransitionView::assemble_rdm1(const int K, const int targetJ, const int targetI, const bool antisymmetric) const {
+  if (K < 0 || K >= nstates) throw out_of_range("TargetKetTransitionView::assemble_rdm1: invalid K");
+  const int uJ = target_slot(targetJ);
+  const int uI = target_slot(targetI);
+  if (uJ < 0 || uI < 0) throw out_of_range("TargetKetTransitionView::assemble_rdm1: target not in view");
+  const auto w = antisymmetric ? antisymmetric_weights(K, targetJ, targetI) : symmetric_weights(K, targetJ, targetI);
+  if (uJ == uI) return combine_two_rdms_impl(*raw_rk[K][uJ].one, w.first + w.second, *raw_rk[K][uJ].one, 0.0);
+  return combine_two_rdms_impl(*raw_rk[K][uJ].one, w.first, *raw_rk[K][uI].one, w.second);
+}
+
+shared_ptr<RDM<2>> TargetKetTransitionView::assemble_rdm2(const int K, const int targetJ, const int targetI, const bool antisymmetric) const {
+  if (K < 0 || K >= nstates) throw out_of_range("TargetKetTransitionView::assemble_rdm2: invalid K");
+  const int uJ = target_slot(targetJ);
+  const int uI = target_slot(targetI);
+  if (uJ < 0 || uI < 0) throw out_of_range("TargetKetTransitionView::assemble_rdm2: target not in view");
+  const auto w = antisymmetric ? antisymmetric_weights(K, targetJ, targetI) : symmetric_weights(K, targetJ, targetI);
+  if (uJ == uI) return combine_two_rdms_impl(*raw_rk[K][uJ].two, w.first + w.second, *raw_rk[K][uJ].two, 0.0);
+  return combine_two_rdms_impl(*raw_rk[K][uJ].two, w.first, *raw_rk[K][uI].two, w.second);
+}
+
+shared_ptr<RDM<3>> TargetKetTransitionView::assemble_rdm3(const int K, const int targetJ, const int targetI, const bool antisymmetric) const {
+  if (K < 0 || K >= nstates) throw out_of_range("TargetKetTransitionView::assemble_rdm3: invalid K");
+  const int uJ = target_slot(targetJ);
+  const int uI = target_slot(targetI);
+  if (uJ < 0 || uI < 0) throw out_of_range("TargetKetTransitionView::assemble_rdm3: target not in view");
+  const auto w = antisymmetric ? antisymmetric_weights(K, targetJ, targetI) : symmetric_weights(K, targetJ, targetI);
+  if (uJ == uI) return combine_two_rdms_impl(*raw_rk[K][uJ].three, w.first + w.second, *raw_rk[K][uJ].three, 0.0);
+  return combine_two_rdms_impl(*raw_rk[K][uJ].three, w.first, *raw_rk[K][uI].three, w.second);
+}
+
+shared_ptr<Tensor_<double>> TargetKetTransitionView::assemble_tensor1(const int K, const int targetJ, const int targetI, const bool antisymmetric) const {
+  if (K < 0 || K >= nstates || tensor1.empty()) throw out_of_range("TargetKetTransitionView::assemble_tensor1: invalid K or unbuilt tensors");
+  const int uJ = target_slot(targetJ);
+  const int uI = target_slot(targetI);
+  if (uJ < 0 || uI < 0) throw out_of_range("TargetKetTransitionView::assemble_tensor1: target not in view");
+  const auto w = antisymmetric ? antisymmetric_weights(K, targetJ, targetI) : symmetric_weights(K, targetJ, targetI);
+  if (uJ == uI) return combine_two_tensors_impl(*tensor1[K][uJ], w.first + w.second, *tensor1[K][uJ], 0.0);
+  return combine_two_tensors_impl(*tensor1[K][uJ], w.first, *tensor1[K][uI], w.second);
+}
+
+shared_ptr<Tensor_<double>> TargetKetTransitionView::assemble_tensor2(const int K, const int targetJ, const int targetI, const bool antisymmetric) const {
+  if (K < 0 || K >= nstates || tensor2.empty()) throw out_of_range("TargetKetTransitionView::assemble_tensor2: invalid K or unbuilt tensors");
+  const int uJ = target_slot(targetJ);
+  const int uI = target_slot(targetI);
+  if (uJ < 0 || uI < 0) throw out_of_range("TargetKetTransitionView::assemble_tensor2: target not in view");
+  const auto w = antisymmetric ? antisymmetric_weights(K, targetJ, targetI) : symmetric_weights(K, targetJ, targetI);
+  if (uJ == uI) return combine_two_tensors_impl(*tensor2[K][uJ], w.first + w.second, *tensor2[K][uJ], 0.0);
+  return combine_two_tensors_impl(*tensor2[K][uJ], w.first, *tensor2[K][uI], w.second);
+}
+
+shared_ptr<Tensor_<double>> TargetKetTransitionView::assemble_tensor3(const int K, const int targetJ, const int targetI, const bool antisymmetric) const {
+  if (K < 0 || K >= nstates || tensor3.empty()) throw out_of_range("TargetKetTransitionView::assemble_tensor3: invalid K or unbuilt tensors");
+  const int uJ = target_slot(targetJ);
+  const int uI = target_slot(targetI);
+  if (uJ < 0 || uI < 0) throw out_of_range("TargetKetTransitionView::assemble_tensor3: target not in view");
+  const auto w = antisymmetric ? antisymmetric_weights(K, targetJ, targetI) : symmetric_weights(K, targetJ, targetI);
+  if (uJ == uI) return combine_two_tensors_impl(*tensor3[K][uJ], w.first + w.second, *tensor3[K][uJ], 0.0);
+  return combine_two_tensors_impl(*tensor3[K][uJ], w.first, *tensor3[K][uI], w.second);
+}
+
+shared_ptr<RDM<1>> TargetKetTransitionView::hermitian_transpose_rdm1(const RDM<1>& src) {
+  const int n = src.norb();
+  auto out = src.clone();
+  sort_indices<1,0,0,1,1,1>(src.data(), out->data(), n, n);
+  return out;
+}
+
+shared_ptr<RDM<2>> TargetKetTransitionView::hermitian_transpose_rdm2(const RDM<2>& src) {
+  const int n = src.norb();
+  auto out = src.clone();
+  sort_indices<1,0,3,2,0,1,1,1>(src.data(), out->data(), n, n, n, n);
+  return out;
+}
+
+shared_ptr<RDM<3>> TargetKetTransitionView::hermitian_transpose_rdm3(const RDM<3>& src) {
+  const int n = src.norb();
+  auto out = src.clone();
+  sort_indices<1,0,3,2,5,4,0,1,1,1>(src.data(), out->data(), n, n, n, n, n, n);
+  return out;
+}
+
+template<>
+shared_ptr<TargetKetTransitionView>
+SpinFreeMethod<double>::build_target_ket_rdms(const vector<int>& target_states,
+                                              const Matrix& heff_eigvecs,
+                                              const bool build_smith_tensors,
+                                              const bool verify_against_pairwise) const {
+  if (!info_ || !info_->ciwfn() || info_->nact() <= 0 || target_states.empty())
+    return nullptr;
+  const int nstates = info_->ciwfn()->nstates();
+  const int nact = info_->nact();
+  const int nclo = info_->nclosed();
+  if (heff_eigvecs.ndim() != static_cast<size_t>(nstates) ||
+      heff_eigvecs.mdim() != static_cast<size_t>(nstates))
+    throw invalid_argument("SpinFreeMethod::build_target_ket_rdms: heff_eigvecs size mismatch");
+
+  vector<int> unique_targets = target_states;
+  sort(unique_targets.begin(), unique_targets.end());
+  unique_targets.erase(unique(unique_targets.begin(), unique_targets.end()), unique_targets.end());
+  for (int t : unique_targets) {
+    if (t < 0 || t >= nstates)
+      throw out_of_range("SpinFreeMethod::build_target_ket_rdms: invalid target state index");
+  }
+
+  FCI_bare fci_bare(info_->ciwfn());
+  shared_ptr<const csf_rdm4::StateRdmCache> cache = csf_rdm_cache_;
+  if (!cache) {
+    if (!fockact_) return nullptr;
+    cache = fci_bare.build_csf_rdm_cache(fockact_);
+  }
+  if (!cache) return nullptr;
+
+  auto view = make_shared<TargetKetTransitionView>();
+  view->nstates = nstates;
+  view->nact = nact;
+  view->unique_targets = unique_targets;
+  view->heff_eigvecs = make_shared<Matrix>(heff_eigvecs);
+
+  auto computed = fci_bare.compute_target_ket_rdm123_csf(
+      *cache, unique_targets, heff_eigvecs, 0, 0, &view->local_ebra_slabs);
+  const size_t nu = unique_targets.size();
+  view->raw_rk.resize(static_cast<size_t>(nstates));
+  for (int K = 0; K < nstates; ++K) {
+    view->raw_rk[static_cast<size_t>(K)].resize(nu);
+    for (size_t u = 0; u < nu; ++u) {
+      TargetKetRdm123 item;
+      tie(item.one, item.two, item.three) = computed[static_cast<size_t>(K)][u];
+      view->raw_rk[static_cast<size_t>(K)][u] = std::move(item);
+    }
+  }
+
+  if (build_smith_tensors) {
+    view->tensor1.resize(static_cast<size_t>(nstates), vector<shared_ptr<Tensor_<double>>>(nu));
+    view->tensor2.resize(static_cast<size_t>(nstates), vector<shared_ptr<Tensor_<double>>>(nu));
+    view->tensor3.resize(static_cast<size_t>(nstates), vector<shared_ptr<Tensor_<double>>>(nu));
+    const size_t total_pairs = static_cast<size_t>(nstates) * nu;
+    const auto& opt_cfg = smith_opt::active_config();
+    const bool par_fill = smith_opt::can_parallel_smith_states(
+        opt_cfg, /*shared_windows_are_local=*/(mpi__->size() == 1), static_cast<int>(total_pairs));
+    const int wt = thread_budget::total_threads();
+    const int fill_teams = (par_fill && wt > 1 && total_pairs > 1)
+        ? min(wt, static_cast<int>(total_pairs)) : 1;
+    if (fill_teams > 1) {
+      thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(fill_teams)
+#endif
+      {
+        thread_budget::ScopedWorkerBudget wb(1);
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (size_t idx = 0; idx < total_pairs; ++idx) {
+          if (exc.has_exception()) continue;
+          exc.run([&]() {
+            const size_t K = idx / nu;
+            const size_t u = idx % nu;
+            const auto& rk = view->raw_rk[K][u];
+            view->tensor1[K][u] = fill_block<2,double>(rk.one, vector<int>(2, nclo), vector<IndexRange>(2, active_));
+            view->tensor2[K][u] = fill_block<4,double>(rk.two, vector<int>(4, nclo), vector<IndexRange>(4, active_));
+            view->tensor3[K][u] = fill_block<6,double>(rk.three, vector<int>(6, nclo), vector<IndexRange>(6, active_));
+          });
+        }
+      }
+      exc.rethrow_if_any();
+    } else {
+      for (int K = 0; K < nstates; ++K) {
+        for (size_t u = 0; u < nu; ++u) {
+          const auto& rk = view->raw_rk[static_cast<size_t>(K)][u];
+          view->tensor1[static_cast<size_t>(K)][u] = fill_block<2,double>(rk.one, vector<int>(2, nclo), vector<IndexRange>(2, active_));
+          view->tensor2[static_cast<size_t>(K)][u] = fill_block<4,double>(rk.two, vector<int>(4, nclo), vector<IndexRange>(4, active_));
+          view->tensor3[static_cast<size_t>(K)][u] = fill_block<6,double>(rk.three, vector<int>(6, nclo), vector<IndexRange>(6, active_));
+        }
+      }
+    }
+
+    if (verify_against_pairwise && rdm1all_ && rdm2all_ && rdm3all_) {
+      double max_d1 = 0.0, max_d2 = 0.0, max_d3 = 0.0;
+      for (int K = 0; K < nstates; ++K) {
+        for (size_t u = 0; u < nu; ++u) {
+          const int P = unique_targets[u];
+          auto ref1 = view->tensor1[static_cast<size_t>(K)][u]->clone();
+          auto ref2 = view->tensor2[static_cast<size_t>(K)][u]->clone();
+          auto ref3 = view->tensor3[static_cast<size_t>(K)][u]->clone();
+          for (int L = 0; L < nstates; ++L) {
+            if (L == K) continue;
+            const double w = heff_eigvecs.element(L, P);
+            if (w == 0.0) continue;
+            ref1->ax_plus_y(w, *rdm1all_->at(K, L));
+            ref2->ax_plus_y(w, *rdm2all_->at(K, L));
+            ref3->ax_plus_y(w, *rdm3all_->at(K, L));
+          }
+          max_d1 = max(max_d1, max_abs_tensor_diff(*view->tensor1[static_cast<size_t>(K)][u], *ref1));
+          max_d2 = max(max_d2, max_abs_tensor_diff(*view->tensor2[static_cast<size_t>(K)][u], *ref2));
+          max_d3 = max(max_d3, max_abs_tensor_diff(*view->tensor3[static_cast<size_t>(K)][u], *ref3));
+        }
+      }
+      std::printf("A2_TARGET_KET_CHECK targets=%zu max_d1=%.3e max_d2=%.3e max_d3=%.3e\n",
+                  nu, max_d1, max_d2, max_d3);
+      if (!std::isfinite(max_d1) || !std::isfinite(max_d2) || !std::isfinite(max_d3) ||
+          max_d1 > 1.0e-11 || max_d2 > 1.0e-11 || max_d3 > 1.0e-11) {
+        throw runtime_error("A2_TARGET_KET_CHECK failed: discrepancy against pairwise RDMs exceeds 1e-11");
+      }
+    }
+  }
+  return view;
+}
+
+template<>
+shared_ptr<TargetKetTransitionView>
+SpinFreeMethod<complex<double>>::build_target_ket_rdms(const vector<int>&,
+                                                       const Matrix&,
+                                                       const bool,
+                                                       const bool) const {
+  return nullptr;
+}
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // explict instantiation at the end of the file

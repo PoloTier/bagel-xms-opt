@@ -64,8 +64,16 @@ struct CSR {
         || (check_count && offsets.back() != expected)) throw std::runtime_error("invalid row pointers in CSF table");
     file.array(columns,offsets.back());
     file.array(values,offsets.back());
-    for (size_t k=0; k<values.size(); ++k)
-      if (columns[k] >= cols || !std::isfinite(values[k])) throw std::runtime_error("invalid CSF matrix element");
+    const size_t nnz = values.size();
+    int bad = 0;
+    const int wt = ::bagel::thread_budget::worker_threads();
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) reduction(|:bad) num_threads(wt) if (wt > 1 && !omp_in_parallel() && nnz >= 16384)
+#endif
+    for (size_t k=0; k<nnz; ++k) {
+      if (columns[k] >= cols || !std::isfinite(values[k])) bad = 1;
+    }
+    if (bad) throw std::runtime_error("invalid CSF matrix element");
   }
 
   // Transpose once so each destination CI row can be written independently.

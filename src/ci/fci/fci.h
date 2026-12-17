@@ -169,6 +169,17 @@ class FCI : public FCI_base {
     // Fast exact 1-body XMS active Fock matrix fmn(I, J) = <C_I | sum_{pq} f_{pq} E_{pq} | C_J>
     // directly in NativeCSF space (zero rdm12/rdm2 construction); returns nullptr if NativeCSF inactive.
     std::shared_ptr<Matrix> compute_xms_fock_matrix_csf(std::shared_ptr<const Matrix> fock) const;
+    // Exact A2 Target-Ket Factorized 1/2/3-RDM:
+    // For each reference bra K in [0, nstates) and each target state P = target_states[u],
+    // computes R_K^P = <C_K | E^{(k)} | Psi_P^{(-K)}> where |Psi_P^{(-K)}> = sum_{L != K} U(L, P) |C_L>.
+    // Reuses precomputed StateRdmCache (zero table->first calls) and canonical 3-pair hi-outer slabs.
+    std::vector<std::vector<std::tuple<std::shared_ptr<RDM<1>>, std::shared_ptr<RDM<2>>, std::shared_ptr<RDM<3>>>>>
+      compute_target_ket_rdm123_csf(const csf_rdm4::StateRdmCache& cache,
+                                    const std::vector<int>& target_states,
+                                    const Matrix& heff_eigvecs,
+                                    size_t slab_budget_bytes = 0,
+                                    size_t determinant_rows = 0,
+                                    size_t* local_ebra_slabs = nullptr) const;
     // compute "alpha" 1 and 2 RDMs <ia ja> and <ia ja, k, l>
     std::tuple<std::shared_ptr<RDM<1>>, std::shared_ptr<RDM<2>>> rdm12_alpha(const int ist, const int jst) const override;
     // compute "alpha" 3 and 4 RDMs <ia ja, k, l, m n>...

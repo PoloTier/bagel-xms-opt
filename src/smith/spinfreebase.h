@@ -31,8 +31,11 @@
 
 #include <chrono>
 #include <tuple>
+#include <utility>
+#include <vector>
 #include <src/ci/fci/civec.h>
 #include <src/ci/fci/csf_rdm4.h>
+#include <src/wfn/rdm.h>
 #include <src/util/vec.h>
 #include <src/smith/denom.h>
 #include <src/smith/multitensor.h>
@@ -43,6 +46,71 @@ namespace SMITH {
 
 template<typename DataType>
 class Amplitude;
+
+// A2 Target-Ket Factorized transition 1/2/3-RDM view for SS-SR MS/XMS-CASPT2 gradients & NACMEs.
+// Stores R_K^P = <C_K | E^{(k)} | Psi_P^{(-K)}> = sum_{L != K} U(L, P) Gamma^{(k)}(K, L)
+// for each reference bra K in [0, nstates) and each unique target adiabatic state P.
+// Eliminates O(N_s^2) off-diagonal 3-RDMs whenever N_u < (N_s - 1) / 2.
+struct TargetKetRdm123 {
+  std::shared_ptr<RDM<1>> one;
+  std::shared_ptr<RDM<2>> two;
+  std::shared_ptr<RDM<3>> three;
+};
+
+struct TargetKetTransitionView {
+  int nstates;
+  int nact;
+  std::vector<int> unique_targets;
+  std::shared_ptr<const Matrix> heff_eigvecs;
+  std::vector<std::vector<TargetKetRdm123>> raw_rk;
+  std::vector<std::vector<std::shared_ptr<Tensor_<double>>>> tensor1;
+  std::vector<std::vector<std::shared_ptr<Tensor_<double>>>> tensor2;
+  std::vector<std::vector<std::shared_ptr<Tensor_<double>>>> tensor3;
+  size_t local_ebra_slabs;
+
+  TargetKetTransitionView() : nstates(0), nact(0), local_ebra_slabs(0) {}
+
+  // Exact crossover: nstates * N_u < nstates * (nstates - 1) / 2  <=>  2 * N_u < nstates - 1.
+  static bool should_use(const int ns, const int n_unique_targets) {
+    return ns > 2 && n_unique_targets > 0 && (2 * n_unique_targets < ns - 1);
+  }
+
+  int target_slot(const int target_state) const {
+    for (size_t u = 0; u < unique_targets.size(); ++u)
+      if (unique_targets[u] == target_state) return static_cast<int>(u);
+    return -1;
+  }
+
+  // Exact weights matching MSCASPT2 off-diagonal sum_{L != K}:
+  //   H_K^{J,I} = sum_{L != K} 0.5*(U_{L,J} U_{K,I} + U_{L,I} U_{K,J}) Gamma(K, L)
+  //             = (0.5 * U_{K,I}) * R_K^J + (0.5 * U_{K,J}) * R_K^I
+  //   V_K^{J,I} = sum_{L != K} 0.5*(U_{L,J} U_{K,I} - U_{L,I} U_{K,J}) Gamma(K, L)
+  //             = (0.5 * U_{K,I}) * R_K^J - (0.5 * U_{K,J}) * R_K^I
+  std::pair<double, double> symmetric_weights(const int K, const int targetJ, const int targetI) const {
+    const double uKI = (*heff_eigvecs)(K, targetI);
+    const double uKJ = (*heff_eigvecs)(K, targetJ);
+    return std::make_pair(0.5 * uKI, 0.5 * uKJ);
+  }
+
+  std::pair<double, double> antisymmetric_weights(const int K, const int targetJ, const int targetI) const {
+    const double uKI = (*heff_eigvecs)(K, targetI);
+    const double uKJ = (*heff_eigvecs)(K, targetJ);
+    return std::make_pair(0.5 * uKI, -0.5 * uKJ);
+  }
+
+  std::shared_ptr<RDM<1>> assemble_rdm1(int K, int targetJ, int targetI, bool antisymmetric = false) const;
+  std::shared_ptr<RDM<2>> assemble_rdm2(int K, int targetJ, int targetI, bool antisymmetric = false) const;
+  std::shared_ptr<RDM<3>> assemble_rdm3(int K, int targetJ, int targetI, bool antisymmetric = false) const;
+
+  std::shared_ptr<Tensor_<double>> assemble_tensor1(int K, int targetJ, int targetI, bool antisymmetric = false) const;
+  std::shared_ptr<Tensor_<double>> assemble_tensor2(int K, int targetJ, int targetI, bool antisymmetric = false) const;
+  std::shared_ptr<Tensor_<double>> assemble_tensor3(int K, int targetJ, int targetI, bool antisymmetric = false) const;
+
+  // Pairwise Hermitian transpose: <Psi | E^{(k)} | C_K> = (<C_K | E^{(k)} | Psi>)^dagger.
+  static std::shared_ptr<RDM<1>> hermitian_transpose_rdm1(const RDM<1>& src);
+  static std::shared_ptr<RDM<2>> hermitian_transpose_rdm2(const RDM<2>& src);
+  static std::shared_ptr<RDM<3>> hermitian_transpose_rdm3(const RDM<3>& src);
+};
 
 template<typename DataType>
 class SpinFreeMethod {
@@ -158,6 +226,15 @@ class SpinFreeMethod {
     std::shared_ptr<const csf_rdm4::StateRdmCache> csf_rdm_cache() const { return csf_rdm_cache_; }
     void release_csf_rdm_cache() { csf_rdm_cache_.reset(); }
 
+    // Build A2 Target-Ket Factorized transition 1/2/3-RDM view (reuses retained csf_rdm_cache_ when available).
+    // Returns nullptr if NativeCSF is unavailable or target_states is empty.
+    // When verify_against_pairwise is true and pairwise rdm*all_ are populated, checks exact agreement <= 1e-11.
+    std::shared_ptr<TargetKetTransitionView>
+      build_target_ket_rdms(const std::vector<int>& target_states,
+                            const Matrix& heff_eigvecs,
+                            bool build_smith_tensors = true,
+                            bool verify_against_pairwise = false) const;
+
     double e0() const { return e0_; }
     std::vector<double> e0all() const { return e0all_; }
     std::vector<double> energyvec() const { return energy_; }
@@ -193,6 +270,14 @@ template<>
 std::tuple<std::shared_ptr<ZVectorB>, std::shared_ptr<ZMatrix>, std::shared_ptr<ZMatrix>, std::shared_ptr<ZMatrix>>
   SpinFreeMethod<std::complex<double>>::feed_rdm_deriv(std::shared_ptr<const SMITH_Info<std::complex<double>>> info, std::shared_ptr<const ZMatrix> fockact,
       const int istate, const size_t offset, const size_t size, std::shared_ptr<const ZMatrix> rdm2fd_in);
+template<>
+std::shared_ptr<TargetKetTransitionView>
+  SpinFreeMethod<double>::build_target_ket_rdms(const std::vector<int>& target_states,
+      const Matrix& heff_eigvecs, bool build_smith_tensors, bool verify_against_pairwise) const;
+template<>
+std::shared_ptr<TargetKetTransitionView>
+  SpinFreeMethod<std::complex<double>>::build_target_ket_rdms(const std::vector<int>& target_states,
+      const Matrix& heff_eigvecs, bool build_smith_tensors, bool verify_against_pairwise) const;
 
 extern template class SpinFreeMethod<double>;
 extern template class SpinFreeMethod<std::complex<double>>;

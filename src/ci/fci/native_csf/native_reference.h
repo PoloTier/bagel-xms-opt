@@ -69,7 +69,7 @@ inline DirectAuditResult try_direct_root_audit(
   const bool use_team = !use_batch && casopt::active_config().csf_sigma_team;
   std::vector<std::vector<double>> root_imgs(static_cast<size_t>(states), std::vector<double>(rows, 0.0));
   const auto t0 = std::chrono::steady_clock::now();
-  if ((use_batch || use_team) && states > 1) {
+  if (use_team || (use_batch && states > 1)) {
     std::vector<const double*> root_ptrs(static_cast<size_t>(states));
     std::vector<double*> img_ptrs(static_cast<size_t>(states));
     for (int s = 0; s < states; ++s) {
@@ -173,7 +173,7 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
       return diagonal[a]==diagonal[b] ? a<b : diagonal[a]<diagonal[b];
     });
     Matrix model(m,m,true);
-    if ((use_batch || use_team) && m > 1) {
+    if (use_team || (use_batch && m > 1)) {
       std::vector<std::vector<double>> unit_vecs(m, std::vector<double>(rows, 0.0));
       std::vector<std::vector<double>> unit_imgs(m, std::vector<double>(rows, 0.0));
       std::vector<const double*> t_ptrs(m);
@@ -275,7 +275,7 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
     // also valid for a one-step solve when the model spans the singlet space.
     double max_rms=0.;
     const auto t_audit0 = std::chrono::steady_clock::now();
-    if ((use_batch || use_team) && states > 1) {
+    if (use_team || (use_batch && states > 1)) {
       std::vector<const double*> root_ptrs(states);
       std::vector<std::vector<double>> root_imgs(states, std::vector<double>(rows, 0.0));
       std::vector<double*> img_ptrs(states);

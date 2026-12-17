@@ -1641,4 +1641,335 @@ FCI::rdm34f_bra_batch_canonical(const int bra, const vector<int>& kets,
   return result;
 }
 
+vector<vector<tuple<shared_ptr<RDM<1>>, shared_ptr<RDM<2>>, shared_ptr<RDM<3>>>>>
+FCI::compute_target_ket_rdm123_csf(const csf_rdm4::StateRdmCache& cache,
+                                   const vector<int>& target_states,
+                                   const Matrix& heff_eigvecs,
+                                   const size_t slab_budget_bytes,
+                                   const size_t determinant_rows,
+                                   size_t* local_ebra_slabs) const {
+  if (local_ebra_slabs) *local_ebra_slabs = 0;
+  vector<vector<tuple<shared_ptr<RDM<1>>, shared_ptr<RDM<2>>, shared_ptr<RDM<3>>>>> result;
+  if (target_states.empty()) return result;
+  if (!cache.table)
+    throw invalid_argument("compute_target_ket_rdm123_csf: missing CSF excitation table in StateRdmCache");
+  const int ns = cache.nstates;
+  if (ns <= 0)
+    throw invalid_argument("compute_target_ket_rdm123_csf: empty state cache");
+  if (heff_eigvecs.ndim() != static_cast<size_t>(ns) || heff_eigvecs.mdim() != static_cast<size_t>(ns))
+    throw invalid_argument("compute_target_ket_rdm123_csf: heff_eigvecs dimension mismatch");
+  const size_t nu = target_states.size();
+  for (size_t u = 0; u < nu; ++u) {
+    if (target_states[u] < 0 || target_states[u] >= ns)
+      throw out_of_range("compute_target_ket_rdm123_csf: invalid target state index");
+  }
+
+  const auto& table = *cache.table;
+  const size_t n = cache.n;
+  const size_t p = cache.p;
+  const size_t rows = cache.rows;
+  const size_t rp = rows * p;
+  const size_t half = p * (p + 1) / 2;
+  const size_t blas_limit = static_cast<size_t>(numeric_limits<int>::max());
+  if (half > blas_limit || rows > blas_limit || p > blas_limit)
+    throw length_error("compute_target_ket_rdm123_csf: dimension exceeds BLAS integer range");
+
+  // Extract U(L, P_u) for L in [0, ns), u in [0, nu).
+  vector<double> u_mat(static_cast<size_t>(ns) * nu, 0.0);
+  for (size_t u = 0; u < nu; ++u) {
+    const int P = target_states[u];
+    for (int L = 0; L < ns; ++L)
+      u_mat[static_cast<size_t>(L) + static_cast<size_t>(ns) * u] = heff_eigvecs.element(L, P);
+  }
+  vector<const double*> d_ptrs(static_cast<size_t>(ns), nullptr);
+  for (int L = 0; L < ns; ++L) d_ptrs[static_cast<size_t>(L)] = cache.d_ptr(L);
+
+  // Precompute shared D_psi[u] = sum_L U(L, P_u) D_L in one tiled memory-bandwidth pass
+  // (zero table->first CSR calls!).
+  vector<double> d_psi(nu * rp, 0.0);
+  {
+    constexpr size_t DP_TILE = 256;
+    const size_t n_dp_tiles = (rp + DP_TILE - 1) / DP_TILE;
+    const int wt = ::bagel::thread_budget::worker_threads();
+    bool in_par = false;
+#ifdef _OPENMP
+    in_par = (omp_in_parallel() != 0);
+    #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && !in_par && rp * nu >= 16384)
+#endif
+    for (size_t t = 0; t < n_dp_tiles; ++t) {
+      const size_t i0 = t * DP_TILE;
+      const size_t i1 = std::min<size_t>(rp, i0 + DP_TILE);
+      const size_t len = i1 - i0;
+      for (size_t u = 0; u < nu; ++u) {
+        double* dst = d_psi.data() + u * rp + i0;
+        for (int L = 0; L < ns; ++L) {
+          const double w = u_mat[static_cast<size_t>(L) + static_cast<size_t>(ns) * u];
+          if (w == 0.0) continue;
+          const double* src = d_ptrs[static_cast<size_t>(L)] + i0;
+          for (size_t i = 0; i < len; ++i)
+            dst[i] += w * src[i];
+        }
+      }
+    }
+  }
+
+  // Adjoint pair involution: adj[i + n*j] = j + n*i.
+  vector<size_t> adj(p);
+  for (size_t idx = 0; idx < p; ++idx)
+    adj[idx] = (idx % n) * n + (idx / n);
+
+  // Block cbar in [0, p) into G contiguous panels for canonical hi-outer 3-RDM contraction.
+  const size_t bw = (p <= 4) ? p : ((nu <= 6) ? std::min<size_t>(p, 10) : std::min<size_t>(p, 5));
+  const size_t G = (p + bw - 1) / bw;
+  if (nu > blas_limit / std::max<size_t>(1, bw))
+    throw length_error("compute_target_ket_rdm123_csf: panel column count exceeds BLAS integer range");
+
+  result.resize(static_cast<size_t>(ns));
+  vector<size_t> bra_slabs(static_cast<size_t>(ns), 0);
+
+  // Decide outer team schedule over all ns reference bras (1-wave 8x2/8x3/8x4 on SA8, 5x3/5x4/5x6 on SA5).
+  bool outer_in_par = false;
+#ifdef _OPENMP
+  outer_in_par = (omp_in_parallel() != 0);
+#endif
+  const auto& opt_cfg = ::bagel::smith_opt::active_config();
+  const size_t slab_par_bytes = (slab_budget_bytes > 0)
+      ? slab_budget_bytes
+      : (static_cast<size_t>(64) * 1024 * 1024);
+  const size_t n6 = n * n * n * n * n * n;
+  const size_t worker_bytes =
+      slab_par_bytes +
+      half * p * nu * sizeof(double) +
+      2 * rp * sizeof(double) +
+      static_cast<size_t>(4) * 1024 * 1024;
+  const size_t extra_reserved =
+      cache.bytes() +
+      d_psi.size() * sizeof(double) +
+      static_cast<size_t>(ns) * nu * n6 * sizeof(double);
+  ::bagel::thread_budget::StateSchedule sched;
+  if (!outer_in_par && ::bagel::smith_opt::can_parallel_local_states(opt_cfg, ns)) {
+    const int total_p = ::bagel::thread_budget::total_threads();
+    const size_t budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+        opt_cfg, ::bagel::smith_opt::StateMemoryPhase::Denom, worker_bytes, extra_reserved);
+    sched = ::bagel::thread_budget::choose_state_schedule(
+        ns, total_p, worker_bytes, budget_bytes,
+        opt_cfg.state_teams, opt_cfg.state_inner_threads);
+  }
+  const size_t eff_slab_budget = (slab_budget_bytes > 0)
+      ? slab_budget_bytes
+      : ((sched.outer_teams > 1) ? slab_par_bytes : (static_cast<size_t>(192) * 1024 * 1024));
+
+  auto run_one_bra = [&](const int K) {
+    const int n_i = static_cast<int>(n);
+    const int p_i = static_cast<int>(p);
+    const int rows_i = static_cast<int>(rows);
+    const double* cbra = cache.c_ptr(K);
+    const double* dbra = cache.d_ptr(K);
+
+    // 1. Exact 1-RDM & 2-RDM for R_K^{P_u} = <C_K | E^{(1,2)} | Psi_{P_u}^{(-K)}>.
+    // Adaptive cancellation guard: when |U(K, P_u)| <= 0.5, reuse shared D_psi[u] - U(K, P_u)*D_K
+    // (condition number <= 2); when |U(K, P_u)| > 0.5 (at most ~1 bra K per target u), sum L != K directly
+    // to eliminate catastrophic cancellation even when H_eff is diagonal to 1e-15.
+    vector<shared_ptr<RDM<1>>> one_vec(nu);
+    vector<shared_ptr<RDM<2>>> two_vec(nu);
+    bool need_diag_12 = false;
+    for (size_t u = 0; u < nu; ++u) {
+      const double u_kp = u_mat[static_cast<size_t>(K) + static_cast<size_t>(ns) * u];
+      if (std::abs(u_kp) <= 0.5) {
+        need_diag_12 = true;
+        break;
+      }
+    }
+    vector<double> one_diag;
+    shared_ptr<Matrix> gram2_diag;
+    if (need_diag_12) {
+      one_diag.resize(p, 0.0);
+      gram2_diag = make_shared<Matrix>(p, p, true);
+      dgemv_("T", rows_i, p_i, 1.0, dbra, rows_i, cbra, 1, 0.0, one_diag.data(), 1);
+      dgemm_("T", "N", p_i, p_i, rows_i, 1.0, dbra, rows_i, dbra, rows_i, 0.0, gram2_diag->data(), p_i);
+    }
+
+    vector<double> d_minus;
+    Matrix gram2(p, p, true);
+    for (size_t u = 0; u < nu; ++u) {
+      const double u_kp = u_mat[static_cast<size_t>(K) + static_cast<size_t>(ns) * u];
+      auto one_u = make_shared<RDM<1>>(n_i);
+      auto two_u = make_shared<RDM<2>>(n_i);
+      if (std::abs(u_kp) <= 0.5) {
+        const double* dpsi_u = d_psi.data() + u * rp;
+        dgemv_("T", rows_i, p_i, 1.0, dpsi_u, rows_i, cbra, 1, 0.0, one_u->data(), 1);
+        if (u_kp != 0.0) blas::ax_plus_y_n(-u_kp, one_diag.data(), p, one_u->data());
+        dgemm_("T", "N", p_i, p_i, rows_i, 1.0, dbra, rows_i, dpsi_u, rows_i, 0.0, gram2.data(), p_i);
+        if (u_kp != 0.0) blas::ax_plus_y_n(-u_kp, gram2_diag->data(), p * p, gram2.data());
+      } else {
+        d_minus.assign(rp, 0.0);
+        for (int L = 0; L < ns; ++L) {
+          if (L == K) continue;
+          const double w = u_mat[static_cast<size_t>(L) + static_cast<size_t>(ns) * u];
+          if (w == 0.0) continue;
+          const double* dl = d_ptrs[static_cast<size_t>(L)];
+          for (size_t idx = 0; idx < rp; ++idx)
+            d_minus[idx] += w * dl[idx];
+        }
+        dgemv_("T", rows_i, p_i, 1.0, d_minus.data(), rows_i, cbra, 1, 0.0, one_u->data(), 1);
+        dgemm_("T", "N", p_i, p_i, rows_i, 1.0, dbra, rows_i, d_minus.data(), rows_i, 0.0, gram2.data(), p_i);
+      }
+      for (int l = 0; l < n_i; ++l)
+        for (int k = 0; k < n_i; ++k)
+          for (int j = 0; j < n_i; ++j)
+            for (int i = 0; i < n_i; ++i)
+              two_u->element(i, j, k, l) = gram2.element(j + i * n_i, k + l * n_i)
+                                         - (j == k ? one_u->element(i, l) : 0.0);
+      one_vec[u] = one_u;
+      two_vec[u] = two_u;
+    }
+    d_minus.clear();
+    d_minus.shrink_to_fit();
+
+    // 2. Exact canonical 3-pair (abar <= bbar <= cbar) hi-outer 3-RDM contraction across all nu targets.
+    vector<vector<double>> gram_g(G);
+    for (size_t g = 0; g < G; ++g) {
+      const size_t c0 = g * bw;
+      const size_t c1 = std::min<size_t>(p, c0 + bw);
+      const size_t dc = c1 - c0;
+      const size_t nrows_g = c1 * (c1 + 1) / 2;
+      gram_g[g].resize(nrows_g * nu * dc);
+    }
+
+    vector<double> dbra_T(rp);
+    csf_double_plan::transpose_first(dbra, rows, p, dbra_T.data());
+
+    const size_t tile = csf_rdm_slab(rows, half, determinant_rows, eff_slab_budget);
+    unique_ptr<double[]> e(new double[tile * half]);
+    vector<double> rhs_g(tile * nu * bw);
+    size_t slabs_here = 0;
+
+    for (size_t offset = 0; offset < rows; offset += tile) {
+      const size_t count = std::min<size_t>(tile, rows - offset);
+      table.double_slab_transposed_hi_outer(dbra, dbra_T.data(), offset, count, e.get());
+      const double beta = offset ? 1.0 : 0.0;
+      const int count_i = static_cast<int>(count);
+      for (size_t g = 0; g < G; ++g) {
+        const size_t c0 = g * bw;
+        const size_t c1 = std::min<size_t>(p, c0 + bw);
+        const size_t dc = c1 - c0;
+        const size_t nrows_g = c1 * (c1 + 1) / 2;
+        const size_t ncols_g = nu * dc;
+        for (size_t u = 0; u < nu; ++u) {
+          const double u_kp = u_mat[static_cast<size_t>(K) + static_cast<size_t>(ns) * u];
+          const size_t u_off = u * dc;
+          if (std::abs(u_kp) <= 0.5) {
+            const double* dpsi_u = d_psi.data() + u * rp;
+            for (size_t lc = 0; lc < dc; ++lc) {
+              const size_t C = adj[c0 + lc];
+              double* dst = rhs_g.data() + (u_off + lc) * count;
+              const double* dp = dpsi_u + C * rows + offset;
+              if (u_kp == 0.0) {
+                copy_n(dp, count, dst);
+              } else {
+                const double* dk = dbra + C * rows + offset;
+                for (size_t r = 0; r < count; ++r)
+                  dst[r] = dp[r] - u_kp * dk[r];
+              }
+            }
+          } else {
+            for (size_t lc = 0; lc < dc; ++lc) {
+              const size_t C = adj[c0 + lc];
+              double* dst = rhs_g.data() + (u_off + lc) * count;
+              fill_n(dst, count, 0.0);
+              for (int L = 0; L < ns; ++L) {
+                if (L == K) continue;
+                const double w = u_mat[static_cast<size_t>(L) + static_cast<size_t>(ns) * u];
+                if (w == 0.0) continue;
+                const double* dl = d_ptrs[static_cast<size_t>(L)] + C * rows + offset;
+                for (size_t r = 0; r < count; ++r)
+                  dst[r] += w * dl[r];
+              }
+            }
+          }
+        }
+        dgemm_("T", "N", static_cast<int>(nrows_g), static_cast<int>(ncols_g), count_i,
+               1.0, e.get(), count_i, rhs_g.data(), count_i,
+               beta, gram_g[g].data(), static_cast<int>(nrows_g));
+      }
+      ++slabs_here;
+    }
+
+    // 3. Canonical normal-ordered 6-way scatter for each target u (exact normal-order BEFORE scatter).
+    vector<tuple<shared_ptr<RDM<1>>, shared_ptr<RDM<2>>, shared_ptr<RDM<3>>>> bra_out(nu);
+    for (size_t u = 0; u < nu; ++u) {
+      auto r3 = make_shared<RDM<3>>(n_i);
+      double* r3d = r3->data();
+      const double* r2 = two_vec[u]->data();
+      for (size_t g = 0; g < G; ++g) {
+        const size_t c0 = g * bw;
+        const size_t c1 = std::min<size_t>(p, c0 + bw);
+        const size_t dc = c1 - c0;
+        const size_t nrows_g = c1 * (c1 + 1) / 2;
+        const double* gbase3 = gram_g[g].data() + nrows_g * (u * dc);
+        for (size_t lc = 0; lc < dc; ++lc) {
+          const size_t cbar = c0 + lc;
+          const size_t C = adj[cbar];
+          const size_t pC = C % n;
+          const size_t qC = C / n;
+          const double* gcol3 = gbase3 + nrows_g * lc;
+          for (size_t bbar = 0; bbar <= cbar; ++bbar) {
+            const size_t Bp = adj[bbar];
+            const size_t pB = Bp % n;
+            const size_t qB = Bp / n;
+            const size_t rb = bbar * (bbar + 1) / 2;
+            const bool b_hit = (qB == pC);
+            for (size_t abar = 0; abar <= bbar; ++abar) {
+              const size_t A = adj[abar];
+              const size_t pA = A % n;
+              const size_t qA = A / n;
+              double val = gcol3[rb + abar];
+              if (qA == pC) val -= r2[pA + n * (qC + n * (pB + n * qB))];
+              if (b_hit)    val -= r2[pA + n * (qA + n * (pB + n * qC))];
+              r3d[A  + p * (Bp + p * C )] = val;
+              r3d[A  + p * (C  + p * Bp)] = val;
+              r3d[Bp + p * (A  + p * C )] = val;
+              r3d[Bp + p * (C  + p * A )] = val;
+              r3d[C  + p * (A  + p * Bp)] = val;
+              r3d[C  + p * (Bp + p * A )] = val;
+            }
+          }
+        }
+      }
+      bra_out[u] = make_tuple(one_vec[u], two_vec[u], r3);
+    }
+
+    result[static_cast<size_t>(K)] = std::move(bra_out);
+    bra_slabs[static_cast<size_t>(K)] = slabs_here;
+  };
+
+  if (sched.outer_teams > 1) {
+    ::bagel::thread_budget::ScopedNestedBudget nested(sched.outer_teams, sched.inner_threads);
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(sched.outer_teams) proc_bind(spread)
+#endif
+    {
+      ::bagel::thread_budget::ScopedWorkerBudget wb(sched.inner_threads);
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (int K = 0; K < ns; ++K) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() { run_one_bra(K); });
+      }
+    }
+    exc.rethrow_if_any();
+  } else {
+    for (int K = 0; K < ns; ++K) run_one_bra(K);
+  }
+
+  if (local_ebra_slabs) {
+    size_t tot = 0;
+    for (int K = 0; K < ns; ++K) tot += bra_slabs[static_cast<size_t>(K)];
+    *local_ebra_slabs = tot;
+  }
+  return result;
+}
+
 #include <src/ci/fci/rdm4_vjp.inc>
