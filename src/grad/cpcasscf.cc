@@ -1381,7 +1381,7 @@ BlockFgmresResult solve_block_fgmres_flat(
           }
         }
         const double hn = std::sqrt(std::max(0.0, ddot_(i_n, wcol, 1, wcol, 1)));
-        if (hn > 1.0e-13 * std::max(1.0, w_orig[c]) && std::isfinite(hn)) {
+        if (hn > 1.0e-14 * std::max(1.0, w_orig[c]) && std::isfinite(hn)) {
           double* vdst = V_mat.data() + (nv + r_new) * n_dim;
           std::copy_n(wcol, n_dim, vdst);
           dscal_(i_n, 1.0 / hn, vdst, 1);
@@ -5092,8 +5092,10 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
     vector<int> eff_maxiters(K, 100);
     for (size_t k = 0; k < K; ++k) {
       const ZBatchTarget& tk = targets[idxs[k]];
-      eff_tols[k] = check_mode ? std::min(tk.thresh, 1.0e-12) : tk.thresh;
-      eff_maxiters[k] = check_mode ? std::max(tk.maxiter, 250) : tk.maxiter;
+      const double chk_tol = is_native ? 1.0e-13 : 1.0e-12;
+      const int chk_maxiter = is_native ? 300 : 250;
+      eff_tols[k] = check_mode ? std::min(tk.thresh, chk_tol) : tk.thresh;
+      eff_maxiters[k] = check_mode ? std::max(tk.maxiter, chk_maxiter) : tk.maxiter;
     }
 
     zprof().enabled = casopt_cfg.enabled && casopt_cfg.z_profile;
