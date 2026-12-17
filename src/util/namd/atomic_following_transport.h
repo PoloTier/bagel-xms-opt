@@ -1532,6 +1532,31 @@ class WarmStartContext {
     TargetKey current_target_{"force", 0, 0};
     StepTelemetry last_telemetry_;
     CachedPt2EpochAlignment pt2_epoch_cache_;
+    const Geometry* metric_cache_geom_ = nullptr;
+    SameGeomMetric metric_cache_;
+
+    SameGeomMetric get_or_build_metric_locked(const Geometry& geom) {
+      if (metric_cache_geom_ == &geom && metric_cache_.S_half && metric_cache_.S_inv_half)
+        return metric_cache_;
+      metric_cache_ = SameGeomMetric::build(geom, cfg_.overlap_thresh);
+      metric_cache_geom_ = &geom;
+      return metric_cache_;
+    }
+
+    SameGeomMetric get_or_build_metric(const Geometry& geom) {
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (metric_cache_geom_ == &geom && metric_cache_.S_half && metric_cache_.S_inv_half)
+          return metric_cache_;
+      }
+      auto m = SameGeomMetric::build(geom, cfg_.overlap_thresh);
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        metric_cache_geom_ = &geom;
+        metric_cache_ = m;
+      }
+      return m;
+    }
 
     void enforce_memory_cap_locked() {
       const size_t cap_bytes = cfg_.max_amplitude_history_mb * 1024ULL * 1024ULL;
@@ -1606,6 +1631,8 @@ class WarmStartContext {
       pending_.time_fs = current_time_fs_;
       has_pending_ = true;
       pt2_epoch_cache_ = CachedPt2EpochAlignment{};
+      metric_cache_geom_ = nullptr;
+      metric_cache_ = SameGeomMetric{};
       last_telemetry_ = StepTelemetry{};
       last_telemetry_.step_index = pending_.step_index;
     }
@@ -1625,6 +1652,8 @@ class WarmStartContext {
       pending_ = StepSnapshot{};
       has_pending_ = false;
       pt2_epoch_cache_ = CachedPt2EpochAlignment{};
+      metric_cache_geom_ = nullptr;
+      metric_cache_ = SameGeomMetric{};
     }
 
     void reset_history() {
@@ -1633,6 +1662,8 @@ class WarmStartContext {
       pending_ = StepSnapshot{};
       has_pending_ = false;
       pt2_epoch_cache_ = CachedPt2EpochAlignment{};
+      metric_cache_geom_ = nullptr;
+      metric_cache_ = SameGeomMetric{};
     }
 
     // Seed single-frame history from an existing BAGEL Reference (e.g. standard load_ref without sidecar).
@@ -1697,7 +1728,7 @@ class WarmStartContext {
         }
       }
       if (q_hist.empty()) return out;
-      const auto metric_new = SameGeomMetric::build(*geom_new, cfg_.overlap_thresh);
+      const auto metric_new = get_or_build_metric(*geom_new);
       out = predict_orbitals_atomic_following(q_hist, t_hist, t_next, metric_new, part, cfg_);
       {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1719,7 +1750,7 @@ class WarmStartContext {
       ScopedForbidCrossGeometryOverlap forbid_guard;
 
       const BasisSignature sig = BasisSignature::from_geometry(*geom);
-      const auto metric = SameGeomMetric::build(*geom, cfg_.overlap_thresh);
+      const auto metric = get_or_build_metric(*geom);
       const int nbas = static_cast<int>(coeff->ndim());
       const int nmo = static_cast<int>(coeff->mdim());
       Matrix Q_curr(nbas, nmo, true);
@@ -1863,7 +1894,7 @@ class WarmStartContext {
         prev_ncore = h.ncore;
       }
 
-      const auto metric = SameGeomMetric::build(*geom, cfg_.overlap_thresh);
+      const auto metric = get_or_build_metric(*geom);
       const int nbas = static_cast<int>(coeff->ndim());
       const int nmo = static_cast<int>(coeff->mdim());
       Matrix Q_curr(nbas, nmo, true);
@@ -1901,7 +1932,7 @@ class WarmStartContext {
       if (!cfg_.enabled || !geom || !coeff) return;
       ScopedForbidCrossGeometryOverlap forbid_guard;
 
-      const auto metric = SameGeomMetric::build(*geom, cfg_.overlap_thresh);
+      const auto metric = get_or_build_metric(*geom);
       const int nbas = static_cast<int>(coeff->ndim());
       const int nmo = static_cast<int>(coeff->mdim());
       auto Q = std::make_shared<Matrix>(nbas, nmo, true);
@@ -1948,7 +1979,7 @@ class WarmStartContext {
       if (!cfg_.enabled || !geom || !pt2_coeff) return;
       ScopedForbidCrossGeometryOverlap forbid_guard;
 
-      const auto metric = SameGeomMetric::build(*geom, cfg_.overlap_thresh);
+      const auto metric = get_or_build_metric(*geom);
       const int nbas = static_cast<int>(pt2_coeff->ndim());
       const int nmo = static_cast<int>(pt2_coeff->mdim());
       auto Q = std::make_shared<Matrix>(nbas, nmo, true);
@@ -2051,7 +2082,7 @@ class WarmStartContext {
                                 pt2_epoch_cache_.nstate == nstate &&
                                 pt2_epoch_cache_.Q_curr != nullptr);
         if (!cache_hit) {
-          const auto metric = SameGeomMetric::build(*geom, cfg_.overlap_thresh);
+          const auto metric = get_or_build_metric_locked(*geom);
           const int nbas = static_cast<int>(pt2_coeff->ndim());
           const int nmo = static_cast<int>(pt2_coeff->mdim());
           auto Q_c = std::make_shared<Matrix>(nbas, nmo, true);
@@ -2283,7 +2314,7 @@ class WarmStartContext {
       ScopedForbidCrossGeometryOverlap forbid_guard;
 
       const BasisSignature sig_curr = BasisSignature::from_geometry(*geom);
-      const auto metric = SameGeomMetric::build(*geom, cfg_.overlap_thresh);
+      const auto metric = get_or_build_metric(*geom);
       const int nbas = static_cast<int>(coeff->ndim());
       const int nmo = static_cast<int>(coeff->mdim());
       Matrix Q_curr(nbas, nmo, true);
