@@ -197,6 +197,13 @@ class Reference : public std::enable_shared_from_this<Reference> {
     // basis-set projection based on SVD
     virtual std::shared_ptr<Reference> project_coeff(const std::shared_ptr<const Geometry>, const bool check_geom_change = true) const;
 
+    // Explicit 原子随动轨道传递 / load_ref (continue_geom: false):
+    // Strict same-basis atom-following Löwdin symmetric orthogonalization:
+    //   C_new = S_new^{-1/2} S_old^{1/2} C_old
+    // Strictly rejects basis/atom-order changes and NEVER enters MixedBasis<OverlapBatch> / intor_cross!
+    std::shared_ptr<Reference> project_coeff_atomic_following(const std::shared_ptr<const Geometry>& geomin,
+                                                              const double thresh_overlap = 1.0e-8) const;
+
 };
 
 }

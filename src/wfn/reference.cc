@@ -28,6 +28,7 @@
 #include <src/mat1e/mixedbasis.h>
 #include <src/ci/fci/fci.h>
 #include <src/util/io/moldenin.h>
+#include <src/util/namd/atomic_following_transport.h>
 
 BOOST_CLASS_EXPORT_IMPLEMENT(bagel::Reference)
 
@@ -153,11 +154,16 @@ shared_ptr<Reference> Reference::project_coeff(shared_ptr<const Geometry> geomin
   bool newbasis = false;
 
   if (check_geom_change) {
-    auto j = geomin->atoms().begin();
-    for (auto& i : geom_->atoms()) {
-      moved |= i->distance(*j) > 1.0e-12;
-      newbasis |= i->basis() != (*j)->basis();
-      ++j;
+    if (geom_->natom() != geomin->natom()) {
+      newbasis = true;
+    } else {
+      auto j = geomin->atoms().begin();
+      for (auto& i : geom_->atoms()) {
+        moved |= i->distance(*j) > 1.0e-12;
+        newbasis |= (i->basis() != (*j)->basis()) || (i->name() != (*j)->name()) || (i->nbasis() != (*j)->nbasis());
+        ++j;
+      }
+      newbasis |= (geom_->nbasis() != geomin->nbasis()) || (geom_->spherical() != geomin->spherical());
     }
   } else {
     newbasis = true;
@@ -169,6 +175,8 @@ shared_ptr<Reference> Reference::project_coeff(shared_ptr<const Geometry> geomin
   shared_ptr<Reference> out;
 
   if (newbasis) {
+    // Safeguard: track & enforce zero cross-geometry AO overlap calls during 原子随动轨道传递 / NAMD!
+    namd::record_cross_geometry_overlap_call("Reference::project_coeff(newbasis/MixedBasis)");
     // project to a new basis
     const Overlap snew(geomin);
     Overlap snewinv = snew;
@@ -214,6 +222,61 @@ shared_ptr<Reference> Reference::project_coeff(shared_ptr<const Geometry> geomin
     }
   }
 
+  return out;
+}
+
+
+shared_ptr<Reference> Reference::project_coeff_atomic_following(const shared_ptr<const Geometry>& geomin,
+                                                                const double thresh_overlap) const {
+  namd::ScopedForbidCrossGeometryOverlap forbid_guard;
+  if (!geomin)
+    throw runtime_error("Reference::project_coeff_atomic_following: null target geometry");
+  if (!geom_)
+    throw runtime_error("Reference::project_coeff_atomic_following: null source geometry");
+  if (!coeff_)
+    throw runtime_error("Reference::project_coeff_atomic_following: null real MO coeff");
+  if (geomin->magnetism())
+    throw runtime_error("Projection from real to GIAO basis set is not implemented.   Use the GIAO code at zero-field.");
+  if (!namd::geometries_atom_following_compatible(*geom_, *geomin))
+    throw runtime_error("原子随动轨道传递 / load_ref (continue_geom: false) rejected incompatible atom order or basis set (MixedBasis<OverlapBatch> forbidden)");
+
+  const auto m_old = namd::SameGeomMetric::build(*geom_, thresh_overlap);
+  const auto m_new = namd::SameGeomMetric::build(*geomin, thresh_overlap);
+
+  auto transport_coeff = [&](const shared_ptr<const Coeff>& cin) -> shared_ptr<Coeff> {
+    auto ccopy = cin->copy();
+    ccopy->delocalize();
+    const int nbas = static_cast<int>(ccopy->ndim());
+    const int nmo = static_cast<int>(ccopy->mdim());
+    Matrix q_old(nbas, nmo, true);
+    dgemm_("N", "N", nbas, nmo, nbas, 1.0, m_old.S_half->data(), nbas, ccopy->data(), nbas, 0.0, q_old.data(), nbas);
+    Matrix c_new(nbas, nmo, true);
+    dgemm_("N", "N", nbas, nmo, nbas, 1.0, m_new.S_inv_half->data(), nbas, q_old.data(), nbas, 0.0, c_new.data(), nbas);
+
+    // Same-geometry Löwdin re-orthonormality polish if high overlap condition number introduced drift
+    Matrix sc(nbas, nmo, true);
+    dgemm_("N", "N", nbas, nmo, nbas, 1.0, m_new.S->data(), nbas, c_new.data(), nbas, 0.0, sc.data(), nbas);
+    Matrix gram(nmo, nmo, true);
+    dgemm_("T", "N", nmo, nmo, nbas, 1.0, c_new.data(), nbas, sc.data(), nbas, 0.0, gram.data(), nmo);
+    const double oerr = namd::linalg::frobenius_diff_from_identity(gram);
+    if (std::isfinite(oerr) && oerr > 1.0e-11) {
+      Matrix g_invhalf;
+      if (namd::linalg::sym_inv_sqrt(gram, g_invhalf, 1.0e-12)) {
+        Matrix c_pol(nbas, nmo, true);
+        dgemm_("N", "N", nbas, nmo, nmo, 1.0, c_new.data(), nbas, g_invhalf.data(), nmo, 0.0, c_pol.data(), nbas);
+        c_new = std::move(c_pol);
+      }
+    }
+    return make_shared<Coeff>(move(c_new));
+  };
+
+  auto c = transport_coeff(coeff_);
+  auto out = make_shared<Reference>(geomin, c, nclosed_, nact_, coeff_->mdim() - nclosed_ - nact_, energy_);
+  if (coeffA_) {
+    assert(coeffB_);
+    out->coeffA_ = transport_coeff(coeffA_);
+    out->coeffB_ = transport_coeff(coeffB_);
+  }
   return out;
 }
 

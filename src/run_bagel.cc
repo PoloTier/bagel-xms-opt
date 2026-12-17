@@ -23,6 +23,7 @@
 //
 
 #include <sstream>
+#include <typeinfo>
 #include <src/bagel.h>
 #include <src/global.h>
 #include <src/pt2/mp2/mp2grad.h>
@@ -38,6 +39,7 @@
 #include <src/asd/multisite/multisite.h>
 #include <src/util/archive.h>
 #include <src/util/io/moldenout.h>
+#include <src/util/namd/namd_session.h>
 
 using namespace std;
 using namespace bagel;
@@ -74,56 +76,103 @@ void bagel::impl::run_bagel_(shared_ptr<const PTree> idata) {
   bool dodf = true;
   bool dofmm = false;
 
+  // Optional process-scoped NAMD warm-start context for multi-block JSON or file-based
+  // load_ref (continue_geom: false) / save_ref workflows (strict 原子随动轨道传递).
+  unique_ptr<namd::WarmStartContext> file_namd_ctx;
+  unique_ptr<namd::ScopedWarmStartContext> file_namd_guard;
+  string file_namd_history_path;
+
   // timer for each method
   Timer timer(-1);
 
-  shared_ptr<const PTree> keys = idata->get_child("bagel");
-
-  for (auto& itree : *keys) {
-
+  auto dispatch_method_block = [&](const shared_ptr<const PTree>& itree,
+                                   shared_ptr<const Geometry>& cur_geom,
+                                   shared_ptr<const Reference>& cur_ref) {
     const string title = to_lower(itree->get<string>("title", ""));
     if (title.empty()) throw runtime_error("title is missing in one of the input blocks");
 
-    if (title == "molecule") {
-      geom = geom ? make_shared<Geometry>(*geom, itree) : make_shared<Geometry>(itree);
-      if (itree->get<bool>("restart", false))
-        ref.reset();
-      if (ref) ref = ref->project_coeff(geom);
-      if (!itree->get<string>("molden_file", "").empty())
-        ref = molden_to_ref(geom, itree);
-    } else {
-      if (!geom) {
-        if (title != "continue" && !(title == "relsmith" && itree->get<string>("method", "") == "continue") && title != "load_ref")
-          throw runtime_error("molecule block is missing");
-      } else {
-        if (!itree->get<bool>("df",true)) dodf = false;
-        if (dodf && !geom->df() && !geom->do_periodic_df() && !dofmm) throw runtime_error("It seems that DF basis was not specified in molecule block");
-      }
+    if (title == "namd_config") {
+      auto ncfg = namd::parse_namd_config(itree, /*default_enabled=*/true);
+      file_namd_guard.reset();
+      file_namd_ctx.reset(new namd::WarmStartContext(ncfg));
+      file_namd_guard.reset(new namd::ScopedWarmStartContext(file_namd_ctx.get()));
+      file_namd_history_path = ncfg.history_file;
+      if (!file_namd_history_path.empty())
+        file_namd_ctx->load_history_file(file_namd_history_path, cur_geom);
+      return;
     }
 
-    if ((title == "smith" || title == "relsmith" || title == "fci") && ref == nullptr)
+    if (title == "molecule") {
+      cur_geom = cur_geom ? make_shared<Geometry>(*cur_geom, itree) : make_shared<Geometry>(itree);
+      if (itree->get<bool>("restart", false))
+        cur_ref.reset();
+      if (cur_ref) {
+        const bool plain_real_ref = (cur_ref->coeff() != nullptr) && (typeid(*cur_ref) == typeid(Reference));
+        const bool is_unrestricted = (cur_ref->coeffB() != nullptr);
+        if (auto* nctx = namd::active_context()) {
+          if (plain_real_ref && !is_unrestricted) {
+            nctx->commit_step();
+            const double dt_fs = itree->get<double>("dt_fs", 0.5);
+            nctx->begin_step(-1, dt_fs);
+            const auto pred = nctx->predict_orbitals_for_geometry(cur_geom, dt_fs);
+            if (pred.success && pred.C_pred) {
+              const int nv = static_cast<int>(pred.C_pred->mdim()) - cur_ref->nclosed() - cur_ref->nact();
+              cur_ref = make_shared<Reference>(cur_geom, pred.C_pred, cur_ref->nclosed(), cur_ref->nact(),
+                                               max<int>(0, nv), cur_ref->energy());
+            } else if (cur_ref->geom() && namd::geometries_atom_following_compatible(*cur_ref->geom(), *cur_geom)) {
+              cur_ref = cur_ref->project_coeff_atomic_following(cur_geom);
+            } else {
+              cur_ref = cur_ref->project_coeff(cur_geom);
+            }
+          } else if (plain_real_ref && cur_ref->geom() &&
+                     namd::geometries_atom_following_compatible(*cur_ref->geom(), *cur_geom)) {
+            cur_ref = cur_ref->project_coeff_atomic_following(cur_geom);
+          } else {
+            cur_ref = cur_ref->project_coeff(cur_geom);
+          }
+        } else if (plain_real_ref && cur_ref->geom() &&
+                   namd::geometries_atom_following_compatible(*cur_ref->geom(), *cur_geom)) {
+          cur_ref = cur_ref->project_coeff_atomic_following(cur_geom);
+        } else {
+          cur_ref = cur_ref->project_coeff(cur_geom);
+        }
+      }
+      if (!itree->get<string>("molden_file", "").empty())
+        cur_ref = molden_to_ref(cur_geom, itree);
+      return;
+    }
+
+    if (!cur_geom) {
+      if (title != "continue" && !(title == "relsmith" && itree->get<string>("method", "") == "continue") && title != "load_ref")
+        throw runtime_error("molecule block is missing");
+    } else {
+      if (!itree->get<bool>("df",true)) dodf = false;
+      if (dodf && !cur_geom->df() && !cur_geom->do_periodic_df() && !dofmm) throw runtime_error("It seems that DF basis was not specified in molecule block");
+    }
+
+    if ((title == "smith" || title == "relsmith" || title == "fci") && cur_ref == nullptr)
       if (itree->get<string>("method", "") != "continue")
         throw runtime_error(title + " needs a reference");
 
     if (title == "optimize") {
 
-      auto opt = make_shared<Optimize>(itree, geom, ref);
+      auto opt = make_shared<Optimize>(itree, cur_geom, cur_ref);
       opt->compute();
-      ref = opt->conv_to_ref();
-      geom = opt->geometry();
+      cur_ref = opt->conv_to_ref();
+      cur_geom = opt->geometry();
 
     } else if (title == "forces" || title == "force" || title == "nacme" || title == "dgrad") {
       // "forces" does many force calculations at once (SA-CASSCF and MS-CASPT2)
 
-      auto force = make_shared<Force>(itree, geom, ref);
+      auto force = make_shared<Force>(itree, cur_geom, cur_ref);
       force->compute();
-      ref = force->conv_to_ref();
+      cur_ref = force->conv_to_ref();
 
     } else if (title == "hessian") {
 
-      auto hess = make_shared<Hess>(itree, geom, ref);
+      auto hess = make_shared<Hess>(itree, cur_geom, cur_ref);
       hess->compute();
-      ref = hess->conv_to_ref();
+      cur_ref = hess->conv_to_ref();
 
 #ifndef DISABLE_SERIALIZATION
     } else if (title == "load_ref") {
@@ -132,29 +181,89 @@ void bagel::impl::run_bagel_(shared_ptr<const PTree> idata) {
       IArchive archive(name);
       shared_ptr<Reference> ptr;
       archive >> ptr;
-      ref = shared_ptr<Reference>(ptr);
+      cur_ref = shared_ptr<Reference>(ptr);
       if (itree->get<bool>("continue_geom", true)) {
         cout << endl << "  Using the geometry in the archive file " << endl << endl;
-        geom = ref->geom();
+        cur_geom = cur_ref->geom();
       } else {
-        cout << endl << "  Using the coefficient projected to the input geometry " << endl << endl;
-        ref = ref->project_coeff(geom);
+        if (!cur_geom)
+          throw runtime_error("load_ref with continue_geom=false requires a prior molecule block");
+        // Strict 原子随动轨道传递 / load_ref (continue_geom: false)
+        const bool plain_real_ref = cur_ref && (cur_ref->coeff() != nullptr) && (typeid(*cur_ref) == typeid(Reference));
+        const bool is_unrestricted = cur_ref && (cur_ref->coeffB() != nullptr);
+        const bool has_namd_node = (itree->get_child_optional("namd") != nullptr) ||
+                                   itree->get<bool>("load_namd_history", false);
+        if (has_namd_node && plain_real_ref && !is_unrestricted) {
+          namd::ScopedForbidCrossGeometryOverlap forbid_guard;
+          auto ncfg = namd::parse_namd_config(itree, /*default_enabled=*/true);
+          if (ncfg.history_file.empty())
+            ncfg.history_file = name + ".namd_history";
+          file_namd_guard.reset();
+          file_namd_ctx.reset(new namd::WarmStartContext(ncfg));
+          file_namd_guard.reset(new namd::ScopedWarmStartContext(file_namd_ctx.get()));
+          file_namd_history_path = ncfg.history_file;
+          const bool loaded_hist = file_namd_ctx->load_history_file(file_namd_history_path, cur_ref->geom());
+          if (!loaded_hist || file_namd_ctx->history_size() == 0)
+            file_namd_ctx->seed_from_reference(cur_ref, 0.0);
+          const double dt_fs = itree->get<double>("dt_fs", 0.5);
+          file_namd_ctx->begin_step(-1, dt_fs);
+          const auto pred = file_namd_ctx->predict_orbitals_for_geometry(cur_geom, dt_fs);
+          cout << endl << "  Using 原子随动轨道传递 / load_ref (continue_geom: false): "
+               << pred.method_used << " (k=" << pred.used_frames
+               << ", sigma_min_a=" << fixed << setprecision(5) << pred.sigma_min_active
+               << ", cross_ovlp_calls=" << namd::cross_geometry_overlap_call_count() << ")"
+               << defaultfloat << endl << endl;
+          if (pred.success && pred.C_pred) {
+            const int nv = static_cast<int>(pred.C_pred->mdim()) - cur_ref->nclosed() - cur_ref->nact();
+            cur_ref = make_shared<Reference>(cur_geom, pred.C_pred, cur_ref->nclosed(), cur_ref->nact(),
+                                             max<int>(0, nv), cur_ref->energy());
+          } else if (cur_ref->geom() && namd::geometries_atom_following_compatible(*cur_ref->geom(), *cur_geom)) {
+            cur_ref = cur_ref->project_coeff_atomic_following(cur_geom);
+          } else {
+            cur_ref = cur_ref->project_coeff(cur_geom);
+          }
+        } else {
+          cout << endl << "  Using the coefficient projected to the input geometry (原子随动轨道传递 / load_ref continue_geom: false)" << endl << endl;
+          if (plain_real_ref && cur_ref->geom() && namd::geometries_atom_following_compatible(*cur_ref->geom(), *cur_geom))
+            cur_ref = cur_ref->project_coeff_atomic_following(cur_geom);
+          else
+            cur_ref = cur_ref->project_coeff(cur_geom);
+        }
       }
       if (itree->get<bool>("extract_average_rdms", false)) {
         vector<int> rdm_states = itree->get_vector<int>("rdm_state");
-        ref = ref->extract_average_rdm(rdm_states);
+        cur_ref = cur_ref->extract_average_rdm(rdm_states);
       }
 
     } else if (title == "save_ref") {
       const string name = itree->get<string>("file", "reference");
       OArchive archive(name);
-      archive << ref;
+      archive << cur_ref;
+      const bool save_hist = (itree->get_child_optional("namd") != nullptr) ||
+                             itree->get<bool>("save_namd_history", false) ||
+                             (file_namd_ctx != nullptr);
+      if (save_hist) {
+        if (!file_namd_ctx) {
+          auto ncfg = namd::parse_namd_config(itree, /*default_enabled=*/true);
+          file_namd_ctx.reset(new namd::WarmStartContext(ncfg));
+          file_namd_guard.reset(new namd::ScopedWarmStartContext(file_namd_ctx.get()));
+        }
+        file_namd_ctx->commit_step();
+        if (file_namd_ctx->history_size() == 0 && cur_ref && cur_ref->geom() && cur_ref->coeff())
+          file_namd_ctx->seed_from_reference(cur_ref, 0.0);
+        string hpath = file_namd_history_path;
+        if (auto nsub = itree->get_child_optional("namd"))
+          hpath = nsub->get<string>("history_file", hpath);
+        if (hpath.empty())
+          hpath = name + ".namd_history";
+        file_namd_ctx->save_history_file(hpath);
+      }
 #endif
     } else if (title == "dimerize") { // dimerize forms the dimer object, does a scf calculation, and then localizes
       const string form = itree->get<string>("form", "displace");
       if (form == "d" || form == "disp" || form == "displace") {
-        if (static_cast<bool>(ref))
-          dimer = make_shared<Dimer>(itree, ref);
+        if (static_cast<bool>(cur_ref))
+          dimer = make_shared<Dimer>(itree, cur_ref);
         else
           throw runtime_error("dimerize needs a reference calculation (for now)");
       } else if (form == "r" || form == "refs") {
@@ -168,43 +277,43 @@ void bagel::impl::run_bagel_(shared_ptr<const PTree> idata) {
 
         dimer = make_shared<Dimer>(itree, dimer_refs.at(0), dimer_refs.at(1));
       } else if (form == "linked") {
-        dimer = make_shared<Dimer>(itree, ref, /*linked=*/true);
+        dimer = make_shared<Dimer>(itree, cur_ref, /*linked=*/true);
       }
 
       dimer->scf(itree);
 
-      geom = dimer->sgeom();
-      ref = dimer->sref();
+      cur_geom = dimer->sgeom();
+      cur_ref = dimer->sref();
     } else if (title == "asd") {
       auto asd = construct_ASD(itree, dimer);
       asd->compute();
     } else if (title == "asd_orbitaloptimize" || title == "asd_orbopt") {
       auto asd = construct_ASD_OrbOpt(itree, dimer);
       asd->compute();
-      ref = dimer->sref();
+      cur_ref = dimer->sref();
     } else if (title == "multisite") {
-      auto multisite = make_shared<MultiSite>(itree, ref);
-      ref = multisite->mref();
+      auto multisite = make_shared<MultiSite>(itree, cur_ref);
+      cur_ref = multisite->mref();
     } else if (title == "asd_dmrg") {
-      auto asd_dmrg = make_shared<RASD>(itree, ref);
+      auto asd_dmrg = make_shared<RASD>(itree, cur_ref);
       asd_dmrg->project_active();
       asd_dmrg->sweep();
-      ref = asd_dmrg->sref();
+      cur_ref = asd_dmrg->sref();
     } else if (title == "localize") {
-      if (ref == nullptr) throw runtime_error("Localize needs a reference");
-      if (ref->coeffB()) throw runtime_error("Localize is not implemented for UHF/ROHF");
+      if (cur_ref == nullptr) throw runtime_error("Localize needs a reference");
+      if (cur_ref->coeffB()) throw runtime_error("Localize is not implemented for UHF/ROHF");
 
       string localizemethod = itree->get<string>("algorithm", "pm");
       shared_ptr<OrbitalLocalization> localization;
       if (localizemethod == "region") {
-        localization = make_shared<RegionLocalization>(itree, ref);
+        localization = make_shared<RegionLocalization>(itree, cur_ref);
       }
       else if (localizemethod == "pm" || localizemethod == "pipek" || localizemethod == "mezey" || localizemethod == "pipek-mezey")
-        localization = make_shared<PMLocalization>(itree, ref);
+        localization = make_shared<PMLocalization>(itree, cur_ref);
       else throw runtime_error("Unrecognized orbital localization method");
 
       shared_ptr<const Coeff> new_coeff = make_shared<const Coeff>(*localization->localize());
-      ref = make_shared<const Reference>(*ref, new_coeff);
+      cur_ref = make_shared<const Reference>(*cur_ref, new_coeff);
 
     } else if (title == "print") {
 
@@ -214,8 +323,8 @@ void bagel::impl::run_bagel_(shared_ptr<const PTree> idata) {
 
       if (mpi__->rank() == 0) {
         MoldenOut mfs(out_file);
-        mfs << geom;
-        if (orbitals || vibration) mfs << ref;
+        mfs << cur_geom;
+        if (orbitals || vibration) mfs << cur_ref;
       }
     } else if (title == "dyson") {
       shared_ptr<DysonOrbitals> dyson = make_shared<DysonOrbitals>(itree);
@@ -224,7 +333,23 @@ void bagel::impl::run_bagel_(shared_ptr<const PTree> idata) {
       dyson->write_molden();
     } else {
       // otherwise, they are considered single point energy calculation
-      tie(ignore, ref) = get_energy(title, itree, geom, ref);
+      tie(ignore, cur_ref) = get_energy(title, itree, cur_geom, cur_ref);
+    }
+  };
+
+  shared_ptr<const PTree> keys = idata->get_child("bagel");
+
+  for (auto& itree : *keys) {
+
+    const string title = to_lower(itree->get<string>("title", ""));
+    if (title.empty()) throw runtime_error("title is missing in one of the input blocks");
+
+    if (title == "namd_session") {
+      namd::run_persistent_namd_session(itree, geom, ref, dispatch_method_block);
+    } else if (title == "namd_self_test") {
+      namd::run_namd_self_test(itree);
+    } else {
+      dispatch_method_block(itree, geom, ref);
     }
 
     // Save functionality
