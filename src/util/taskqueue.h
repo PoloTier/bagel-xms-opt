@@ -70,6 +70,19 @@ class TaskQueue {
     std::list<std::atomic_flag> flag_;
     static const int chunck_ = 12;
 
+    struct LocalMklOne {
+#ifdef HAVE_MKL_H
+      int prev_ = 0;
+      LocalMklOne() : prev_(mkl_set_num_threads_local(1)) {}
+      ~LocalMklOne() { mkl_set_num_threads_local(prev_); }
+#else
+      LocalMklOne() {}
+      ~LocalMklOne() {}
+#endif
+      LocalMklOne(const LocalMklOne&) = delete;
+      LocalMklOne& operator=(const LocalMklOne&) = delete;
+    };
+
   public:
     TaskQueue(size_t expected = 0) { task_.reserve(expected); }
     TaskQueue(std::vector<T>&& t) : task_(std::move(t)) { }
@@ -79,10 +92,6 @@ class TaskQueue {
 
     void compute(const int num_threads = resources__->max_num_threads()) {
       if (task_.empty()) return;
-#ifdef HAVE_MKL_H
-      const int mkl_num = mkl_get_max_threads();
-      mkl_set_num_threads(1);
-#endif
 #ifndef _OPENMP
       flag_.resize((task_.size()-1)/chunck_+1);
       std::for_each(flag_.begin(), flag_.end(), [](std::atomic_flag& i){ i.clear(); });
@@ -91,17 +100,20 @@ class TaskQueue {
         threads.emplace_back(&TaskQueue<T>::compute_one_thread, this);
       std::for_each(threads.begin(), threads.end(), [](std::thread& i){ i.join(); });
 #else
+      (void)num_threads;
       const size_t n = task_.size();
-      #pragma omp parallel for schedule(dynamic,chunck_)
-      for (size_t i = 0; i < n; ++i)
-        call_compute(task_[i]);
-#endif
-#ifdef HAVE_MKL_H
-      mkl_set_num_threads(mkl_num);
+      #pragma omp parallel
+      {
+        LocalMklOne mkl_one;
+        #pragma omp for schedule(dynamic,chunck_)
+        for (size_t i = 0; i < n; ++i)
+          call_compute(task_[i]);
+      }
 #endif
     }
 
     void compute_one_thread() {
+      LocalMklOne mkl_one;
       int j = 0;
       for (auto i = flag_.begin(); i != flag_.end(); ++i, j += chunck_)
         if (!i->test_and_set()) {
