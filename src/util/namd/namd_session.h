@@ -665,7 +665,7 @@ inline void run_persistent_namd_session(const std::shared_ptr<const PTree>& sess
       geom.reset();
     }
     auto mol_pt = make_step_molecule_ptree(mol_tmpl, fr.geometry_node, from_xyz);
-    auto step_geom = std::make_shared<Geometry>(mol_pt);
+    std::shared_ptr<const Geometry> step_geom = std::make_shared<Geometry>(mol_pt);
     std::shared_ptr<const Reference> step_ref;
 
     ctx.begin_step(fr.step_index, fr.dt_fs);
