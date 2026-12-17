@@ -5092,8 +5092,8 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
     vector<int> eff_maxiters(K, 100);
     for (size_t k = 0; k < K; ++k) {
       const ZBatchTarget& tk = targets[idxs[k]];
-      eff_tols[k] = check_mode ? std::min(tk.thresh, 1.0e-11) : tk.thresh;
-      eff_maxiters[k] = check_mode ? std::max(tk.maxiter, 200) : tk.maxiter;
+      eff_tols[k] = check_mode ? std::min(tk.thresh, 1.0e-12) : tk.thresh;
+      eff_maxiters[k] = check_mode ? std::max(tk.maxiter, 250) : tk.maxiter;
     }
 
     zprof().enabled = casopt_cfg.enabled && casopt_cfg.z_profile;
