@@ -94,7 +94,10 @@ struct DeciTCachePayload {
 
 struct DeciTCache {
   std::mutex mu;
-  std::weak_ptr<const SMITH_Info<double>> info_key;
+  // Key on info->ciwfn() (not SMITH_Info*) because CASPT2::solve() wraps a new
+  // SMITH_Info around the exact same ciwfn/v2/h1/f1/t2all at solve() end (line 2106).
+  std::weak_ptr<const CIWfn> ciwfn_key;
+  bool had_ciwfn = false;
   std::weak_ptr<const Tensor_<double>> v2_key;
   std::weak_ptr<const Tensor_<double>> h1_key;
   std::weak_ptr<const Tensor_<double>> f1_key;
@@ -108,7 +111,8 @@ struct DeciTCache {
   }
 
   void clear_locked() {
-    info_key.reset();
+    ciwfn_key.reset();
+    had_ciwfn = false;
     v2_key.reset();
     h1_key.reset();
     f1_key.reset();
@@ -127,15 +131,16 @@ struct DeciTCache {
       const size_t nact) {
     std::lock_guard<std::mutex> lk(mu);
     if (!payload) return nullptr;
-    auto info_sp = info_key.lock();
+    auto ciwfn_sp = ciwfn_key.lock();
     auto v2_sp = v2_key.lock();
     auto h1_sp = h1_key.lock();
     auto f1_sp = f1_key.lock();
-    if (!info_sp || !v2_sp) {
+    if (!v2_sp || (had_ciwfn && !ciwfn_sp)) {
       clear_locked();
       return nullptr;
     }
-    if (info_sp != info || v2_sp != v2 || h1_sp != h1 || f1_sp != f1 ||
+    const std::shared_ptr<const CIWfn> cur_ciwfn = (info && nact > 0) ? info->ciwfn() : std::shared_ptr<const CIWfn>();
+    if (ciwfn_sp != cur_ciwfn || v2_sp != v2 || h1_sp != h1 || f1_sp != f1 ||
         cached_nact != nact || t2_keys.size() != static_cast<size_t>(nstates))
       return nullptr;
     for (int k = 0; k < nstates; ++k) {
@@ -158,7 +163,9 @@ struct DeciTCache {
       const size_t nact,
       std::shared_ptr<const DeciTCachePayload> data) {
     std::lock_guard<std::mutex> lk(mu);
-    info_key = info;
+    const std::shared_ptr<const CIWfn> cur_ciwfn = (info && nact > 0) ? info->ciwfn() : std::shared_ptr<const CIWfn>();
+    ciwfn_key = cur_ciwfn;
+    had_ciwfn = static_cast<bool>(cur_ciwfn);
     v2_key = v2;
     h1_key = h1;
     f1_key = f1;
