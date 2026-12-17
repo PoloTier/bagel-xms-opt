@@ -379,7 +379,7 @@ vector<shared_ptr<GradFile>> GradEval_base::contract_gradient_batch(const vector
   }
   exc.rethrow_if_any();
 
-  shared_ptr<const GradFile> vnuc = any_vnuc ? geom_->compute_grad_vnuc() : nullptr;
+  shared_ptr<const Matrix> vnuc = any_vnuc ? geom_->compute_grad_vnuc() : nullptr;
   outs.reserve(ntarget);
   for (size_t k = 0; k < ntarget; ++k) {
     auto g = make_shared<GradFile>(natom);
