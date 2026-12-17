@@ -61,6 +61,29 @@ class Denom {
 
     virtual const ViewType shalf(const std::string, const int) const = 0;
     virtual double denom(const std::string& tag, const int ist, const size_t i) const = 0;
+
+    // Retained-rank & overlap-metric conditioning metadata for exact orthogonal-basis solvers (A1).
+    // Discarded overlap directions (eig_s <= thresh_) occupy [null_begin, null_begin + null_count).
+    virtual size_t retained_rank(const std::string& tag, const int ist) const {
+      (void)ist;
+      return dim_.at(tag);
+    }
+    virtual size_t null_begin(const std::string& tag, const int ist) const {
+      (void)tag; (void)ist;
+      return 0;
+    }
+    virtual size_t null_count(const std::string& tag, const int ist) const {
+      (void)tag; (void)ist;
+      return 0;
+    }
+    virtual double min_retained_ovlp(const std::string& tag, const int ist) const {
+      (void)tag; (void)ist;
+      return 1.0;
+    }
+    virtual double max_retained_ovlp(const std::string& tag, const int ist) const {
+      (void)tag; (void)ist;
+      return 1.0;
+    }
 };
 
 
@@ -78,6 +101,16 @@ class Denom_SSSR : public Denom<DataType> {
     std::map<std::string,std::vector<std::shared_ptr<MatType>>> shalf_;
     std::map<std::string,std::vector<std::shared_ptr<MatType>>> work_;
     std::map<std::string,std::vector<VectorB>> denom_;
+    struct RetainedMeta {
+      size_t rank;
+      size_t null_beg;
+      size_t null_cnt;
+      double min_ovlp;
+      double max_ovlp;
+      RetainedMeta(size_t r = 0, size_t nb = 0, size_t nc = 0, double mn = 1.0, double mx = 1.0)
+        : rank(r), null_beg(nb), null_cnt(nc), min_ovlp(mn), max_ovlp(mx) {}
+    };
+    std::map<std::string,std::vector<RetainedMeta>> retained_;
 
     void set_sblock(const std::string tag, const int jst, const int ist, const btas::TensorView2<DataType> o) override {
       assert(jst == ist && o.size() == shalf_.at(tag)[ist]->size());
@@ -94,6 +127,11 @@ class Denom_SSSR : public Denom<DataType> {
     const ViewType shalf(const std::string tag, const int ist) const { return *(shalf_.at(tag)[ist]); }
     void compute() override;
     double denom(const std::string& tag, const int ist, const size_t i) const override { return denom_.at(tag)[ist](i); }
+    size_t retained_rank(const std::string& tag, const int ist) const override { return retained_.at(tag)[ist].rank; }
+    size_t null_begin(const std::string& tag, const int ist) const override { return retained_.at(tag)[ist].null_beg; }
+    size_t null_count(const std::string& tag, const int ist) const override { return retained_.at(tag)[ist].null_cnt; }
+    double min_retained_ovlp(const std::string& tag, const int ist) const override { return retained_.at(tag)[ist].min_ovlp; }
+    double max_retained_ovlp(const std::string& tag, const int ist) const override { return retained_.at(tag)[ist].max_ovlp; }
 };
 
 

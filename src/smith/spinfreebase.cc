@@ -149,14 +149,23 @@ void SpinFreeMethod<double>::rotate_xms() {
   const int nstates = info_->ciwfn()->nstates();
   Matrix fmn(nstates, nstates);
 
-  for (int ist = 0; ist != nstates; ++ist) {
-    for (int jst = 0; jst <= ist; ++jst) {
-      // first compute 1RDM
-      shared_ptr<const RDM<1>> rdm1;
-      tie(rdm1, ignore) = info_->rdm12(jst, ist);
-      // then assign the dot product: fmn=fij rdm1
-      fmn(ist, jst) = blas::dot_product(fockact_->data(), fockact_->size(), rdm1->data());
-      fmn(jst, ist) = fmn(ist, jst);
+  shared_ptr<Matrix> fmn_fast;
+  if (mpi__->size() == 1 && info_->ciwfn() && info_->external_rdm().empty()) {
+    FCI_bare fci_bare(info_->ciwfn());
+    fmn_fast = fci_bare.compute_xms_fock_matrix_csf(fockact_);
+  }
+  if (fmn_fast) {
+    fmn = *fmn_fast;
+  } else {
+    for (int ist = 0; ist != nstates; ++ist) {
+      for (int jst = 0; jst <= ist; ++jst) {
+        // first compute 1RDM
+        shared_ptr<const RDM<1>> rdm1;
+        tie(rdm1, ignore) = info_->rdm12(jst, ist);
+        // then assign the dot product: fmn=fij rdm1
+        fmn(ist, jst) = blas::dot_product(fockact_->data(), fockact_->size(), rdm1->data());
+        fmn(jst, ist) = fmn(ist, jst);
+      }
     }
   }
 
@@ -348,8 +357,9 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
     if (!info_->sssr() || bra == ket)
       denom->append(bra, ket, rdm1, rdm2, rdm3, rdm4f);
 
-    // then scale rdm4f to compensate
-    rdm4f->scale(rdm4factor);
+    // then scale rdm4f to compensate (rdm4f may be null on off-diagonal SS-SR diag_only pairs)
+    if (rdm4f)
+      rdm4f->scale(rdm4factor);
 
     unique_ptr<double[]> data0(new double[1]);
     data0[0] = bra == ket ? 1.0 : 0.0;
@@ -360,7 +370,9 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
     auto rdm1t = fill_block<2,double>(rdm1, vector<int>(2,nclo), vector<IndexRange>(2,active_));
     auto rdm2t = fill_block<4,double>(rdm2, vector<int>(4,nclo), vector<IndexRange>(4,active_));
     auto rdm3t = fill_block<6,double>(rdm3, vector<int>(6,nclo), vector<IndexRange>(6,active_));
-    auto rdm4ft = fill_block<6,double>(rdm4f, vector<int>(6,nclo), vector<IndexRange>(6,active_));
+    shared_ptr<Tensor_<double>> rdm4ft;
+    if (rdm4f)
+      rdm4ft = fill_block<6,double>(rdm4f, vector<int>(6,nclo), vector<IndexRange>(6,active_));
 
     rdm0all_->emplace(bra, ket, rdm0t);
     rdm1all_->emplace(bra, ket, rdm1t);
@@ -392,7 +404,24 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
   auto store_pair = [&](int bra, int ket, const RealTransitionRDM& rdm) {
     // store_rdms scales four_f in place, so build its Hermitian partner first.
     if (bra != ket) {
-#include "rdm_pair_adjoint.inc"
+      auto one = rdm.one->clone();
+      sort_indices<1,0,0,1,1,1>(rdm.one->data(), one->data(), nact, nact);
+      auto two = rdm.two->clone();
+      sort_indices<1,0,3,2,0,1,1,1>(rdm.two->data(), two->data(), nact, nact, nact, nact);
+      auto three = rdm.three->clone();
+      sort_indices<1,0,3,2,5,4,0,1,1,1>(rdm.three->data(), three->data(), nact, nact, nact, nact, nact, nact);
+      shared_ptr<RDM<3>> four_f;
+      if (rdm.four_f) {
+        four_f = rdm.four_f->clone();
+        sort_indices<1,0,3,2,5,4,0,1,1,1>(rdm.four_f->data(), four_f->data(), nact, nact, nact, nact, nact, nact);
+      }
+      shared_ptr<const RDM<4>> four;
+      if (rdm.four) {
+        auto partner = rdm.four->clone();
+        sort_indices<1,0,3,2,5,4,7,6,0,1,1,1>(rdm.four->data(), partner->data(), nact, nact, nact, nact, nact, nact, nact, nact);
+        four = partner;
+      }
+      store_rdms(ket, bra, one, two, three, four_f, four);
     }
     store_rdms(bra, ket, rdm.one, rdm.two, rdm.three, rdm.four_f, rdm.four);
   };
@@ -442,6 +471,15 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
     FCI_bare fci_bare(info_->ciwfn());
     auto csf_cache = fci_bare.build_csf_rdm_cache(fockact_);
     if (csf_cache) {
+      const string& offdiag_rdm4f_mode = opt_cfg.sssr_offdiag_rdm4f;
+      const bool diag_only_rdm4f = info_->sssr() && info_->method() == "caspt2" && offdiag_rdm4f_mode == "diag_only";
+      const bool check_rdm4f = info_->sssr() && info_->method() == "caspt2" && offdiag_rdm4f_mode == "check";
+      if (diag_only_rdm4f) {
+        cout << "    * SS-SR: diagonal-only rdm4f + exact canonical 3-pair RDM34F" << endl << endl;
+      } else if (check_rdm4f) {
+        cout << "    * SS-SR: checking canonical 3-pair RDM34F against full Gram (keeping diag-only offdiag null)" << endl << endl;
+      }
+
       struct BraBatchJob {
         int bra;
         vector<int> kets;
@@ -449,16 +487,35 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
       };
       vector<int> full_diag_states;
       vector<BraBatchJob> jobs;
-      int previous_bra = -1;
-      for_each_rdm_bra_batch(
-          nstates, build_full_diagonal, width,
-          [&](int state) { full_diag_states.push_back(state); },
-          [&](int bra, const vector<int>& kets) {
-            jobs.push_back(BraBatchJob{bra, kets, jobs.size()});
-            ++batches;
-            if (bra != previous_bra) ++bra_groups;
-            previous_bra = bra;
-          });
+
+      // Near-regular tournament orientation of K_N (5:4 on SA8, exact 3:3 on SA5):
+      // every unordered pair {u, v} (0 <= u <= v < nstates) appears exactly once,
+      // eliminating the 8:1 triangular straggler and unlocking 1-wave 8x2 / 8x3 / 8x4 teams.
+      vector<vector<int>> bra_kets(static_cast<size_t>(nstates));
+      for (int u = 0; u < nstates; ++u) {
+        if (build_full_diagonal) {
+          full_diag_states.push_back(u);
+        } else {
+          bra_kets[static_cast<size_t>(u)].push_back(u);
+        }
+        for (int v = u + 1; v < nstates; ++v) {
+          const int d = v - u;
+          const int owner = (2 * d <= nstates) ? u : v;
+          const int partner = (owner == u) ? v : u;
+          bra_kets[static_cast<size_t>(owner)].push_back(partner);
+        }
+      }
+      for (int b = 0; b < nstates; ++b) {
+        const auto& ks = bra_kets[static_cast<size_t>(b)];
+        if (ks.empty()) continue;
+        ++bra_groups;
+        for (size_t k0 = 0; k0 < ks.size(); k0 += static_cast<size_t>(width)) {
+          const size_t k1 = min<size_t>(ks.size(), k0 + static_cast<size_t>(width));
+          vector<int> chunk(ks.begin() + k0, ks.begin() + k1);
+          jobs.push_back(BraBatchJob{b, std::move(chunk), jobs.size()});
+          ++batches;
+        }
+      }
 
       // Handle any full diagonal states (when direct4 == false) via legacy path first.
       for (int state : full_diag_states)
@@ -474,25 +531,29 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
       const size_t n_jobs = jobs.size();
       vector<vector<RealTransitionRDM>> job_results(n_jobs);
       vector<size_t> job_slabs(n_jobs, 0);
+      vector<double> job_max_d3(n_jobs, 0.0);
+      vector<double> job_max_d4f(n_jobs, 0.0);
 
-      // Compute balanced team count: avoid more teams than floor(total_kets / max_kets)
-      // unless user explicitly requested state_teams, so triangular bra work balances evenly.
+      // With near-regular tournament jobs (max_kets * n_jobs <= 1.5 * total_kets), allow all
+      // n_jobs teams in 1 wave so SA8 runs 8x2/8x3/8x4 and SA5 runs 5x3/5x4/5x6 cleanly.
       size_t total_kets = 0, max_kets = 1;
       for (const auto& jb : jobs) {
         total_kets += jb.kets.size();
         max_kets = max(max_kets, jb.kets.size());
       }
-      const int balanced_cap = max(1, static_cast<int>(total_kets / max_kets));
+      const int balanced_cap = (max_kets * n_jobs * 2 <= total_kets * 3)
+          ? max(1, static_cast<int>(n_jobs))
+          : max(1, static_cast<int>(total_kets / max_kets));
       const size_t p_act = csf_cache->p;
       const size_t half_act = p_act * (p_act + 1) / 2;
       const size_t nact6 = static_cast<size_t>(nact) * nact * nact * nact * nact * nact;
       const size_t slab_par_bytes = 64ull * 1024ull * 1024ull;
       const size_t worker_bytes =
           slab_par_bytes +
-          half_act * (2 * p_act * max_kets) * sizeof(double) +
+          half_act * (p_act * (max_kets + 1)) * sizeof(double) +
           csf_cache->rows * p_act * sizeof(double) +
           4ull * 1024ull * 1024ull;
-      const size_t results_bytes = total_kets * 2 * nact6 * sizeof(double);
+      const size_t results_bytes = (total_kets + (diag_only_rdm4f ? static_cast<size_t>(nstates) : total_kets)) * nact6 * sizeof(double);
       const size_t extra_reserved = csf_cache->bytes() + results_bytes;
       const bool allow_local_par = smith_opt::can_parallel_local_states(opt_cfg, static_cast<int>(n_jobs));
 
@@ -515,15 +576,41 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
         const size_t nk = jb.kets.size();
         vector<RealTransitionRDM> out(nk);
         vector<shared_ptr<const RDM<2>>> rdm2_vec(nk);
+        vector<uint8_t> need_4f(nk, 1);
         for (size_t i = 0; i < nk; ++i) {
           tie(out[i].one, out[i].two) = fci_bare.rdm12_from_csf_cache(*csf_cache, jb.bra, jb.kets[i]);
           rdm2_vec[i] = out[i].two;
+          if (diag_only_rdm4f && jb.bra != jb.kets[i])
+            need_4f[i] = 0;
         }
         size_t slabs_here = 0;
-        auto higher = fci_bare.rdm34f_bra_batch_cached(
-            jb.bra, jb.kets, rdm2_vec, fockact_, *csf_cache, slab_budget, 0, &slabs_here);
-        for (size_t i = 0; i < nk; ++i)
+        auto higher = fci_bare.rdm34f_bra_batch_canonical(
+            jb.bra, jb.kets, need_4f, rdm2_vec, fockact_, *csf_cache, slab_budget, 0, &slabs_here);
+        if (check_rdm4f) {
+          auto ref_higher = fci_bare.rdm34f_bra_batch_cached(
+              jb.bra, jb.kets, rdm2_vec, fockact_, *csf_cache, slab_budget, 0, nullptr);
+          double d3 = 0.0, d4f = 0.0;
+          for (size_t i = 0; i < nk; ++i) {
+            const auto& r3_can = get<0>(higher.at(i));
+            const auto& r4_can = get<1>(higher.at(i));
+            const auto& r3_ref = get<0>(ref_higher.at(i));
+            const auto& r4_ref = get<1>(ref_higher.at(i));
+            for (size_t e = 0; e < r3_can->size(); ++e) {
+              d3 = max(d3, fabs(r3_can->data()[e] - r3_ref->data()[e]));
+              if (r4_can) d4f = max(d4f, fabs(r4_can->data()[e] - r4_ref->data()[e]));
+            }
+          }
+          job_max_d3[job_idx] = d3;
+          job_max_d4f[job_idx] = d4f;
+          if (!std::isfinite(d3) || !std::isfinite(d4f) || d3 > 1.0e-11 || d4f > 1.0e-11) {
+            throw runtime_error("RDM34F_CANONICAL_CHECK failed: discrepancy exceeds 1e-11");
+          }
+        }
+        for (size_t i = 0; i < nk; ++i) {
           tie(out[i].three, out[i].four_f) = higher.at(i);
+          if (check_rdm4f && jb.bra != jb.kets[i])
+            out[i].four_f.reset();
+        }
         job_results[job_idx] = std::move(out);
         job_slabs[job_idx] = slabs_here;
       };
@@ -550,12 +637,25 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
           run_one_job(order[oidx]);
       }
 
+      if (check_rdm4f) {
+        double d3_all = 0.0, d4f_all = 0.0;
+        for (size_t j = 0; j < n_jobs; ++j) {
+          d3_all = max(d3_all, job_max_d3[j]);
+          d4f_all = max(d4f_all, job_max_d4f[j]);
+        }
+        std::printf("RDM34F_CANONICAL_CHECK max_d3=%.3e max_d4f=%.3e\n", d3_all, d4f_all);
+      }
+
       for (size_t j = 0; j < n_jobs; ++j) {
         local_slabs += job_slabs[j];
         std::printf("NATIVE_CSF_RDM34F bra=%d kets=%zu rows=%zu\n",
                     jobs[j].bra, jobs[j].kets.size(), csf_cache->rows);
       }
-      // Release ket cache immediately before building adjoints / RMA tensors / denominators.
+      // Retain bounded StateRdmCache for downstream direct4 / CI_contr reuse on gradient runs;
+      // release immediately on energy-only runs or huge (>512 MiB) active spaces.
+      if (info_->rdm4_eval() && csf_cache->bytes() <= 512ULL * 1024ULL * 1024ULL) {
+        csf_rdm_cache_ = csf_cache;
+      }
       csf_cache.reset();
 
       // Flatten computed upper-triangle pairs for parallel adjoint + denom->append + fill_block.
@@ -636,7 +736,8 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
                                  shared_ptr<const RDM<1>> rdm1, shared_ptr<const RDM<2>> rdm2,
                                  shared_ptr<const RDM<3>> rdm3, shared_ptr<RDM<3>> rdm4f,
                                  shared_ptr<const RDM<4>> rdm4) {
-          rdm4f->scale(rdm4factor);
+          if (rdm4f)
+            rdm4f->scale(rdm4factor);
           unique_ptr<double[]> data0(new double[1]);
           data0[0] = bra == ket ? 1.0 : 0.0;
           auto rdm0t = make_shared<Tensor_<double>>(vector<IndexRange>());
@@ -649,7 +750,8 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
           slot.r1 = fill_block<2,double>(rdm1, vector<int>(2,nclo), vector<IndexRange>(2,active_));
           slot.r2 = fill_block<4,double>(rdm2, vector<int>(4,nclo), vector<IndexRange>(4,active_));
           slot.r3 = fill_block<6,double>(rdm3, vector<int>(6,nclo), vector<IndexRange>(6,active_));
-          slot.r4f = fill_block<6,double>(rdm4f, vector<int>(6,nclo), vector<IndexRange>(6,active_));
+          if (rdm4f)
+            slot.r4f = fill_block<6,double>(rdm4f, vector<int>(6,nclo), vector<IndexRange>(6,active_));
           if (info_->rdm4_eval() && rdm4)
             slot.r4 = fill_block<8,double>(rdm4, vector<int>(8,nclo), vector<IndexRange>(8,active_));
         };
@@ -678,8 +780,11 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
                 sort_indices<1,0,3,2,0,1,1,1>(rdm.two->data(), two->data(), nact, nact, nact, nact);
                 auto three = rdm.three->clone();
                 sort_indices<1,0,3,2,5,4,0,1,1,1>(rdm.three->data(), three->data(), nact, nact, nact, nact, nact, nact);
-                auto four_f = rdm.four_f->clone();
-                sort_indices<1,0,3,2,5,4,0,1,1,1>(rdm.four_f->data(), four_f->data(), nact, nact, nact, nact, nact, nact);
+                shared_ptr<RDM<3>> four_f;
+                if (rdm.four_f) {
+                  four_f = rdm.four_f->clone();
+                  sort_indices<1,0,3,2,5,4,0,1,1,1>(rdm.four_f->data(), four_f->data(), nact, nact, nact, nact, nact, nact);
+                }
                 shared_ptr<const RDM<4>> four;
                 if (rdm.four) {
                   auto partner = rdm.four->clone();
@@ -1016,6 +1121,29 @@ void SpinFreeMethod<DataType>::set_rdm(const int ist, const int jst) {
       rdm4_ = rdm4all_->at(jst, ist);
 
     // ensure that get_block calls are done after RDMs are set in every node
+    mpi__->barrier();
+  }
+}
+
+template<typename DataType>
+void SpinFreeMethod<DataType>::set_rdm_ranks(const int ist, const int jst,
+                                             const bool need_rdm3, const bool need_rdm4f,
+                                             const bool need_rdm4) {
+  if (info_->nact()) {
+    rdm0_ = rdm0all_->at(jst, ist);
+    rdm1_ = rdm1all_->at(jst, ist);
+    rdm2_ = rdm2all_->at(jst, ist);
+    rdm3_ = need_rdm3 ? rdm3all_->at(jst, ist) : nullptr;
+    if (need_rdm3 && !rdm3_)
+      throw logic_error("SpinFreeMethod::set_rdm_ranks: rdm3 requested for unavailable state pair");
+    rdm4f_ = need_rdm4f ? rdm4fall_->at(jst, ist) : nullptr;
+    if (need_rdm4f && !rdm4f_)
+      throw logic_error("SpinFreeMethod::set_rdm_ranks: rdm4f requested for unavailable (off-diagonal SS-SR) state pair");
+    if (info_->rdm4_eval()) {
+      rdm4_ = need_rdm4 ? rdm4all_->at(jst, ist) : nullptr;
+      if (need_rdm4 && !rdm4_)
+        throw logic_error("SpinFreeMethod::set_rdm_ranks: rdm4 requested for unavailable state pair");
+    }
     mpi__->barrier();
   }
 }

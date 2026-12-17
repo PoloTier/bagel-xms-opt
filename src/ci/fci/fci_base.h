@@ -181,6 +181,19 @@ class FCI_base : public Method {
     virtual std::shared_ptr<const Dvec> next_guess() const { return nullptr; }
     virtual void set_next_guess(std::shared_ptr<const Dvec> guess) { (void)guess; }
     virtual std::shared_ptr<const Matrix> csf_roots() const { return nullptr; }
+    // Cached NativeCSF independent residual-audit metadata (eliminates duplicate H*c in CsfRelaxedCISchur::build)
+    // and exact per-macro sigma counters for CASSCF telemetry.
+    virtual bool csf_audit_valid_for(const MOFile* jop_ptr, double res_limit) const {
+      (void)jop_ptr; (void)res_limit; return false;
+    }
+    virtual double last_csf_audit_max_rms() const { return 1.0e9; }
+    virtual double last_csf_sigma_sec() const { return 0.0; }
+    virtual size_t last_fci_davidson_sigma_calls() const { return 0; }
+    virtual size_t last_fci_audit_sigma_calls() const { return 0; }
+    // A3 exact post-semicanonical Givens CI transport verification (1 H*c audit pass, zero Davidson if passed).
+    virtual bool try_accept_rotated_roots(const std::vector<double>& prev_energies, double prev_energy_av) {
+      (void)prev_energies; (void)prev_energy_av; return false;
+    }
 
     virtual std::shared_ptr<const CIWfn> conv_to_ciwfn() const = 0;
     virtual std::shared_ptr<const Reference> conv_to_ref() const = 0;

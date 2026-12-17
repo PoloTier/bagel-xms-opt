@@ -151,6 +151,34 @@ public:
     }
   }
 
+  // Add sum_A S_A * work[:, A] into existing sigma (no zeroing, no dgemm/B*h).
+  void add_reduce_raw(const std::vector<double>& work, double* sigma,
+                      size_t tile = 128, double* reduce_seconds = nullptr) const {
+    if (tile == 0 || tile > size_t(std::numeric_limits<int>::max()))
+      throw std::invalid_argument("invalid CSF sigma row tile");
+    if (work.size() != rows_ * pairs_)
+      throw std::invalid_argument("incompatible CSF sigma work size");
+    using Clock = std::chrono::steady_clock;
+    const auto start = reduce_seconds ? Clock::now() : Clock::time_point{};
+    const int wt = ::bagel::thread_budget::worker_threads();
+    const size_t n_tiles = (rows_ + tile - 1) / tile;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && rows_ * pairs_ >= 16384)
+#endif
+    for (size_t tidx = 0; tidx < n_tiles; ++tidx) {
+      const size_t first = tidx * tile;
+      const size_t last = std::min<size_t>(first + tile, rows_);
+      for (size_t a = 0; a < pairs_; ++a) {
+        const size_t base = a * rows_;
+        const double* w = work.data() + base;
+        for (size_t r = first; r < last; ++r)
+          sigma[r] += symmetric_.dot(base + r, w);
+      }
+    }
+    if (reduce_seconds)
+      *reduce_seconds += std::chrono::duration<double>(Clock::now() - start).count();
+  }
+
   // MOFile has already subtracted the normal-order contraction from h.
   // B[:,A]=S_A c, W=0.5 B V, Hc=B h + sum_A S_A W[:,A].
   void apply(const std::vector<double>& b, const MOFile& jop,

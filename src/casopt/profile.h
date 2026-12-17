@@ -36,6 +36,13 @@ struct CasMacroProfile {
   double orbital_update = 0.0;
   double setup_total = 0.0;
   double macro_total = 0.0;
+  double semicanon_total = 0.0;
+  size_t fci_dav_sigmas = 0;
+  size_t fci_audit_sigmas = 0;
+  size_t schur_build_sigmas = 0;
+  size_t schur_cg_sigmas = 0;
+  size_t semicanon_sigmas = 0;
+  int semicanon_direct_hit = 0;
 
   void print(std::ostream& os) const {
     std::ostringstream ss;
@@ -51,7 +58,14 @@ struct CasMacroProfile {
        << ",K=" << micro_exchange << ",Q=" << micro_q_resp
        << ",1e=" << micro_fock_1e << ",ah=" << micro_aughess << ")"
        << " upd=" << orbital_update << "s"
-       << " total=" << macro_total << "s";
+       << " total=" << macro_total << "s"
+       << " semi=" << semicanon_total << "s"
+       << " | sigmas(dav=" << fci_dav_sigmas
+       << ",audit=" << fci_audit_sigmas
+       << ",schur_bld=" << schur_build_sigmas
+       << ",schur_cg=" << schur_cg_sigmas
+       << ",semi=" << semicanon_sigmas
+       << ",semi_hit=" << semicanon_direct_hit << ")";
     os << ss.str() << std::endl;
   }
 };

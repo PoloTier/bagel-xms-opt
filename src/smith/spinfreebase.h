@@ -32,6 +32,7 @@
 #include <chrono>
 #include <tuple>
 #include <src/ci/fci/civec.h>
+#include <src/ci/fci/csf_rdm4.h>
 #include <src/util/vec.h>
 #include <src/smith/denom.h>
 #include <src/smith/multitensor.h>
@@ -92,8 +93,13 @@ class SpinFreeMethod {
     std::shared_ptr<Vec<Tensor_<DataType>>> rdm3all_;
     std::shared_ptr<Vec<Tensor_<DataType>>> rdm4all_;
     std::shared_ptr<Vec<Tensor_<DataType>>> rdm4fall_;
+    // Reusable NativeCSF ket intermediates C(s), D(s), F(s) retained for downstream CI_contr/direct4 when bounded.
+    std::shared_ptr<const csf_rdm4::StateRdmCache> csf_rdm_cache_;
     // the function to set RDMs to rdm1_, rdm2_, etc
     void set_rdm(const int jst, const int ist);
+    // Rank-aware RDM setter with explicit read-trap if a required rank is null/unavailable.
+    void set_rdm_ranks(const int ist, const int jst,
+                       bool need_rdm3 = true, bool need_rdm4f = true, bool need_rdm4 = false);
 
     // rdm ci derivatives
     std::shared_ptr<VecType> rdm0deriv_;
@@ -149,6 +155,8 @@ class SpinFreeMethod {
 
     std::shared_ptr<const SMITH_Info<DataType>> info() const { return info_; }
     std::shared_ptr<const MatType> coeff() const { return coeff_; }
+    std::shared_ptr<const csf_rdm4::StateRdmCache> csf_rdm_cache() const { return csf_rdm_cache_; }
+    void release_csf_rdm_cache() { csf_rdm_cache_.reset(); }
 
     double e0() const { return e0_; }
     std::vector<double> e0all() const { return e0all_; }

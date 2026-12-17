@@ -24,6 +24,7 @@
 
 #include <src/util/math/aughess.h>
 #include <src/util/math/step_restrict_bfgs.h>
+#include <src/util/namd/atomic_following_transport.h>
 #include <src/util/parallel/thread_budget.h>
 #include <src/scf/hf/fock.h>
 #include <src/multi/casscf/qvec.h>
@@ -210,10 +211,32 @@ void CASSecond::compute() {
   };
 
   const bool print_ci_all_iters = idata_->get<bool>("print_ci_all_iters", casopt_cfg.print_ci_all_iters);
+  int last_macro_iters = 0;
+  if (auto* namd_ctx = ::bagel::namd::active_context()) {
+    if (fci_ && nact_ && external_rdm_.empty()) {
+      if (auto ci_g = namd_ctx->prepare_casscf_ci_guess(geom_, coeff_, fci_->det(), nclosed_, nact_, nstate_))
+        fci_->set_next_guess(ci_g);
+    }
+    if (want_sosci_lbfgs) {
+      std::vector<::bagel::namd::BfgsWarmStartPair> ws_pairs;
+      double ws_tr = casopt_cfg.trust_radius;
+      if (namd_ctx->prepare_casscf_bfgs_warmstart(geom_, coeff_, nclosed_, nact_, nvirt_, ws_pairs, ws_tr)) {
+        sosci_state.trust_radius = ws_tr;
+        for (auto& p : ws_pairs) {
+          casopt::SoSciLbfgsState::Pair sp;
+          sp.s = std::move(p.s);
+          sp.y = std::move(p.y);
+          sp.rho = p.rho;
+          sosci_state.history.push_back(std::move(sp));
+        }
+      }
+    }
+  }
   muffle_->mute();
   {
   FCI_base::ScopedSuppressCIPrint ci_print_guard(fci_.get(), !print_ci_all_iters);
   for (int iter = 0; iter != max_iter_; ++iter) {
+    ++last_macro_iters;
     const double t_macro_wall0 = casopt::now_sec();
     const bool do_prof = casopt_cfg.enabled && casopt_cfg.profile;
     if (do_prof) ++casopt_prof.n_macro;
@@ -237,6 +260,10 @@ void CASSecond::compute() {
       Timer fci_time(0);
       if (external_rdm_.empty()) {
         fci_->compute();
+        if (do_prof) {
+          casopt_prof.fci_dav_sigmas += fci_->last_fci_davidson_sigma_calls();
+          casopt_prof.fci_audit_sigmas += fci_->last_fci_audit_sigma_calls();
+        }
         fci_->compute_rdm12();
       } else {
         if (iter != 0)
@@ -914,6 +941,10 @@ void CASSecond::compute() {
     if (do_prof) casopt_prof.orbital_update += casopt::now_sec() - tupd0;
 
     const double macro_wall_sec = casopt::now_sec() - t_macro_wall0;
+    if (do_prof && use_csf_ci_schur) {
+      casopt_prof.schur_build_sigmas += csf_ci_schur.total_build_sigma_calls;
+      casopt_prof.schur_cg_sigmas += csf_ci_schur.total_cg_sigma_calls;
+    }
     const bool used_schur_now = use_ci_schur || use_csf_ci_schur;
     prev_step_used_schur = used_schur_now;
     prev_step_used_csf_schur = use_csf_ci_schur;
@@ -946,12 +977,12 @@ void CASSecond::compute() {
     }
   }
   muffle_->unmute();
-  if (casopt_cfg.enabled && casopt_cfg.profile && mpi__->rank() == 0) {
+  if (casopt_cfg.enabled && casopt_cfg.profile) {
     casopt_prof.macro_total = casopt::now_sec() - t_cas_all0;
-    casopt_prof.print(cout);
   }
 
   // block diagonalize coeff_ in nclosed and nvirt
+  const double t_semi0 = (casopt_cfg.enabled && casopt_cfg.profile) ? casopt::now_sec() : 0.0;
   if (max_iter_ > 0) {
     shared_ptr<Matrix> active_trans;
     auto tmp = semi_canonical_orb(&active_trans);
@@ -967,8 +998,38 @@ void CASSecond::compute() {
   // update construct Jop from scratch
   if (nact_ && external_rdm_.empty()) {
     fci_->update(coeff_);
-    fci_->compute();
+    // A3 exact post-semicanonical Givens CI transport verification:
+    // verifies orthonormality + 1 exact H'*C audit + ordering + energy invariance,
+    // skipping redundant Davidson when all checks pass (seamless fallback otherwise).
+    const bool direct_ok = converged && casopt_cfg.enabled &&
+                           fci_->try_accept_rotated_roots(energy_, energy_av());
+    if (!direct_ok) {
+      fci_->compute();
+    }
+    if (casopt_cfg.enabled && casopt_cfg.profile) {
+      casopt_prof.semicanon_direct_hit = direct_ok ? 1 : 0;
+      casopt_prof.semicanon_sigmas += fci_->last_fci_davidson_sigma_calls() + fci_->last_fci_audit_sigma_calls();
+    }
     fci_->compute_rdm12();
+  }
+  if (auto* namd_ctx = ::bagel::namd::active_context()) {
+    std::vector<::bagel::namd::BfgsWarmStartPair> bfgs_out;
+    bfgs_out.reserve(sosci_state.history.size());
+    for (const auto& p : sosci_state.history) {
+      ::bagel::namd::BfgsWarmStartPair bp;
+      bp.s = p.s;
+      bp.y = p.y;
+      bp.rho = p.rho;
+      bfgs_out.push_back(std::move(bp));
+    }
+    namd_ctx->record_casscf_converged(
+        geom_, coeff_, (nact_ && fci_ && external_rdm_.empty()) ? fci_->conv_to_ciwfn() : nullptr,
+        energy_, nclosed_, nact_, nvirt_, last_macro_iters, bfgs_out,
+        want_sosci_lbfgs ? sosci_state.trust_radius : tr_radius);
+  }
+  if (casopt_cfg.enabled && casopt_cfg.profile && mpi__->rank() == 0) {
+    casopt_prof.semicanon_total = casopt::now_sec() - t_semi0;
+    casopt_prof.print(cout);
   }
 
   // Explicitly release PackedWhitenedDF, CasMicroScratch & SymmetricAOTHCK before returning to CASPT2 / Z-CASSCF!

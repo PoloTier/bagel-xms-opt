@@ -6,6 +6,7 @@
 #include <src/df/df.h>
 #include <src/util/f77.h>
 #include <src/util/parallel/resources.h>
+#include <src/util/parallel/thread_budget.h>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -184,12 +185,15 @@ struct PackedWhitenedDF {
 
 // Direct 1-rank raw AO half-transform (zero DFBlock/BTAS overhead, zero apply_J!):
 //   out_RX(Q, i, nu) = sum_mu B_raw(Q, mu, nu) * X(mu, i)
+// Respects nested thread budgets via thread_budget::worker_threads() and outputs
+// contiguous (q * k) x n column-major layout directly consumable by giant BLAS-3 DGEMMs.
 inline void raw_half_transform_direct(
     const double* B_raw, const int q, const int n,
     const double* X, const int ldX, const int k,
     double* out_RX /* q * k * n */) {
   if (k <= 0) return;
-  const int nthr = std::min(static_cast<int>(resources__->max_num_threads()), n);
+  const int wt = ::bagel::thread_budget::worker_threads();
+  const int nthr = std::min(wt, std::max(1, n));
 #ifdef _OPENMP
   #pragma omp parallel num_threads(nthr) if (nthr > 1 && !omp_in_parallel())
 #endif

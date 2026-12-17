@@ -61,15 +61,31 @@ bool dsyevd_inplace(double* a, const int ni, double* w) {
   return (info == 0);
 }
 
+struct DenomMetaOut {
+  size_t rank = 0;
+  size_t null_beg = 0;
+  size_t null_cnt = 0;
+  double min_ovlp = 1.0;
+  double max_ovlp = 1.0;
+};
+
 // Exact canonical orthogonalization + reduced-rank divide-and-conquer (dsyevd_) for real Denom_SSSR:
 //   S = U_+ D_+ U_+^T (d_k > thresh), X = U_+ D_+^{-1/2} (n x r),
 //   M_r = X^T W X = Q diag(eig_m) Q^T (r x r), Y = X Q (n x r),
 //   shalf_out = [Y_neg^T ; 0_{(n-r) x n} ; Y_pos^T], denom_out = [eig_neg ; 0 ; eig_pos].
 // Mathematically identical to S^{-1/2} W S^{-1/2} = V diag(denom) V^T, shalf = V^T S^{-1/2},
-// while eliminating null-space noise and replacing two (n x n) dsyev_ calls with one (n x n) dsyevd_
-// + one reduced (r x r) dsyevd_!
+// while eliminating null-space noise, recording exact retained-rank & overlap conditioning metadata,
+// and replacing two (n x n) dsyev_ calls with one (n x n) dsyevd_ + one reduced (r x r) dsyevd_!
 void solve_denom_job_exact(shared_ptr<Matrix>& shalf_ptr, const shared_ptr<Matrix>& work_ptr,
-                           VectorB& denom_out, const size_t n, const double thresh) {
+                           VectorB& denom_out, const size_t n, const double thresh,
+                           DenomMetaOut* meta_out = nullptr) {
+  if (meta_out) {
+    meta_out->rank = n;
+    meta_out->null_beg = 0;
+    meta_out->null_cnt = 0;
+    meta_out->min_ovlp = 1.0;
+    meta_out->max_ovlp = 1.0;
+  }
   if (n == 0) return;
   auto fallback = [&]() {
     Matrix s(n, n, true);
@@ -81,10 +97,6 @@ void solve_denom_job_exact(shared_ptr<Matrix>& shalf_ptr, const shared_ptr<Matri
     tmp.diagonalize(denom_out);
     shalf_ptr = make_shared<Matrix>(tmp % s);
   };
-  if (n < 32) {
-    fallback();
-    return;
-  }
 
   const int ni = static_cast<int>(n);
   std::vector<double> s_buf(n * n);
@@ -105,6 +117,13 @@ void solve_denom_job_exact(shared_ptr<Matrix>& shalf_ptr, const shared_ptr<Matri
   out_shalf->zero();
   denom_out.zero();
   if (r == 0) {
+    if (meta_out) {
+      meta_out->rank = 0;
+      meta_out->null_beg = 0;
+      meta_out->null_cnt = n;
+      meta_out->min_ovlp = 0.0;
+      meta_out->max_ovlp = 0.0;
+    }
     shalf_ptr = out_shalf;
     return;
   }
@@ -155,11 +174,26 @@ void solve_denom_job_exact(shared_ptr<Matrix>& shalf_ptr, const shared_ptr<Matri
     for (size_t j = 0; j < n_neg; ++j) col[j] = Y[mu + n * j];
     for (size_t j = n_neg; j < r; ++j) col[j + n_zero] = Y[mu + n * j];
   }
+  if (meta_out) {
+    meta_out->rank = r;
+    meta_out->null_beg = n_neg;
+    meta_out->null_cnt = n_zero;
+    meta_out->min_ovlp = eig_s[active.front()];
+    meta_out->max_ovlp = eig_s[active.back()];
+  }
   shalf_ptr = out_shalf;
 }
 
 void solve_denom_job_exact(shared_ptr<ZMatrix>& shalf_ptr, const shared_ptr<ZMatrix>& work_ptr,
-                           VectorB& denom_out, const size_t n, const double thresh) {
+                           VectorB& denom_out, const size_t n, const double thresh,
+                           DenomMetaOut* meta_out = nullptr) {
+  if (meta_out) {
+    meta_out->rank = n;
+    meta_out->null_beg = 0;
+    meta_out->null_cnt = 0;
+    meta_out->min_ovlp = 1.0;
+    meta_out->max_ovlp = 1.0;
+  }
   if (n == 0) return;
   ZMatrix s(n, n, true);
   ZMatrix w(n, n, true);
@@ -214,6 +248,12 @@ Denom_SSSR<DataType>::Denom_SSSR(shared_ptr<const MatType> fock, const int nstat
   work_["xh"] = vector<shared_ptr<MatType>>();
   work_["xxh"] = vector<shared_ptr<MatType>>();
   work_["xhh"] = vector<shared_ptr<MatType>>();
+
+  const char* all_tags[7] = {"x", "h", "xx", "hh", "xh", "xxh", "xhh"};
+  for (int t = 0; t < 7; ++t) {
+    const string tag(all_tags[t]);
+    retained_[tag].assign(static_cast<size_t>(nstates), RetainedMeta{dim_.at(tag), 0, 0, 1.0, 1.0});
+  }
 
   for (int i = 0; i != nstates; ++i) {
     denom_["x"].emplace_back(dim_.at("x"));
@@ -482,7 +522,25 @@ void Denom<DataType>::append(const int jst, const int ist, shared_ptr<const RDM<
       this->set_wblock("xh", jst, ist, work);
     }
 
-  } { // xxh
+  }
+  // Shared active Fock-contracted 3-RDM intermediates reused by both xxh and xhh (exact, zero recomputation!)
+  shared_ptr<RDM<2,DataType>> shared_frdm3 = rdm2->clone();
+  {
+    auto rdm3v = group(group(*rdm3, 4, 6), 0, 4);
+    auto frdm3v = group(*shared_frdm3, 0, 4);
+    btas::contract(1.0, rdm3v, {0, 1}, group(*fock_, 0, 2), {1}, 0.0, frdm3v, {0});
+  }
+  shared_ptr<RDM<3,DataType>> shared_grdm3 = rdm3->clone();
+  {
+    auto grdm3v = group(*shared_grdm3, 0, 5);
+    btas::contract(1.0, group(*rdm3, 0, 5), {0, 1}, *fock_, {2, 1}, 0.0, grdm3v, {0, 2});
+  }
+  shared_ptr<RDM<3,DataType>> shared_hrdm3 = rdm3->clone();
+  {
+    auto hrdm3v = group(*shared_hrdm3, 1, 6);
+    btas::contract(1.0, group(*rdm3, 1, 6), {0, 1}, *fock_, {0, 2}, 0.0, hrdm3v, {2, 1});
+  }
+  { // xxh
     const size_t dim = dim_.at("xxh");
     shared_ptr<RDM<3,DataType>> ovl = rdm3->copy();
     for (int i5 = 0; i5 != nact; ++i5)
@@ -494,7 +552,6 @@ void Denom<DataType>::append(const int jst, const int ist, shared_ptr<const RDM<
     sort_indices<4,0,1,5,3,2,0,1,1,1>(ovl->data(), shalf->data(), nact, nact, nact, nact, nact, nact);
     this->set_sblock("xxh", jst, ist, *shalf);
 
-    // TODO a littile of duplication. Maybe should merge with xhh below
     shared_ptr<RDM<3,DataType>> fr4 = rdm4f->copy();
     for (int i4 = 0; i4 != nact; ++i4)
       for (int i3 = 0; i3 != nact; ++i3) {
@@ -506,30 +563,16 @@ void Denom<DataType>::append(const int jst, const int ist, shared_ptr<const RDM<
       }
     // terms with frdm3(....) = rdm3(....ij) * f(i,j)
     {
-      shared_ptr<RDM<2,DataType>> frdm3 = rdm2->clone();
-      auto rdm3v = group(group(*rdm3,4,6),0,4);
-      auto frdm3v = group(*frdm3,0,4);
-      btas::contract(1.0, rdm3v, {0,1}, group(*fock_,0,2), {1}, 0.0, frdm3v, {0});
       for (int i7 = 0; i7 != nact; ++i7)
         for (int i0 = 0; i0 != nact; ++i0)
           for (int i6 = 0; i6 != nact; ++i6)
             for (int i5 = 0; i5 != nact; ++i5)
-              blas::ax_plus_y_n(1.0, frdm3->element_ptr(0, i6, i0, i7), nact, fr4->element_ptr(0, i5, i5, i6, i0, i7));
+              blas::ax_plus_y_n(1.0, shared_frdm3->element_ptr(0, i6, i0, i7), nact, fr4->element_ptr(0, i5, i5, i6, i0, i7));
     }
     // terms with grdm3(.....i) = rdm3(.....j) * f(i,j)
-    {
-      shared_ptr<RDM<3,DataType>> grdm3 = rdm3->clone();
-      auto grdm3v = group(*grdm3,0,5);
-      btas::contract(1.0, group(*rdm3,0,5), {0,1}, *fock_, {2,1}, 0.0, grdm3v, {0,2});
-      sort_indices<1,0,1,1,1,1>(grdm3->data(), fr4->data(), nact*nact*nact*nact, nact*nact);
-    }
+    sort_indices<1,0,1,1,1,1>(shared_grdm3->data(), fr4->data(), nact*nact*nact*nact, nact*nact);
     // terms with hrdm3(j.....) = rdm3(i.....) * f(i,j)
-    {
-      shared_ptr<RDM<3,DataType>> hrdm3 = rdm3->clone();
-      auto hrdm3v = group(*hrdm3,1,6);
-      btas::contract(1.0, group(*rdm3,1,6), {0,1}, *fock_, {0,2}, 0.0, hrdm3v, {2,1});
-      sort_indices<1,0,2,1,1,1,1>(hrdm3->data(), fr4->data(), nact*nact, nact*nact, nact*nact);
-    }
+    sort_indices<1,0,2,1,1,1,1>(shared_hrdm3->data(), fr4->data(), nact*nact, nact*nact, nact*nact);
     auto fss = make_shared<MatType>(dim, dim);
     sort_indices<4,0,1,5,3,2,0,1,1,1>(fr4->data(), fss->data(), nact, nact, nact, nact, nact, nact);
     this->set_wblock("xxh", jst, ist, *fss);
@@ -561,11 +604,6 @@ void Denom<DataType>::append(const int jst, const int ist, shared_ptr<const RDM<
 
     // terms with 1 or 2RDM intermediates
     {
-      shared_ptr<RDM<2,DataType>> frdm3 = rdm2->clone();
-      auto rdm3v = group(group(*rdm3,4,6),0,4);
-      auto frdm3v = group(*frdm3,0,4);
-      btas::contract(1.0, rdm3v, {0,1}, group(*fock_,0,2), {1}, 0.0, frdm3v, {0});
-
       shared_ptr<RDM<1,DataType>> frdm2 = rdm1->clone();
       auto rdm2v = group(group(*rdm2,2,4),0,2);
       auto frdm2v = group(*frdm2,0,2);
@@ -588,15 +626,15 @@ void Denom<DataType>::append(const int jst, const int ist, shared_ptr<const RDM<
           blas::ax_plus_y_n(-1.0, grdm2t->element_ptr(0,0,0, i7), nact*nact*nact, fr4->element_ptr(0,0,0, i6, i6, i7));
           blas::ax_plus_y_n(-1.0, hrdm2t->element_ptr(0,0,0, i7), nact*nact*nact, fr4->element_ptr(0,0,0, i6, i6, i7));
           for (int i2 = 0; i2 != nact; ++i2) {
-            blas::ax_plus_y_n(-1.0, frdm3->element_ptr(0,0, i6, i7), nact*nact, fr4->element_ptr(0,0, i6, i2, i2, i7));
-            blas::ax_plus_y_n(fac2, frdm3->element_ptr(0,0, i6, i7), nact*nact, fr4->element_ptr(0,0, i2, i2, i6, i7));
+            blas::ax_plus_y_n(-1.0, shared_frdm3->element_ptr(0,0, i6, i7), nact*nact, fr4->element_ptr(0,0, i6, i2, i2, i7));
+            blas::ax_plus_y_n(fac2, shared_frdm3->element_ptr(0,0, i6, i7), nact*nact, fr4->element_ptr(0,0, i2, i2, i6, i7));
             blas::ax_plus_y_n(fac2, frdm2->element_ptr(0, i7), nact, fr4->element_ptr(0, i6, i2, i2, i6, i7));
             blas::ax_plus_y_n(-1.0, frdm2->element_ptr(0, i7), nact, fr4->element_ptr(0, i2, i2, i6, i6, i7));
             blas::ax_plus_y_n(fac2, grdm2t->element_ptr(0,0, i6, i7), nact*nact, fr4->element_ptr(0,0, i2, i2, i6, i7));
             blas::ax_plus_y_n(fac2, hrdm2t->element_ptr(0,0, i6, i7), nact*nact, fr4->element_ptr(0,0, i2, i2, i6, i7));
             for (int i5 = 0; i5 != nact; ++i5) {
-              blas::ax_plus_y_n(-1.0, frdm3->element_ptr(0, i7, i5, i2), nact, fr4->element_ptr(0, i6, i5, i2, i6, i7));
-              blas::ax_plus_y_n(-1.0, frdm3->element_ptr(0, i2, i6, i7), nact, fr4->element_ptr(0, i5, i5, i2, i6, i7));
+              blas::ax_plus_y_n(-1.0, shared_frdm3->element_ptr(0, i7, i5, i2), nact, fr4->element_ptr(0, i6, i5, i2, i6, i7));
+              blas::ax_plus_y_n(-1.0, shared_frdm3->element_ptr(0, i2, i6, i7), nact, fr4->element_ptr(0, i5, i5, i2, i6, i7));
               blas::ax_plus_y_n(-1.0,  grdm2->element_ptr(0, i7, i2, i5), nact, fr4->element_ptr(0, i6, i2, i5, i6, i7));
               blas::ax_plus_y_n(-1.0, grdm2t->element_ptr(0, i5, i6, i7), nact, fr4->element_ptr(0, i2, i2, i5, i6, i7));
               blas::ax_plus_y_n(-1.0, hrdm2t->element_ptr(0, i7, i5, i2), nact, fr4->element_ptr(0, i6, i5, i2, i6, i7));
@@ -607,21 +645,11 @@ void Denom<DataType>::append(const int jst, const int ist, shared_ptr<const RDM<
       }
     }
     // terms with grdm3(.....i) = rdm3(.....j) * f(i,j)
-    {
-      shared_ptr<RDM<3,DataType>> grdm3 = rdm3->clone();
-      auto grdm3v = group(*grdm3,0,5);
-      btas::contract(1.0, group(*rdm3,0,5), {0,1}, *fock_, {2,1}, 0.0, grdm3v, {0,2});
-      sort_indices<1,0,1,1,-1,1>(grdm3->data(), fr4->data(), nact*nact*nact*nact, nact*nact);
-      sort_indices<0,2,1,1,1,-1,1>(grdm3->data(), fr4->data(), nact*nact, nact*nact, nact*nact);
-    }
+    sort_indices<1,0,1,1,-1,1>(shared_grdm3->data(), fr4->data(), nact*nact*nact*nact, nact*nact);
+    sort_indices<0,2,1,1,1,-1,1>(shared_grdm3->data(), fr4->data(), nact*nact, nact*nact, nact*nact);
     // terms with hrdm3(j.....) = rdm3(i.....) * f(i,j)
-    {
-      shared_ptr<RDM<3,DataType>> hrdm3 = rdm3->clone();
-      auto hrdm3v = group(*hrdm3,1,6);
-      btas::contract(1.0, group(*rdm3,1,6), {0,1}, *fock_, {0,2}, 0.0, hrdm3v, {2,1});
-      sort_indices<1,0,1,1,-1,1>(hrdm3->data(), fr4->data(), nact*nact, nact*nact*nact*nact);
-      sort_indices<1,0,2,1,1,-1,1>(hrdm3->data(), fr4->data(), nact*nact, nact*nact, nact*nact);
-    }
+    sort_indices<1,0,1,1,-1,1>(shared_hrdm3->data(), fr4->data(), nact*nact, nact*nact*nact*nact);
+    sort_indices<1,0,2,1,1,-1,1>(shared_hrdm3->data(), fr4->data(), nact*nact, nact*nact, nact*nact);
 
     for (int i4 = 0; i4 != nact; ++i4)
       for (int i3 = 0; i3 != nact; ++i3) {
@@ -702,17 +730,26 @@ template<typename DataType>
 void Denom_SSSR<DataType>::compute() {
   const auto& opt_cfg = ::bagel::smith_opt::active_config();
   const bool use_par = ::bagel::smith_opt::can_parallel_local_states(opt_cfg, static_cast<int>(nstates_) * 7);
-  if (use_par) {
-    struct DenomJob {
-      shared_ptr<MatType>* shalf;
-      shared_ptr<MatType>* work;
-      VectorB* denom;
-      size_t dim;
-    };
-    auto solve_job = [this](DenomJob& job) {
-      solve_denom_job_exact(*job.shalf, *job.work, *job.denom, job.dim, thresh_);
-    };
+  struct DenomJob {
+    shared_ptr<MatType>* shalf;
+    shared_ptr<MatType>* work;
+    VectorB* denom;
+    RetainedMeta* meta;
+    size_t dim;
+  };
+  auto solve_job = [this](DenomJob& job) {
+    DenomMetaOut m;
+    solve_denom_job_exact(*job.shalf, *job.work, *job.denom, job.dim, thresh_, &m);
+    if (job.meta) {
+      job.meta->rank = m.rank;
+      job.meta->null_beg = m.null_beg;
+      job.meta->null_cnt = m.null_cnt;
+      job.meta->min_ovlp = m.min_ovlp;
+      job.meta->max_ovlp = m.max_ovlp;
+    }
+  };
 
+  if (use_par) {
     // Split heavy nact^3 sectors ("xxh", "xhh") from light sectors ("xh", "xx", "hh", "x", "h")
     // so heavy eigenproblems launch FIRST (LPT) with optimal 1-wave nested MKL threading
     // (e.g. 16x2 on 32c for SA8, 10x3 for SA5, 4x8 for SA2) instead of leaving cores idle on tail.
@@ -726,19 +763,21 @@ void Denom_SSSR<DataType>::compute() {
       auto& sv = shalf_.at(heavy_keys[k]);
       auto& wv = work_.at(heavy_keys[k]);
       auto& dv = denom_.at(heavy_keys[k]);
+      auto& mv = retained_.at(heavy_keys[k]);
       const size_t dim = dim_.at(heavy_keys[k]);
       if (dim > heavy_max_dim) heavy_max_dim = dim;
       for (size_t ist = 0; ist < nstates_; ++ist)
-        heavy_jobs.push_back(DenomJob{&sv[ist], &wv[ist], &dv[ist], dim});
+        heavy_jobs.push_back(DenomJob{&sv[ist], &wv[ist], &dv[ist], &mv[ist], dim});
     }
     for (int k = 0; k < 5; ++k) {
       auto& sv = shalf_.at(light_keys[k]);
       auto& wv = work_.at(light_keys[k]);
       auto& dv = denom_.at(light_keys[k]);
+      auto& mv = retained_.at(light_keys[k]);
       const size_t dim = dim_.at(light_keys[k]);
       if (dim > light_max_dim) light_max_dim = dim;
       for (size_t ist = 0; ist < nstates_; ++ist)
-        light_jobs.push_back(DenomJob{&sv[ist], &wv[ist], &dv[ist], dim});
+        light_jobs.push_back(DenomJob{&sv[ist], &wv[ist], &dv[ist], &mv[ist], dim});
     }
 
     const int total_p = ::bagel::thread_budget::total_threads();
@@ -778,47 +817,17 @@ void Denom_SSSR<DataType>::compute() {
     work_ = decltype(work_)();
     return;
   }
-  for (int ist = 0; ist != nstates_; ++ist) {
-    shalf_["x"][ist]->inverse_half(thresh_);
-    MatType tmp(*shalf_["x"][ist] % *work_["x"][ist] * *shalf_["x"][ist]);
-    tmp.diagonalize(denom_["x"][ist]);
-    shalf_["x"][ist] = make_shared<MatType>(tmp % *shalf_["x"][ist]);
-  }
-  for (int ist = 0; ist != nstates_; ++ist) {
-    shalf_["h"][ist]->inverse_half(thresh_);
-    MatType tmp(*shalf_["h"][ist] % *work_["h"][ist] * *shalf_["h"][ist]);
-    tmp.diagonalize(denom_["h"][ist]);
-    shalf_["h"][ist] = make_shared<MatType>(tmp % *shalf_["h"][ist]);
-  }
-  for (int ist = 0; ist != nstates_; ++ist) {
-    shalf_["xx"][ist]->inverse_half(thresh_);
-    MatType tmp(*shalf_["xx"][ist] % *work_["xx"][ist] * *shalf_["xx"][ist]);
-    tmp.diagonalize(denom_["xx"][ist]);
-    shalf_["xx"][ist] = make_shared<MatType>(tmp % *shalf_["xx"][ist]);
-  }
-  for (int ist = 0; ist != nstates_; ++ist) {
-    shalf_["hh"][ist]->inverse_half(thresh_);
-    MatType tmp(*shalf_["hh"][ist] % *work_["hh"][ist] * *shalf_["hh"][ist]);
-    tmp.diagonalize(denom_["hh"][ist]);
-    shalf_["hh"][ist] = make_shared<MatType>(tmp % *shalf_["hh"][ist]);
-  }
-  for (int ist = 0; ist != nstates_; ++ist) {
-    shalf_["xh"][ist]->inverse_half(thresh_);
-    MatType tmp(*shalf_["xh"][ist] % *work_["xh"][ist] * *shalf_["xh"][ist]);
-    tmp.diagonalize(denom_["xh"][ist]);
-    shalf_["xh"][ist] = make_shared<MatType>(tmp % *shalf_["xh"][ist]);
-  }
-  for (int ist = 0; ist != nstates_; ++ist) {
-    shalf_["xxh"][ist]->inverse_half(thresh_);
-    MatType tmp(*shalf_["xxh"][ist] % *work_["xxh"][ist] * *shalf_["xxh"][ist]);
-    tmp.diagonalize(denom_["xxh"][ist]);
-    shalf_["xxh"][ist] = make_shared<MatType>(tmp % *shalf_["xxh"][ist]);
-  }
-  for (int ist = 0; ist != nstates_; ++ist) {
-    shalf_["xhh"][ist]->inverse_half(thresh_);
-    MatType tmp(*shalf_["xhh"][ist] % *work_["xhh"][ist] * *shalf_["xhh"][ist]);
-    tmp.diagonalize(denom_["xhh"][ist]);
-    shalf_["xhh"][ist] = make_shared<MatType>(tmp % *shalf_["xhh"][ist]);
+  const char* serial_keys[7] = {"x", "h", "xx", "hh", "xh", "xxh", "xhh"};
+  for (int k = 0; k < 7; ++k) {
+    auto& sv = shalf_.at(serial_keys[k]);
+    auto& wv = work_.at(serial_keys[k]);
+    auto& dv = denom_.at(serial_keys[k]);
+    auto& mv = retained_.at(serial_keys[k]);
+    const size_t dim = dim_.at(serial_keys[k]);
+    for (size_t ist = 0; ist < nstates_; ++ist) {
+      DenomJob job{&sv[ist], &wv[ist], &dv[ist], &mv[ist], dim};
+      solve_job(job);
+    }
   }
   work_ = decltype(work_)();
 }

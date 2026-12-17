@@ -279,6 +279,10 @@ public:
   void double_slab_transposed(const double* first, const double* first_T, size_t offset, size_t count, double* out) const {
     csf_double_plan::fill_from_transposed(excitations_,first,first_T,header_[0],ncsf(),offset,count,out);
   }
+
+  void double_slab_transposed_hi_outer(const double* first, const double* first_T, size_t offset, size_t count, double* out) const {
+    csf_double_plan::fill_from_transposed_hi_outer(excitations_,first,first_T,header_[0],ncsf(),offset,count,out);
+  }
 };
 
 // Scoped precomputed ket intermediates C(s), D(s)=E_ij C(s), F(s)=E_kl(f*D(s)) - sum_j f_lj D_kj(s)

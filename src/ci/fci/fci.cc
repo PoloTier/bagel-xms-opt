@@ -328,9 +328,104 @@ void FCI::rotate_next_guess(shared_ptr<const Matrix> trans) {
 }
 
 
+bool FCI::try_accept_rotated_roots(const vector<double>& prev_energies, const double prev_energy_av) {
+  if (!idata_ || !native_csf::requested(idata_) || !next_guess_ || !jop_ || !det_) return false;
+  if (mpi__->size() != 1 || nelea_ != neleb_ || norb_ <= 0 || jop_->hz() || nstate_ < 1) return false;
+  const auto path = idata_->get<string>("csf_table");
+  const auto table = csf_rdm4::load(path.c_str(), norb_, nelea_, neleb_, det_->size());
+  const size_t nrows = table->ncsf();
+  const int total_p = ::bagel::thread_budget::total_threads();
+  const int st_teams = (nstate_ > 1 && total_p > 1 && nrows >= 512)
+      ? std::min(nstate_, total_p) : 1;
+  const int st_inner = std::max(1, total_p / st_teams);
+
+  auto guess = make_shared<Matrix>(nrows, nstate_, true);
+  std::vector<uint8_t> ok_state(static_cast<size_t>(nstate_), 1);
+  auto compress_one = [&](const int s) {
+    double* col = guess->element_ptr(0, s);
+    table->compress(next_guess_->data(s)->data(), col);
+    double sq = 0.0;
+    for (size_t i = 0; i < nrows; ++i) sq += col[i] * col[i];
+    if (!std::isfinite(sq) || std::abs(sq - 1.0) > 1.0e-8) ok_state[static_cast<size_t>(s)] = 0;
+  };
+  if (st_teams > 1) {
+    ::bagel::thread_budget::ScopedNestedBudget nested(st_teams, st_inner);
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(st_teams) proc_bind(spread)
+#endif
+    {
+      ::bagel::thread_budget::ScopedWorkerBudget wb(st_inner);
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (int s = 0; s < nstate_; ++s) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() { compress_one(s); });
+      }
+    }
+    exc.rethrow_if_any();
+  } else {
+    for (int s = 0; s < nstate_; ++s) compress_one(s);
+  }
+  for (int s = 0; s < nstate_; ++s)
+    if (!ok_state[static_cast<size_t>(s)]) return false;
+
+  const double core = geom_->nuclear_repulsion() + jop_->core_energy();
+  const auto audit = native_csf::try_direct_root_audit(
+      table, *jop_, nstate_, thresh_, core, guess, weight_, prev_energies, prev_energy_av);
+  if (!audit.accepted) return false;
+
+  energy_ = audit.energies;
+  csf_roots_ = audit.coefficients;
+  cc_ = next_guess_;
+  next_guess_.reset();
+  last_csf_jop_ptr_ = jop_.get();
+  last_csf_audit_max_rms_ = audit.max_rms;
+  last_csf_sigma_sec_ = audit.sigma_sec;
+  last_dav_sigma_calls_ = 0;
+  last_audit_sigma_calls_ = audit.sigma_calls;
+
+  std::printf("NATIVE_CSF_FCI_DONE roots=%d iterations=0 true_max_rms=%.16e threshold=%.16e\n",
+              nstate_, audit.max_rms, thresh_);
+#ifndef DISABLE_SERIALIZATION
+  if (restart_) {
+    OArchive archive("fci_native_converged");
+    archive << static_cast<Method*>(this);
+  }
+#endif
+  if (!suppress_ci_print_) cc_->print(print_thresh_);
+  if (dipoles_) {
+    compute_rdm12();
+    cout << endl;
+    auto ocoeff = coeff_->slice(0, ncore_ + norb_);
+    for (int i = 0; i != nstate_; ++i) {
+      stringstream ss; ss << "state " << i;
+      shared_ptr<const Matrix> mordm = rdm1(i)->rdm1_mat(ncore_);
+      Dipole dipole(geom_, make_shared<Matrix>(ocoeff * *mordm ^ ocoeff), ss.str());
+      dipole.compute();
+    }
+    for (int i = 0; i != nstate_; ++i)
+      for (int j = 0; j != i; ++j) {
+        stringstream ss; ss << "states " << i << " " << j;
+        compute_rdm12(i, j);
+        shared_ptr<const Matrix> mordm = rdm1(i, j)->rdm1_mat(ncore_, false);
+        Dipole dipole(geom_, make_shared<Matrix>(ocoeff * *mordm ^ ocoeff), ss.str());
+        dipole.compute();
+      }
+  }
+  return true;
+}
+
+
 void FCI::compute() {
   Timer pdebug(3);
   csf_roots_.reset();
+  last_csf_jop_ptr_ = nullptr;
+  last_csf_audit_max_rms_ = 1.0e9;
+  last_csf_sigma_sec_ = 0.0;
+  last_dav_sigma_calls_ = 0;
+  last_audit_sigma_calls_ = 0;
 
   if (idata_ && native_csf::requested(idata_)) {
     if (mpi__->size()!=1 || nelea_!=neleb_ || norb_==0 || jop_->hz())
@@ -395,6 +490,11 @@ void FCI::compute() {
     const auto roots=native_csf::reference_roots(table,*jop_,nstate_,max_iter_,davidson_subspace_,nguess_,thresh_,core,previous);
     energy_=roots.energies;
     csf_roots_=roots.coefficients;
+    last_csf_jop_ptr_ = jop_.get();
+    last_csf_audit_max_rms_ = roots.audit_max_rms;
+    last_csf_sigma_sec_ = roots.audit_sigma_sec;
+    last_dav_sigma_calls_ = roots.davidson_sigma_calls;
+    last_audit_sigma_calls_ = roots.audit_sigma_calls;
     cc_=make_shared<Dvec>(det_,nstate_);
     if (st_teams > 1) {
       ::bagel::thread_budget::ScopedNestedBudget nested(st_teams, st_inner);
@@ -428,11 +528,41 @@ void FCI::compute() {
     // Creating an initial CI vector
     cc_ = make_shared<Dvec>(det_, nstate_); // B runs first
 
+    // Honor transported NAMD / active-rotated CI guess in determinant space when compatible.
+    bool used_next_guess = false;
+    if (next_guess_ && next_guess_->ij() == static_cast<size_t>(nstate_) &&
+        next_guess_->det() && next_guess_->det()->size() == det_->size() &&
+        next_guess_->det()->norb() == det_->norb() &&
+        next_guess_->det()->nelea() == det_->nelea() &&
+        next_guess_->det()->neleb() == det_->neleb()) {
+      bool ok = true;
+      for (int ist = 0; ist < nstate_; ++ist) {
+        auto v = cc_->data(ist);
+        std::copy_n(next_guess_->data(ist)->data(), det_->size(), v->data());
+        v->spin_decontaminate();
+        const double nrm = v->norm();
+        if (!std::isfinite(nrm) || nrm < 0.25) {
+          ok = false;
+          break;
+        }
+        v->scale(1.0 / nrm);
+        v->synchronize();
+      }
+      if (ok) {
+        used_next_guess = true;
+      } else {
+        cc_->zero();
+      }
+    }
+    next_guess_.reset();
+
     // find determinants that have small diagonal energies
-    if (nguess_ <= nstate_)
-      generate_guess(nelea_-neleb_, nstate_, cc_);
-    else
-      model_guess(cc_);
+    if (!used_next_guess) {
+      if (nguess_ <= nstate_)
+        generate_guess(nelea_-neleb_, nstate_, cc_);
+      else
+        model_guess(cc_);
+    }
     pdebug.tick_print("guess generation");
 
     // Davidson utility

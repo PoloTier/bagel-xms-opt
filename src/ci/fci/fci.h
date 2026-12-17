@@ -25,6 +25,8 @@
 #ifndef __BAGEL_FCI_FCI_H
 #define __BAGEL_FCI_FCI_H
 
+#include <cmath>
+#include <cstdint>
 #include <src/ci/fci/dvec.h>
 #include <src/ci/fci/fci_base.h>
 
@@ -39,6 +41,11 @@ class FCI : public FCI_base {
     std::shared_ptr<Dvec> cc_;
     std::shared_ptr<Dvec> next_guess_;
     std::shared_ptr<const Matrix> csf_roots_;
+    const MOFile* last_csf_jop_ptr_ = nullptr;
+    double last_csf_audit_max_rms_ = 1.0e9;
+    double last_csf_sigma_sec_ = 0.0;
+    size_t last_dav_sigma_calls_ = 0;
+    size_t last_audit_sigma_calls_ = 0;
     std::shared_ptr<Civec> denom_;
     std::shared_ptr<DavidsonDiag<Civec>> davidson_;
 
@@ -105,6 +112,15 @@ class FCI : public FCI_base {
       next_guess_ = guess ? guess->copy() : nullptr;
     }
     std::shared_ptr<const Matrix> csf_roots() const override { return csf_roots_; }
+    bool csf_audit_valid_for(const MOFile* jop_ptr, double res_limit) const override {
+      return csf_roots_ && jop_ptr && last_csf_jop_ptr_ == jop_ptr &&
+             std::isfinite(last_csf_audit_max_rms_) && last_csf_audit_max_rms_ <= res_limit;
+    }
+    double last_csf_audit_max_rms() const override { return last_csf_audit_max_rms_; }
+    double last_csf_sigma_sec() const override { return last_csf_sigma_sec_; }
+    size_t last_fci_davidson_sigma_calls() const override { return last_dav_sigma_calls_; }
+    size_t last_fci_audit_sigma_calls() const override { return last_audit_sigma_calls_; }
+    bool try_accept_rotated_roots(const std::vector<double>& prev_energies, double prev_energy_av) override;
     void print_ci() const override { if (cc_) cc_->print(print_thresh_); }
 
     virtual void update(std::shared_ptr<const Matrix>) = 0;
@@ -139,6 +155,20 @@ class FCI : public FCI_base {
                               size_t slab_budget_bytes = 0,
                               size_t determinant_rows = 0,
                               size_t* local_ebra_slabs = nullptr) const;
+    // Exact canonical 3-pair (abar <= bbar <= cbar) NativeCSF bra-batched 3/4f-RDM with
+    // per-ket need_rdm4f mask (eliminating off-diagonal rdm4f under SS-SR + ~2.7x exact FLOP cut).
+    std::vector<std::tuple<std::shared_ptr<RDM<3>>, std::shared_ptr<RDM<3>>>>
+      rdm34f_bra_batch_canonical(int bra, const std::vector<int>& kets,
+                                 const std::vector<uint8_t>& need_rdm4f,
+                                 const std::vector<std::shared_ptr<const RDM<2>>>& rdm2,
+                                 std::shared_ptr<const Matrix> fock,
+                                 const csf_rdm4::StateRdmCache& cache,
+                                 size_t slab_budget_bytes = 0,
+                                 size_t determinant_rows = 0,
+                                 size_t* local_ebra_slabs = nullptr) const;
+    // Fast exact 1-body XMS active Fock matrix fmn(I, J) = <C_I | sum_{pq} f_{pq} E_{pq} | C_J>
+    // directly in NativeCSF space (zero rdm12/rdm2 construction); returns nullptr if NativeCSF inactive.
+    std::shared_ptr<Matrix> compute_xms_fock_matrix_csf(std::shared_ptr<const Matrix> fock) const;
     // compute "alpha" 1 and 2 RDMs <ia ja> and <ia ja, k, l>
     std::tuple<std::shared_ptr<RDM<1>>, std::shared_ptr<RDM<2>>> rdm12_alpha(const int ist, const int jst) const override;
     // compute "alpha" 3 and 4 RDMs <ia ja, k, l, m n>...

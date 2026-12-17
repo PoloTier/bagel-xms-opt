@@ -71,6 +71,8 @@ struct CsfRelaxedCISchur {
   mutable bool singular_detected = false;
   mutable size_t total_cg_iters = 0;
   mutable size_t total_schur_calls = 0;
+  mutable size_t total_build_sigma_calls = 0;
+  mutable size_t total_cg_sigma_calls = 0;
   double last_sigma_sec = 0.0;
   mutable std::vector<csf_sigma::BatchScratch> cg_team_scratch;
 
@@ -152,6 +154,8 @@ struct CsfRelaxedCISchur {
     T_dirty = false;
     total_cg_iters = 0;
     total_schur_calls = 0;
+    total_build_sigma_calls = 0;
+    total_cg_sigma_calls = 0;
 
     if (!mpi__ || mpi__->size() != 1) return false;
     if (!idata || !native_csf::requested(idata)) return false;
@@ -199,12 +203,14 @@ struct CsfRelaxedCISchur {
     C_csf.resize(static_cast<size_t>(nstate));
     B_ref.resize(static_cast<size_t>(nstate));
 
-    // Build cached B_ref[s] = S_p C_csf[s] and verify exact determinant-RMS eigen-residual
-    // ||H c^(s) - E_s c^(s)||_2 / sqrt(ndet) <= max(1e-6, 100 * fci->thresh()),
-    // matching native_csf::reference_roots convergence metric!
+    // Build cached B_ref[s] = S_p C_csf[s]. Reuse Davidson's independent residual audit
+    // when jop & csf_roots match (eliminating redundant 8-root H*c every macro!); otherwise
+    // verify exact determinant-RMS eigen-residual ||H c^(s) - E_s c^(s)||_2 / sqrt(ndet).
+    const double res_limit = std::max(1.0e-6, 100.0 * fci->thresh());
+    const bool reuse_audit = have_cached_roots && fci->csf_audit_valid_for(jop.get(), res_limit);
     std::vector<double> max_res_s(static_cast<size_t>(nstate), 0.0);
     const int total_p = ::bagel::thread_budget::total_threads();
-    const size_t bytes_per_state = std::max<size_t>(1, 16 * ncsf * static_cast<size_t>(npair));
+    const size_t bytes_per_state = std::max<size_t>(1, (reuse_audit ? 8 : 16) * ncsf * static_cast<size_t>(npair));
     const int l3_cap = std::max(1, static_cast<int>((28ULL * 1024 * 1024) / bytes_per_state));
     const int min_inner = (bytes_per_state >= 4ULL * 1024 * 1024) ? 8 : 1;
     const int inner_cap = std::max(1, total_p / min_inner);
@@ -222,14 +228,16 @@ struct CsfRelaxedCISchur {
         table->compress(civecs->data(s)->data(), C_csf[s].data());
       }
       op->prepare(C_csf[s], B_ref[s]);
-      hc.resize(ncsf);
-      op->apply_raw(B_ref[s], jop->mo1e_ptr(), jop->mo2e_ptr(), work, hc.data(), 64);
-      double res2 = 0.0;
-      for (size_t i = 0; i < ncsf; ++i) {
-        const double d = hc[i] - E_state_act[s] * C_csf[s][i];
-        res2 += d * d;
+      if (!reuse_audit) {
+        hc.resize(ncsf);
+        op->apply_raw(B_ref[s], jop->mo1e_ptr(), jop->mo2e_ptr(), work, hc.data(), 64);
+        double res2 = 0.0;
+        for (size_t i = 0; i < ncsf; ++i) {
+          const double d = hc[i] - E_state_act[s] * C_csf[s][i];
+          res2 += d * d;
+        }
+        max_res_s[s] = std::sqrt(res2) * inv_sqrt_ndet;
       }
-      max_res_s[s] = std::sqrt(res2) * inv_sqrt_ndet;
     };
 
     if (n_teams > 1) {
@@ -254,11 +262,18 @@ struct CsfRelaxedCISchur {
       std::vector<double> work, hc;
       for (int s = 0; s < nstate; ++s) init_one_state(s, work, hc);
     }
-    last_sigma_sec = now_sec() - t_sig0;
+    const double t_build_sec = now_sec() - t_sig0;
 
     double max_res = 0.0;
-    for (int s = 0; s < nstate; ++s) max_res = std::max(max_res, max_res_s[s]);
-    const double res_limit = std::max(1.0e-6, 100.0 * fci->thresh());
+    if (reuse_audit) {
+      max_res = fci->last_csf_audit_max_rms();
+      last_sigma_sec = (fci->last_csf_sigma_sec() > 0.0) ? fci->last_csf_sigma_sec() : t_build_sec;
+      total_build_sigma_calls = 0;
+    } else {
+      for (int s = 0; s < nstate; ++s) max_res = std::max(max_res, max_res_s[s]);
+      last_sigma_sec = t_build_sec;
+      total_build_sigma_calls = static_cast<size_t>(nstate);
+    }
     if (!std::isfinite(max_res) || max_res > res_limit) {
       if (mpi__->rank() == 0 && cfg.profile) {
         std::cout << "    * CASOPT CsfRelaxedCISchur skipped: H_CI eigen-residual_rms "
@@ -435,6 +450,7 @@ struct CsfRelaxedCISchur {
 
       op->apply_team_batch(*jop, active_trials, active_sigmas, 64, &cg_team_scratch);
       ++total_cg_iters;
+      total_cg_sigma_calls += active_trials.size();
 
       for (size_t aidx = 0; aidx < active_states.size(); ++aidx) {
         const int s = active_states[aidx];

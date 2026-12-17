@@ -81,11 +81,12 @@ struct MacroDFCache {
   std::vector<double> L_CC;     // (q, c, c)
   std::vector<double> L_CA;     // (q, c, a)
   std::vector<double> L_AC;     // (q, a, c)
-  // Pre-transposed per-i Term-2 RHS built ONCE per macro (zero per-micro copy/padding!):
-  //   rhs_c_by_i(Q, col_p, i) = 2*ML_CC(Q, i, col_p) for i < c; ML_AC(Q, i-c, col_p) for c <= i < o
-  //   rhs_a_by_i(Q, col_t, s) = ML_CA(Q, s, col_t)   for 0 <= s < c
-  std::vector<double> rhs_c_by_i;  // (q * c * o)
-  std::vector<double> rhs_a_by_i;  // (q * a * c)
+  // Pre-packed contiguous Term-2 RHS built ONCE per macro (enables 2 giant BLAS-3 DGEMMs,
+  // zero per-micro yc_tls alloc/zero/reduce!):
+  //   rhs_c_qo((Q, i), p) = 2*ML_CC(Q, i, p) for i < c; ML_AC(Q, i-c, p) for c <= i < o   [(q*o) x c]
+  //   rhs_a_qc((Q, s), u) = ML_CA(Q, s, u)   for 0 <= s < c                               [(q*c) x a]
+  std::vector<double> rhs_c_qo;
+  std::vector<double> rhs_a_qc;
   // Precomputed Q'' kernel S_Qpp(mu, nu, t + a*u) = sum_Q L(Q, mu, nu) * L_AA_G(Q, t, u)
   std::vector<double> S_Qpp;    // (n * n * a * a)
 
@@ -230,42 +231,27 @@ struct MacroDFCache {
     std::vector<double> ML_AC(L_AC.size());
     if (a > 0) dgemm_("N", "N", q, a * c, q, 1.0, M_ptr, q, L_AC.data(), q, 0.0, ML_AC.data(), q);
 
-    // Pre-transpose into per-i contiguous Term-2 RHS blocks ONCE per macro (zero per-micro alloc/copy!)
+    // Pre-pack contiguous (q * o) x c and (q * c) x a Term-2 RHS ONCE per macro!
     const int wt = ::bagel::thread_budget::worker_threads();
-    rhs_c_by_i.resize(static_cast<size_t>(q) * static_cast<size_t>(c) * static_cast<size_t>(o));
+    const size_t qo_sz = static_cast<size_t>(q) * static_cast<size_t>(o);
     const size_t qc_sz = static_cast<size_t>(q) * static_cast<size_t>(c);
+    const size_t qa_sz = static_cast<size_t>(q) * static_cast<size_t>(a);
+    rhs_c_qo.resize(qo_sz * static_cast<size_t>(c));
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && !omp_in_parallel() && o >= 4)
+    #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && !omp_in_parallel() && c >= 4)
 #endif
-    for (int i = 0; i < o; ++i) {
-      double* dst_i = rhs_c_by_i.data() + static_cast<size_t>(i) * qc_sz;
-      if (i < c) {
-        for (int p = 0; p < c; ++p) {
-          const double* src = ML_CC.data() + static_cast<size_t>(q) * (static_cast<size_t>(i) + static_cast<size_t>(c) * p);
-          double* dst = dst_i + static_cast<size_t>(q) * p;
-          for (int Q = 0; Q < q; ++Q) dst[Q] = 2.0 * src[Q];
-        }
-      } else {
-        const int t = i - c;
-        for (int p = 0; p < c; ++p) {
-          const double* src = ML_AC.data() + static_cast<size_t>(q) * (static_cast<size_t>(t) + static_cast<size_t>(a) * p);
-          std::copy_n(src, q, dst_i + static_cast<size_t>(q) * p);
-        }
+    for (int p = 0; p < c; ++p) {
+      double* dst_p = rhs_c_qo.data() + static_cast<size_t>(p) * qo_sz;
+      const double* src_cc = ML_CC.data() + static_cast<size_t>(p) * qc_sz;
+      for (size_t idx = 0; idx < qc_sz; ++idx) dst_p[idx] = 2.0 * src_cc[idx];
+      if (a > 0) {
+        const double* src_ac = ML_AC.data() + static_cast<size_t>(p) * qa_sz;
+        std::copy_n(src_ac, qa_sz, dst_p + qc_sz);
       }
     }
     if (a > 0) {
-      rhs_a_by_i.resize(static_cast<size_t>(q) * static_cast<size_t>(a) * static_cast<size_t>(c));
-      const size_t qa_sz = static_cast<size_t>(q) * static_cast<size_t>(a);
-#ifdef _OPENMP
-      #pragma omp parallel for schedule(static) num_threads(wt) if (wt > 1 && !omp_in_parallel() && c >= 4)
-#endif
-      for (int s = 0; s < c; ++s) {
-        double* dst_s = rhs_a_by_i.data() + static_cast<size_t>(s) * qa_sz;
-        for (int t = 0; t < a; ++t) {
-          const double* src = ML_CA.data() + static_cast<size_t>(q) * (static_cast<size_t>(s) + static_cast<size_t>(c) * t);
-          std::copy_n(src, q, dst_s + static_cast<size_t>(q) * t);
-        }
-      }
+      // ML_CA is already in exact (q * c) x a contiguous column-major layout!
+      rhs_a_qc = std::move(ML_CA);
     }
   }
 
@@ -500,105 +486,37 @@ struct MacroDFCache {
                              CasMacroProfile* prof = nullptr) const {
     if (c == 0) return;
     const double th0 = prof ? now_sec() : 0.0;
-    const size_t qn = static_cast<size_t>(q) * static_cast<size_t>(n);
-    const size_t qc_sz = static_cast<size_t>(q) * static_cast<size_t>(c);
-    const size_t qa_sz = static_cast<size_t>(q) * static_cast<size_t>(a);
     CasMicroScratch& sc = get_scratch();
 
     // 1. Fused trial half-transform T_all = [Tc (n x c), Ta_g (n x a)] -> width o = c + a
-    //    Exploits exact AO symmetry B_raw(Q, mu, nu) == B_raw(Q, nu, mu):
-    //      HT_qno(Q + q*mu, i) = sum_nu B_raw(Q + q*mu, nu) * T_all(nu, i)
-    //    executed as ONE giant BLAS-3 DGEMM into geometry-lifetime reusable scratch (ZERO mmap/zero-init!).
+    //    Outputs HT_qon(Q, i, mu) = sum_nu B_raw(Q, nu, mu) * T_all(nu, i) in contiguous
+    //    (q * o) x n layout directly into geometry-lifetime scratch (zero mmap, zero INT_MAX limit!).
     Matrix T_all(n, o);
     std::copy_n(Tc.data(), static_cast<size_t>(n) * c, T_all.data());
     if (a > 0) std::copy_n(Ta_g.data(), static_cast<size_t>(n) * a, T_all.element_ptr(0, c));
 
     (void)packed_df;
     (void)cfg;
-    double* HT_qno = CasMicroScratch::ensure(sc.ht_qno, qn * static_cast<size_t>(o));
+    const size_t qo_sz = static_cast<size_t>(q) * static_cast<size_t>(o);
+    double* HT_qon = CasMicroScratch::ensure(sc.ht_qno, qo_sz * static_cast<size_t>(n));
     const double* B_raw = df.block(0)->data();
-    const size_t int_max = static_cast<size_t>(std::numeric_limits<int>::max());
-    if (qn <= int_max) {
-      dgemm_("N", "N", static_cast<int>(qn), o, n, 1.0,
-             B_raw, static_cast<int>(qn),
-             T_all.data(), n,
-             0.0, HT_qno, static_cast<int>(qn));
-    } else {
-      const int nb = std::max(1, static_cast<int>(int_max / static_cast<size_t>(q)));
-      for (int mu0 = 0; mu0 < n; mu0 += nb) {
-        const int cur = std::min(nb, n - mu0);
-        const int qcur = q * cur;
-        for (int i = 0; i < o; ++i) {
-          std::fill_n(HT_qno + static_cast<size_t>(i) * qn + static_cast<size_t>(q) * mu0, qcur, 0.0);
-        }
-        for (int nu = 0; nu < n; ++nu) {
-          const double* B_slice = B_raw + static_cast<size_t>(nu) * qn + static_cast<size_t>(q) * mu0;
-          for (int i = 0; i < o; ++i) {
-            daxpy_(qcur, T_all(nu, i), B_slice, 1,
-                   HT_qno + static_cast<size_t>(i) * qn + static_cast<size_t>(q) * mu0, 1);
-          }
-        }
-      }
-    }
+    raw_half_transform_direct(B_raw, q, n, T_all.data(), n, o, HT_qon);
     const double th1 = prof ? now_sec() : 0.0;
     if (prof) prof->micro_half_closed += th1 - th0;
 
-    // 2. Term 2 directly from HT_qno(Q, mu, i) and pre-transposed rhs_c_by_i / rhs_a_by_i:
-    //    Yc(mu, p) -= 0.25 * sum_{i, Q} HT_qno(Q, mu, i) * rhs_c_by_i(Q, p, i)
-    //    Ya(mu, u) -= 0.25 * sum_{s, Q} HT_qno(Q, mu, s) * rhs_a_by_i(Q, u, s)
+    // 2. Term 2 as TWO giant multi-threaded BLAS-3 DGEMMs (zero per-micro yc_tls alloc/zero/reduce!):
+    //    Yc(mu, p) -= 0.25 * sum_{(Q, i)} HT_qon(Q + q*i, mu) * rhs_c_qo(Q + q*i, p)
+    //    Ya(mu, u) -= 0.25 * sum_{(Q, s)} HT_qon(Q + q*s, mu) * rhs_a_qc(Q + q*s, u)
     {
-      const int wt = ::bagel::thread_budget::worker_threads();
-      const int max_qsplits = std::max(1, q / 64);
-      const int q_splits = (wt > 1 && o < 2 * wt)
-          ? std::min(max_qsplits, std::max(1, (2 * wt + o - 1) / std::max(1, o))) : 1;
-      const int total_tasks = o * q_splits;
-      const int nthr = std::min(wt, std::max(1, total_tasks));
-      const size_t nc_sz = static_cast<size_t>(n) * static_cast<size_t>(c);
-      const size_t na_sz = static_cast<size_t>(n) * static_cast<size_t>(a);
-      std::vector<std::vector<double>> yc_tls(static_cast<size_t>(nthr));
-      std::vector<std::vector<double>> ya_tls(static_cast<size_t>(nthr));
-      ::bagel::thread_budget::ParallelExceptionSlot exc;
-
-#ifdef _OPENMP
-      #pragma omp parallel num_threads(nthr) if (nthr > 1 && !omp_in_parallel())
-#endif
-      {
-        LocalMKLSerialGuard guard(nthr > 1);
-        int tid = 0;
-#ifdef _OPENMP
-        tid = omp_get_thread_num();
-#endif
-        exc.run([&]() {
-          yc_tls[static_cast<size_t>(tid)].assign(nc_sz, 0.0);
-          if (a > 0) ya_tls[static_cast<size_t>(tid)].assign(na_sz, 0.0);
-        });
-#ifdef _OPENMP
-        #pragma omp for schedule(dynamic, 1)
-#endif
-        for (int task = 0; task < total_tasks; ++task) {
-          if (exc.has_exception()) continue;
-          const int i = task / q_splits;
-          const int qs = task % q_splits;
-          const int q0 = (q * qs) / q_splits;
-          const int dq = (q * (qs + 1)) / q_splits - q0;
-          if (dq <= 0) continue;
-          const double* ht_ptr = HT_qno + static_cast<size_t>(i) * qn + q0;
-          const double* rc_ptr = rhs_c_by_i.data() + static_cast<size_t>(i) * qc_sz + q0;
-          dgemm_("T", "N", n, c, dq, -0.25, ht_ptr, q, rc_ptr, q, 1.0,
-                 yc_tls[static_cast<size_t>(tid)].data(), n);
-          if (i < c && a > 0) {
-            const double* ra_ptr = rhs_a_by_i.data() + static_cast<size_t>(i) * qa_sz + q0;
-            dgemm_("T", "N", n, a, dq, -0.25, ht_ptr, q, ra_ptr, q, 1.0,
-                   ya_tls[static_cast<size_t>(tid)].data(), n);
-          }
-        }
-      }
-      exc.rethrow_if_any();
-      for (int t = 0; t < nthr; ++t) {
-        if (!yc_tls[static_cast<size_t>(t)].empty())
-          daxpy_(static_cast<int>(nc_sz), 1.0, yc_tls[static_cast<size_t>(t)].data(), 1, Yc.data(), 1);
-        if (a > 0 && !ya_tls[static_cast<size_t>(t)].empty())
-          daxpy_(static_cast<int>(na_sz), 1.0, ya_tls[static_cast<size_t>(t)].data(), 1, Ya.data(), 1);
+      const int qo_i = q * o;
+      const int qc_i = q * c;
+      dgemm_("T", "N", n, c, qo_i, -0.25,
+             HT_qon, qo_i, rhs_c_qo.data(), qo_i,
+             1.0, Yc.data(), n);
+      if (a > 0) {
+        dgemm_("T", "N", n, a, qc_i, -0.25,
+               HT_qon, qo_i, rhs_a_qc.data(), qc_i,
+               1.0, Ya.data(), n);
       }
     }
     if (prof) prof->micro_exchange += now_sec() - th1;

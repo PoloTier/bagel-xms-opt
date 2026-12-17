@@ -12,7 +12,132 @@ namespace bagel { namespace native_csf {
 struct ReferenceRoots {
   std::vector<double> energies;
   std::shared_ptr<Matrix> coefficients;
+  double audit_max_rms = 0.0;
+  double audit_sigma_sec = 0.0;
+  size_t davidson_sigma_calls = 0;
+  size_t audit_sigma_calls = 0;
 };
+
+struct DirectAuditResult {
+  bool accepted = false;
+  std::vector<double> energies;
+  std::shared_ptr<Matrix> coefficients;
+  double max_rms = 0.0;
+  double max_orth_err = 0.0;
+  double sigma_sec = 0.0;
+  size_t sigma_calls = 0;
+};
+
+// A3 exact post-semicanonical Givens CI transport verification:
+// Checks orthonormality, runs ONE exact H'*C pass, checks Rayleigh-quotient residual
+// ||H'C_s - E'_s C_s||_2 / sqrt(ndet) < tolerance, non-decreasing root order, and
+// state/state-averaged energy invariance. Falls back cleanly to Davidson if any check fails.
+inline DirectAuditResult try_direct_root_audit(
+    std::shared_ptr<const csf_rdm4::Table> table, const MOFile& jop,
+    int states, double tolerance, double core,
+    const std::shared_ptr<const Matrix>& guess,
+    const std::vector<double>& weights,
+    const std::vector<double>& prev_energies,
+    double prev_energy_av) {
+  DirectAuditResult res;
+  if (!table || !guess || states < 1 || !(tolerance > 0.0)) return res;
+  const size_t rows = table->ncsf();
+  if (static_cast<size_t>(states) > rows || guess->ndim() != rows || guess->mdim() != static_cast<size_t>(states))
+    return res;
+
+  // 1. Check exact root orthonormality: max|C^T C - I| < 1e-10
+  Matrix ovl(states, states, true);
+  dgemm_("T", "N", states, states, static_cast<int>(rows), 1.0,
+         guess->data(), static_cast<int>(rows),
+         guess->data(), static_cast<int>(rows),
+         0.0, ovl.data(), states);
+  double max_orth = 0.0;
+  for (int j = 0; j < states; ++j) {
+    for (int i = 0; i < states; ++i) {
+      const double target = (i == j) ? 1.0 : 0.0;
+      const double err = std::abs(ovl.element(i, j) - target);
+      if (!std::isfinite(err)) return res;
+      if (err > max_orth) max_orth = err;
+    }
+  }
+  res.max_orth_err = max_orth;
+  if (max_orth > 1.0e-10) return res;
+
+  // 2. Single exact H' * C pass
+  auto op = csf_sigma::cached_operator(table);
+  const bool use_batch = casopt::active_config().csf_sigma_batch;
+  const bool use_team = !use_batch && casopt::active_config().csf_sigma_team;
+  std::vector<std::vector<double>> root_imgs(static_cast<size_t>(states), std::vector<double>(rows, 0.0));
+  const auto t0 = std::chrono::steady_clock::now();
+  if ((use_batch || use_team) && states > 1) {
+    std::vector<const double*> root_ptrs(static_cast<size_t>(states));
+    std::vector<double*> img_ptrs(static_cast<size_t>(states));
+    for (int s = 0; s < states; ++s) {
+      root_ptrs[static_cast<size_t>(s)] = guess->element_ptr(0, s);
+      img_ptrs[static_cast<size_t>(s)] = root_imgs[static_cast<size_t>(s)].data();
+    }
+    if (use_batch) {
+      csf_sigma::BatchScratch batch_scratch;
+      op->apply_batch(jop, root_ptrs, img_ptrs, batch_scratch);
+    } else {
+      std::vector<csf_sigma::BatchScratch> team_scratch;
+      op->apply_team_batch(jop, root_ptrs, img_ptrs, 64, &team_scratch);
+    }
+  } else {
+    std::vector<double> c(rows), pairs, work, image;
+    for (int s = 0; s < states; ++s) {
+      std::copy_n(guess->element_ptr(0, s), rows, c.data());
+      op->prepare(c, pairs);
+      op->apply(pairs, jop, work, image);
+      std::copy_n(image.data(), rows, root_imgs[static_cast<size_t>(s)].data());
+    }
+  }
+  res.sigma_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  res.sigma_calls = static_cast<size_t>(states);
+
+  // 3. Rayleigh quotients, exact determinant-RMS residuals, root ordering & energy invariance
+  std::vector<double> energies(static_cast<size_t>(states), 0.0);
+  double max_rms = 0.0;
+  const double inv_ndet = 1.0 / static_cast<double>(table->ndet());
+  for (int s = 0; s < states; ++s) {
+    const double* vec = guess->element_ptr(0, s);
+    const double* img = root_imgs[static_cast<size_t>(s)].data();
+    const double e_act = ddot_(static_cast<int>(rows), vec, 1, img, 1);
+    if (!std::isfinite(e_act)) return res;
+    double sq = 0.0;
+    for (size_t i = 0; i < rows; ++i) {
+      const double r = img[i] - e_act * vec[i];
+      sq += r * r;
+    }
+    const double rms = std::sqrt(sq * inv_ndet);
+    if (!std::isfinite(rms) || rms >= tolerance) return res;
+    if (rms > max_rms) max_rms = rms;
+    energies[static_cast<size_t>(s)] = e_act + core;
+    if (s > 0 && energies[static_cast<size_t>(s)] < energies[static_cast<size_t>(s - 1)] - 1.0e-12)
+      return res;
+  }
+
+  // Verify invariance against pre-semicanonical energies when supplied
+  const double e_tol = std::max(1.0e-9, 100.0 * tolerance);
+  if (prev_energies.size() == static_cast<size_t>(states)) {
+    for (int s = 0; s < states; ++s) {
+      if (std::abs(energies[static_cast<size_t>(s)] - prev_energies[static_cast<size_t>(s)]) > e_tol)
+        return res;
+    }
+  }
+  if (weights.size() == static_cast<size_t>(states) && std::isfinite(prev_energy_av)) {
+    double e_av = 0.0;
+    for (int s = 0; s < states; ++s) e_av += weights[static_cast<size_t>(s)] * energies[static_cast<size_t>(s)];
+    if (std::abs(e_av - prev_energy_av) > std::max(1.0e-10, 10.0 * tolerance))
+      return res;
+  }
+
+  res.accepted = true;
+  res.energies = std::move(energies);
+  res.coefficients = std::make_shared<Matrix>(*guess);
+  res.max_rms = max_rms;
+  return res;
+}
 
 inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> table, const MOFile& jop,
     int states, int maxiter, int subspace, int nguess, double tolerance, double core,
@@ -29,6 +154,7 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
   csf_sigma::BatchScratch batch_scratch;
   std::vector<csf_sigma::BatchScratch> team_scratch;
   const auto diagonal=hamiltonian_diagonal(*table,jop);
+  size_t dav_sigma_calls = 0;
   auto apply=[&](const double* trial) {
     std::copy_n(trial,rows,c.data());
     op->prepare(c,pairs);
@@ -59,6 +185,7 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
       }
       if (use_batch) op->apply_batch(jop, t_ptrs, s_ptrs, batch_scratch);
       else op->apply_team_batch(jop, t_ptrs, s_ptrs, 64, &team_scratch);
+      dav_sigma_calls += m;
       for (size_t j = 0; j < m; ++j)
         for (size_t i = 0; i < m; ++i)
           model.element(i, j) = unit_imgs[j][order[i]];
@@ -67,6 +194,7 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
       for (size_t j=0; j<m; ++j) {
         unit[order[j]]=1.;
         apply(unit.data());
+        ++dav_sigma_calls;
         for (size_t i=0; i<m; ++i) model.element(i,j)=image[order[i]];
         unit[order[j]]=0.;
       }
@@ -107,11 +235,13 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
       }
       if (use_batch) op->apply_batch(jop, active_trials, active_sigmas, batch_scratch);
       else op->apply_team_batch(jop, active_trials, active_sigmas, 64, &team_scratch);
+      dav_sigma_calls += active_trials.size();
     } else {
       for (int s=0; s<states; ++s) {
         images[s].reset();
         if (!trials[s]) continue;
         apply(trials[s]->data());
+        ++dav_sigma_calls;
         auto sigma=std::make_shared<Matrix>(rows,1,true);
         std::copy_n(image.data(),rows,sigma->data());
         images[s]=sigma;
@@ -144,6 +274,7 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
     // Reapply H after the final subspace rotation. This independent audit is
     // also valid for a one-step solve when the model spans the singlet space.
     double max_rms=0.;
+    const auto t_audit0 = std::chrono::steady_clock::now();
     if ((use_batch || use_team) && states > 1) {
       std::vector<const double*> root_ptrs(states);
       std::vector<std::vector<double>> root_imgs(states, std::vector<double>(rows, 0.0));
@@ -184,8 +315,16 @@ inline ReferenceRoots reference_roots(std::shared_ptr<const csf_rdm4::Table> tab
         energies[s]+=core;
       }
     }
+    const double audit_sigma_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_audit0).count();
     std::printf("NATIVE_CSF_FCI_DONE roots=%d iterations=%d true_max_rms=%.16e threshold=%.16e\n",states,iter+1,max_rms,tolerance);
-    return {energies,out};
+    ReferenceRoots ret;
+    ret.energies = std::move(energies);
+    ret.coefficients = std::move(out);
+    ret.audit_max_rms = max_rms;
+    ret.audit_sigma_sec = audit_sigma_sec;
+    ret.davidson_sigma_calls = dav_sigma_calls;
+    ret.audit_sigma_calls = static_cast<size_t>(states);
+    return ret;
   }
   throw std::runtime_error("native CSF FCI did not converge within maxiter_fci");
 }
