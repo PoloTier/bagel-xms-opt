@@ -238,6 +238,44 @@ inline NamdConfig parse_namd_config(const std::shared_ptr<const PTree>& node, co
 // ============================================================================
 // 3. Same-Basis Compatibility Signature & Same-Geometry Overlap Metric
 // ============================================================================
+namespace detail {
+inline std::string normalize_basis_name(const std::string& raw) {
+  std::string s = ascii_lower(raw);
+  const size_t slash = s.find_last_of("/\\");
+  if (slash != std::string::npos) s = s.substr(slash + 1);
+  if (s.size() > 5 && s.compare(s.size() - 5, 5, ".json") == 0)
+    s.erase(s.size() - 5);
+  return s;
+}
+
+inline bool is_generic_basis_label(const std::string& b) {
+  return b.empty() || b == "molden" || b == "custom";
+}
+
+inline bool atom_shells_equivalent(const Atom& a, const Atom& b) {
+  const auto& sa = a.shells();
+  const auto& sb = b.shells();
+  if (sa.size() != sb.size()) return false;
+  for (size_t i = 0; i < sa.size(); ++i) {
+    const auto& x = *sa[i];
+    const auto& y = *sb[i];
+    if (x.angular_number() != y.angular_number() ||
+        x.nbasis() != y.nbasis() ||
+        x.num_primitive() != y.num_primitive() ||
+        x.num_contracted() != y.num_contracted())
+      return false;
+    const auto& ex = x.exponents();
+    const auto& ey = y.exponents();
+    if (ex.size() != ey.size()) return false;
+    for (size_t k = 0; k < ex.size(); ++k) {
+      const double denom = std::max<double>(1.0, std::max<double>(std::abs(ex[k]), std::abs(ey[k])));
+      if (std::abs(ex[k] - ey[k]) > 1.0e-5 * denom) return false;
+    }
+  }
+  return true;
+}
+}  // namespace detail
+
 struct AtomBasisTag {
   std::string name;
   std::string basis;
@@ -246,7 +284,10 @@ struct AtomBasisTag {
   AtomBasisTag(std::string n, std::string b, int nb)
       : name(std::move(n)), basis(std::move(b)), nbasis(nb) {}
   bool operator==(const AtomBasisTag& o) const {
-    return name == o.name && basis == o.basis && nbasis == o.nbasis;
+    if (name != o.name || nbasis != o.nbasis) return false;
+    if (basis == o.basis) return true;
+    // Allow Molden/custom-imported archives to match named JSON basis sets when shell offsets match
+    return detail::is_generic_basis_label(basis) || detail::is_generic_basis_label(o.basis);
   }
   bool operator!=(const AtomBasisTag& o) const { return !(*this == o); }
 };
@@ -265,7 +306,9 @@ struct BasisSignature {
     sig.spherical = g.spherical();
     sig.atoms.reserve(static_cast<size_t>(sig.natom));
     for (const auto& a : g.atoms()) {
-      sig.atoms.emplace_back(a->name(), a->basis(), static_cast<int>(a->nbasis()));
+      sig.atoms.emplace_back(detail::ascii_lower(a->name()),
+                             detail::normalize_basis_name(a->basis()),
+                             static_cast<int>(a->nbasis()));
     }
     sig.offsets = g.offsets();
     return sig;
@@ -281,7 +324,15 @@ struct BasisSignature {
 
 inline bool geometries_atom_following_compatible(const Geometry& a, const Geometry& b) {
   if (a.magnetism() || b.magnetism()) return false;
-  return BasisSignature::from_geometry(a).compatible_with(BasisSignature::from_geometry(b));
+  if (!BasisSignature::from_geometry(a).compatible_with(BasisSignature::from_geometry(b)))
+    return false;
+  const auto& aa = a.atoms();
+  const auto& ab = b.atoms();
+  if (aa.size() != ab.size()) return false;
+  for (size_t i = 0; i < aa.size(); ++i) {
+    if (!detail::atom_shells_equivalent(*aa[i], *ab[i])) return false;
+  }
+  return true;
 }
 
 inline double max_nuclear_displacement_bohr(const Geometry& a, const Geometry& b) {
