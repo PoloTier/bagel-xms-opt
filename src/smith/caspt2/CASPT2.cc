@@ -787,71 +787,60 @@ void mt_dots_parallel(const std::vector<std::shared_ptr<MultiTensor_<double>>>& 
   }
 }
 
-void mt_mgs_subtract_uw_parallel(const std::vector<std::shared_ptr<MultiTensor_<double>>>& U,
-                                 const std::vector<std::shared_ptr<MultiTensor_<double>>>& W,
-                                 const size_t beg,
-                                 const size_t count,
-                                 const std::vector<double>& h,
-                                 MultiTensor_<double>& u_vec,
-                                 MultiTensor_<double>& w_vec) {
+void mt_axpy_combo_parallel(const std::vector<std::shared_ptr<MultiTensor_<double>>>& basis,
+                            const std::vector<double>& coeffs,
+                            MultiTensor_<double>& dst,
+                            const double sign = 1.0) {
+  const size_t count = std::min(basis.size(), coeffs.size());
   if (count == 0) return;
   const int nth = ::bagel::thread_budget::worker_threads();
   constexpr size_t panel_rows = 4096;
-  constexpr size_t max_chunk = 8;
+  constexpr size_t max_chunk = 16;
   for (size_t c_off = 0; c_off < count; c_off += max_chunk) {
     const size_t m = std::min<size_t>(max_chunk, count - c_off);
     bool any_nz = false;
     for (size_t k = 0; k < m; ++k) {
-      if (h[c_off + k] != 0.0) { any_nz = true; break; }
+      if (coeffs[c_off + k] != 0.0) { any_nz = true; break; }
     }
     if (!any_nz) continue;
-    for (size_t s = 0; s < u_vec.nref(); ++s) {
-      double fu = 0.0, fw = 0.0;
+    for (size_t s = 0; s < dst.nref(); ++s) {
+      double fsum = 0.0;
+      for (size_t k = 0; k < m; ++k)
+        fsum += (sign * coeffs[c_off + k]) * basis[c_off + k]->fac(s);
+      dst.fac(s) += fsum;
+      if (!dst.at(s)) continue;
+      bool all_present = true;
       for (size_t k = 0; k < m; ++k) {
-        const double hk = h[c_off + k];
-        fu += hk * U[beg + c_off + k]->fac(s);
-        fw += hk * W[beg + c_off + k]->fac(s);
+        if (!basis[c_off + k]->at(s)) { all_present = false; break; }
       }
-      u_vec.fac(s) -= fu;
-      w_vec.fac(s) -= fw;
-      if (!u_vec.at(s) || !w_vec.at(s)) continue;
+      if (!all_present) continue;
       std::vector<const RMAWindow<double>*> inputs;
-      inputs.reserve(2 * m);
-      for (size_t k = 0; k < m; ++k) {
-        inputs.push_back(&U[beg + c_off + k]->at(s)->storage_window());
-        inputs.push_back(&W[beg + c_off + k]->at(s)->storage_window());
-      }
-      std::vector<RMAWindow<double>*> outputs = {
-          &u_vec.at(s)->storage_window(),
-          &w_vec.at(s)->storage_window()
-      };
+      inputs.reserve(m);
+      for (size_t k = 0; k < m; ++k)
+        inputs.push_back(&basis[c_off + k]->at(s)->storage_window());
+      std::vector<RMAWindow<double>*> outputs = {&dst.at(s)->storage_window()};
       RMAWindow<double>::visit_local(
           inputs, outputs,
           [&](size_t n, const std::vector<const double*>& view, const std::vector<double*>& write) {
             if (!n) return;
             const size_t panels = 1 + (n - 1) / panel_rows;
-            double* up = write[0];
-            double* wp = write[1];
+            double* dp = write[0];
 #ifdef _OPENMP
             #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(panels >= 4 && nth > 1)
 #endif
             for (size_t p = 0; p < panels; ++p) {
               const size_t pbeg = p * panel_rows;
               const size_t len = std::min<size_t>(panel_rows, n - pbeg);
-              double* uo = up + pbeg;
-              double* wo = wp + pbeg;
+              double* dout = dp + pbeg;
               for (size_t k = 0; k < m; ++k) {
-                const double hk = h[c_off + k];
-                if (hk == 0.0) continue;
-                const double* uk = view[2 * k] + pbeg;
-                const double* wk = view[2 * k + 1] + pbeg;
+                const double ck = sign * coeffs[c_off + k];
+                if (ck == 0.0) continue;
+                const double* bk = view[k] + pbeg;
 #ifdef _OPENMP
                 #pragma omp simd
 #endif
-                for (size_t j = 0; j < len; ++j) {
-                  uo[j] -= hk * uk[j];
-                  wo[j] -= hk * wk[j];
-                }
+                for (size_t j = 0; j < len; ++j)
+                  dout[j] += ck * bk[j];
               }
             }
           });
@@ -859,69 +848,86 @@ void mt_mgs_subtract_uw_parallel(const std::vector<std::shared_ptr<MultiTensor_<
   }
 }
 
-double mt_update_xr_parallel(const std::vector<std::shared_ptr<MultiTensor_<double>>>& U,
-                             const std::vector<std::shared_ptr<MultiTensor_<double>>>& W,
-                             const size_t beg,
-                             const size_t count,
-                             const std::vector<double>& alpha,
-                             MultiTensor_<double>& x_vec,
-                             MultiTensor_<double>& r_vec) {
-  if (count == 0) return mt_norm_parallel(r_vec);
+double mt_combine_r_from_r0(const MultiTensor_<double>& r0,
+                            const std::vector<std::shared_ptr<MultiTensor_<double>>>& sigma,
+                            const std::vector<double>& alpha,
+                            MultiTensor_<double>& r_out) {
+  const size_t count = std::min(sigma.size(), alpha.size());
+  if (count == 0) {
+    mt_copy_parallel(r0, r_out);
+    return mt_norm_parallel(r_out);
+  }
   const int nth = ::bagel::thread_budget::worker_threads();
   constexpr size_t panel_rows = 4096;
-  constexpr size_t max_chunk = 8;
+  constexpr size_t max_chunk = 16;
   double r_norm2 = 0.0;
   for (size_t c_off = 0; c_off < count; c_off += max_chunk) {
     const size_t m = std::min<size_t>(max_chunk, count - c_off);
+    const bool is_first = (c_off == 0);
     const bool is_last = (c_off + m == count);
-    for (size_t s = 0; s < x_vec.nref(); ++s) {
-      double fx = 0.0, fr = 0.0;
+    for (size_t s = 0; s < r_out.nref(); ++s) {
+      double fr = is_first ? r0.fac(s) : r_out.fac(s);
+      for (size_t k = 0; k < m; ++k)
+        fr += alpha[c_off + k] * sigma[c_off + k]->fac(s);
+      r_out.fac(s) = fr;
+      if (is_last) r_norm2 += fr * fr;
+      if (!r_out.at(s) || !r0.at(s)) continue;
+      bool all_present = true;
       for (size_t k = 0; k < m; ++k) {
-        const double ak = alpha[c_off + k];
-        fx += ak * U[beg + c_off + k]->fac(s);
-        fr += ak * W[beg + c_off + k]->fac(s);
+        if (!sigma[c_off + k]->at(s)) { all_present = false; break; }
       }
-      x_vec.fac(s) += fx;
-      r_vec.fac(s) += fr;
-      if (is_last) r_norm2 += r_vec.fac(s) * r_vec.fac(s);
-      if (!x_vec.at(s) || !r_vec.at(s)) continue;
+      if (!all_present) continue;
       std::vector<const RMAWindow<double>*> inputs;
-      inputs.reserve(2 * m);
-      for (size_t k = 0; k < m; ++k) {
-        inputs.push_back(&U[beg + c_off + k]->at(s)->storage_window());
-        inputs.push_back(&W[beg + c_off + k]->at(s)->storage_window());
-      }
-      std::vector<RMAWindow<double>*> outputs = {
-          &x_vec.at(s)->storage_window(),
-          &r_vec.at(s)->storage_window()
-      };
+      inputs.reserve(m + (is_first ? 1 : 0));
+      for (size_t k = 0; k < m; ++k)
+        inputs.push_back(&sigma[c_off + k]->at(s)->storage_window());
+      if (is_first)
+        inputs.push_back(&r0.at(s)->storage_window());
+      std::vector<RMAWindow<double>*> outputs = {&r_out.at(s)->storage_window()};
       RMAWindow<double>::visit_local(
           inputs, outputs,
           [&](size_t n, const std::vector<const double*>& view, const std::vector<double*>& write) {
             if (!n) return;
             const size_t panels = 1 + (n - 1) / panel_rows;
             std::vector<double> partial(is_last ? panels : 0, 0.0);
-            double* xp = write[0];
-            double* rp = write[1];
+            double* rp = write[0];
+            const double* r0p = is_first ? view[m] : nullptr;
 #ifdef _OPENMP
             #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(panels >= 4 && nth > 1)
 #endif
             for (size_t p = 0; p < panels; ++p) {
               const size_t pbeg = p * panel_rows;
               const size_t len = std::min<size_t>(panel_rows, n - pbeg);
-              double* xo = xp + pbeg;
               double* ro = rp + pbeg;
-              for (size_t k = 0; k < m; ++k) {
-                const double ak = alpha[c_off + k];
-                if (ak == 0.0) continue;
-                const double* uk = view[2 * k] + pbeg;
-                const double* wk = view[2 * k + 1] + pbeg;
+              if (is_first) {
+                const double* r0b = r0p + pbeg;
+                const double a0 = alpha[0];
+                const double* s0 = view[0] + pbeg;
 #ifdef _OPENMP
                 #pragma omp simd
 #endif
-                for (size_t j = 0; j < len; ++j) {
-                  xo[j] += ak * uk[j];
-                  ro[j] += ak * wk[j];
+                for (size_t j = 0; j < len; ++j)
+                  ro[j] = r0b[j] + a0 * s0[j];
+                for (size_t k = 1; k < m; ++k) {
+                  const double ak = alpha[k];
+                  if (ak == 0.0) continue;
+                  const double* sk = view[k] + pbeg;
+#ifdef _OPENMP
+                  #pragma omp simd
+#endif
+                  for (size_t j = 0; j < len; ++j)
+                    ro[j] += ak * sk[j];
+                }
+              } else {
+                for (size_t k = 0; k < m; ++k) {
+                  const double ak = alpha[c_off + k];
+                  if (ak == 0.0) continue;
+                  const double* sk = view[k] + pbeg;
+#ifdef _OPENMP
+                  #pragma omp simd
+#endif
+                  for (size_t j = 0; j < len; ++j)
+                    ro[j] += ak * sk[j];
                 }
               }
               if (is_last) {
@@ -4523,14 +4529,17 @@ void CASPT2::CASPT2::precompute_lambda_batch(const std::vector<std::pair<int, in
     double conv_thresh = (state_use_schur && info_->grad())
         ? std::min(info_->thresh(), std::max(1.0e-13, 0.1 * info_->thresh()))
         : info_->thresh();
+    if (info_->grad() && a1_ctx.max_ovlp_cond() > 1.0e8)
+      conv_thresh = std::min(conv_thresh, std::max(1.0e-13, 0.1 * info_->thresh()));
     if (check_batch)
       conv_thresh = std::min(conv_thresh, 1.0e-12);
 
-    // 5. Initialize iterates x[a], residuals r[a], and seed from PT2_E StateKrylovCache
+    // 5. Initialize cycle iterates x[a], base residuals r0[a], current residuals r[a],
+    //    and seed from PT2_E StateKrylovCache
     bagel::SMITH::CASPT2::SolverWorkspace ws(max_block_sub);
     std::vector<std::shared_ptr<MultiTensor_<double>>> x(n_act);
+    std::vector<std::shared_ptr<MultiTensor_<double>>> r0(n_act);
     std::vector<std::shared_ptr<MultiTensor_<double>>> r(n_act);
-    std::vector<double> b_norm(n_act, 0.0);
     std::vector<uint8_t> converged(n_act, 0);
 
     ScopedKrylovRestore krylov_guard;
@@ -4538,7 +4547,6 @@ void CASPT2::CASPT2::precompute_lambda_batch(const std::vector<std::pair<int, in
       krylov_guard.engage(t_orthogonal_.get(), &op_fp, l, state_use_schur);
 
     for (size_t a = 0; a < n_act; ++a) {
-      b_norm[a] = mt_norm_parallel(*rhs[a]);
       if (rhs[a]->rms() < 1.0e-15) {
         x[a] = alloc_zero_mt(*l_orths[active_targets[a]], l, /*include_aibj=*/!state_use_schur);
         converged[a] = 1;
@@ -4554,10 +4562,10 @@ void CASPT2::CASPT2::precompute_lambda_batch(const std::vector<std::pair<int, in
         double proj_norm2 = 0.0;
         for (size_t j = 0; j < y.size(); ++j) proj_norm2 += y[j] * y[j];
         if (g_norm2 > 0.0 && proj_norm2 >= 0.25 * g_norm2) {
-          auto x0 = ws.acquire_matching(*rhs[a], /*zero_it=*/false);
-          auto r0 = ws.acquire_matching(*rhs[a], /*zero_it=*/false);
+          auto x0_c = ws.acquire_matching(*rhs[a], /*zero_it=*/false);
+          auto r0_c = ws.acquire_matching(*rhs[a], /*zero_it=*/false);
           const double r0_norm = mt_linear_combine_uw_and_add_rhs(
-              krylov_guard.cache.pairs, y, *rhs[a], *x0, *r0);
+              krylov_guard.cache.pairs, y, *rhs[a], *x0_c, *r0_c);
           const double init_err = r0_norm / full_scale;
           const double g_norm = std::sqrt(g_norm2);
           const double safe_tol = 0.05 * conv_thresh * full_scale;
@@ -4568,41 +4576,51 @@ void CASPT2::CASPT2::precompute_lambda_batch(const std::vector<std::pair<int, in
           const bool safe_shift = std::isfinite(r0_norm) && (r0_norm > 1.0e-30) &&
               (krylov_guard.cache.max_cond * 1.0e-14 * g_norm < safe_tol);
           if (safe_zero_iter) {
-            x[a] = std::move(x0);
-            ws.release_multitensor(std::move(r0));
+            x[a] = std::move(x0_c);
+            ws.release_multitensor(std::move(r0_c));
             converged[a] = 1;
             seeded = true;
             ++state_zero_iters[l];
           } else if (safe_shift) {
-            x[a] = std::move(x0);
-            r[a] = std::move(r0);
+            x[a] = std::move(x0_c);
+            r[a] = ws.acquire_matching(*rhs[a], /*zero_it=*/false);
+            mt_copy_parallel(*r0_c, *r[a]);
+            r0[a] = std::move(r0_c);
             seeded = true;
           } else {
-            ws.release_multitensor(std::move(x0));
-            ws.release_multitensor(std::move(r0));
+            ws.release_multitensor(std::move(x0_c));
+            ws.release_multitensor(std::move(r0_c));
           }
         }
       }
       if (!seeded) {
         x[a] = ws.acquire_matching(*rhs[a], /*zero_it=*/true);
+        r0[a] = rhs[a];
         r[a] = ws.acquire_matching(*rhs[a], /*zero_it=*/false);
         mt_copy_parallel(*rhs[a], *r[a]);
       }
     }
 
-    // 6. Shared-Subspace Orthonormal-W Block-GCR (exact Minimum Residual over shared Krylov basis)
-    std::vector<std::shared_ptr<MultiTensor_<double>>> U, W;
-    U.reserve(static_cast<size_t>(max_block_sub));
-    W.reserve(static_cast<size_t>(max_block_sub));
-    double subspace_cond = 1.0;
+    // 6. Exact Shared-Subspace Block-LinearRM:
+    //    Maintains strictly orthonormal C (C^T C = I) and UNMODIFIED Sigma = M_l C (1-ULP exact,
+    //    zero recursive MGS drift in Sigma!), solving symmetric G * alpha = -Sigma^T r0 via dsyev_.
+    const size_t ldG = static_cast<size_t>(max_block_sub);
+    std::vector<std::shared_ptr<MultiTensor_<double>>> C_basis, Sigma_basis;
+    C_basis.reserve(ldG);
+    Sigma_basis.reserve(ldG);
+    std::vector<double> G_mat(ldG * ldG, 0.0);
+    std::vector<double> H_mat(ldG * n_act, 0.0);
+    std::vector<std::vector<double>> last_alpha(n_act);
     bool op_audited = false;
 
     auto release_subspace = [&]() {
-      for (size_t j = 0; j < U.size(); ++j) ws.release_multitensor(std::move(U[j]));
-      for (size_t j = 0; j < W.size(); ++j) ws.release_multitensor(std::move(W[j]));
-      U.clear();
-      W.clear();
-      subspace_cond = 1.0;
+      for (size_t j = 0; j < C_basis.size(); ++j) ws.release_multitensor(std::move(C_basis[j]));
+      for (size_t j = 0; j < Sigma_basis.size(); ++j) ws.release_multitensor(std::move(Sigma_basis[j]));
+      C_basis.clear();
+      Sigma_basis.clear();
+      std::fill(G_mat.begin(), G_mat.end(), 0.0);
+      std::fill(H_mat.begin(), H_mat.end(), 0.0);
+      for (size_t a = 0; a < n_act; ++a) last_alpha[a].clear();
     };
 
     auto audit_multi_rhs_op = [&](const std::vector<MultiTensor_<double>*>& xin,
@@ -4639,7 +4657,7 @@ void CASPT2::CASPT2::precompute_lambda_batch(const std::vector<std::pair<int, in
       op_audited = true;
     };
 
-    auto refresh_true_residuals = [&](const std::vector<size_t>& idx_list) {
+    auto refresh_true_residuals_to_r0 = [&](const std::vector<size_t>& idx_list) {
       if (idx_list.empty()) return;
       const size_t nref = idx_list.size();
       std::vector<std::shared_ptr<MultiTensor_<double>>> mx(nref);
@@ -4654,13 +4672,35 @@ void CASPT2::CASPT2::precompute_lambda_batch(const std::vector<std::pair<int, in
       ++state_op_calls[l];
       for (size_t i_r = 0; i_r < nref; ++i_r) {
         const size_t a = idx_list[i_r];
-        mt_copy_parallel(*rhs[a], *r[a]);
-        mt_axpy_parallel(1.0, *mx[i_r], *r[a]);
+        auto r_new = ws.acquire_matching(*rhs[a], /*zero_it=*/false);
+        mt_copy_parallel(*rhs[a], *r_new);
+        mt_axpy_parallel(1.0, *mx[i_r], *r_new);
         ws.release_multitensor(std::move(mx[i_r]));
-        const double err = mt_norm_parallel(*r[a]) / full_scale;
-        if (std::isfinite(err) && err < conv_thresh)
+        const double err = mt_norm_parallel(*r_new) / full_scale;
+        if (r0[a] && r0[a].get() != rhs[a].get())
+          ws.release_multitensor(std::move(r0[a]));
+        if (std::isfinite(err) && err < conv_thresh) {
           converged[a] = 1;
+          r0[a].reset();
+          ws.release_multitensor(std::move(r_new));
+        } else {
+          r0[a] = std::move(r_new);
+          if (!r[a]) r[a] = ws.acquire_matching(*rhs[a], /*zero_it=*/false);
+          mt_copy_parallel(*r0[a], *r[a]);
+        }
       }
+    };
+
+    auto fold_and_restart = [&](const std::vector<size_t>& idx_list) {
+      for (size_t i_a = 0; i_a < idx_list.size(); ++i_a) {
+        const size_t a = idx_list[i_a];
+        if (!last_alpha[a].empty() && !C_basis.empty()) {
+          mt_axpy_combo_parallel(C_basis, last_alpha[a], *x[a], 1.0);
+          last_alpha[a].clear();
+        }
+      }
+      release_subspace();
+      refresh_true_residuals_to_r0(idx_list);
     };
 
     for (int iter = 0; iter < info_->maxiter(); ++iter) {
@@ -4671,11 +4711,9 @@ void CASPT2::CASPT2::precompute_lambda_batch(const std::vector<std::pair<int, in
       }
       if (active_list.empty()) break;
 
-      if (!U.empty() &&
-          (static_cast<int>(U.size()) + static_cast<int>(active_list.size()) > max_block_sub ||
-           subspace_cond > 1.0e4)) {
-        release_subspace();
-        refresh_true_residuals(active_list);
+      if (!C_basis.empty() &&
+          static_cast<int>(C_basis.size()) + static_cast<int>(active_list.size()) > max_block_sub) {
+        fold_and_restart(active_list);
         active_list.clear();
         for (size_t a = 0; a < n_act; ++a) {
           if (!converged[a]) active_list.push_back(a);
@@ -4683,10 +4721,10 @@ void CASPT2::CASPT2::precompute_lambda_batch(const std::vector<std::pair<int, in
         if (active_list.empty()) break;
       }
 
-      // Precondition & block-orthonormalize candidate directions across active targets
+      // Precondition & strictly orthonormalize candidate directions against ALL C_basis + q_batch!
       std::vector<std::shared_ptr<MultiTensor_<double>>> q_batch;
-      std::vector<double> q_dots;
-      const size_t max_new = static_cast<size_t>(std::max<int>(1, max_block_sub - static_cast<int>(U.size())));
+      std::vector<double> c_dots, q_dots;
+      const size_t max_new = static_cast<size_t>(std::max<int>(1, max_block_sub - static_cast<int>(C_basis.size())));
       for (size_t i_a = 0; i_a < active_list.size() && q_batch.size() < max_new; ++i_a) {
         const size_t a = active_list[i_a];
         auto p = ws.acquire_matching(*rhs[a], /*zero_it=*/false);
@@ -4698,16 +4736,19 @@ void CASPT2::CASPT2::precompute_lambda_batch(const std::vector<std::pair<int, in
         a1_ctx.zero_nullspace_mt(*p);
         mt_scale_parallel(1.0 / pn, *p);
         bool keep = true;
-        if (!q_batch.empty()) {
+        if (!C_basis.empty() || !q_batch.empty()) {
           for (int pass = 0; pass < 2; ++pass) {
-            mt_dots_parallel(q_batch, 0, q_batch.size(), *p, q_dots);
-            for (size_t c = 0; c < q_batch.size(); ++c) {
-              if (q_dots[c] != 0.0)
-                mt_axpy_parallel(-q_dots[c], *q_batch[c], *p);
+            if (!C_basis.empty()) {
+              mt_dots_parallel(C_basis, 0, C_basis.size(), *p, c_dots);
+              mt_axpy_combo_parallel(C_basis, c_dots, *p, -1.0);
+            }
+            if (!q_batch.empty()) {
+              mt_dots_parallel(q_batch, 0, q_batch.size(), *p, q_dots);
+              mt_axpy_combo_parallel(q_batch, q_dots, *p, -1.0);
             }
           }
           const double qn = mt_norm_parallel(*p);
-          if (!std::isfinite(qn) || qn <= 1.0e-6) {
+          if (!std::isfinite(qn) || qn <= 1.0e-8) {
             keep = false;
           } else {
             mt_scale_parallel(1.0 / qn, *p);
@@ -4717,9 +4758,8 @@ void CASPT2::CASPT2::precompute_lambda_batch(const std::vector<std::pair<int, in
         else ws.release_multitensor(std::move(p));
       }
       if (q_batch.empty()) {
-        if (!U.empty()) {
-          release_subspace();
-          refresh_true_residuals(active_list);
+        if (!C_basis.empty()) {
+          fold_and_restart(active_list);
           continue;
         }
         break;
@@ -4738,80 +4778,116 @@ void CASPT2::CASPT2::precompute_lambda_batch(const std::vector<std::pair<int, in
       if (check_batch && !op_audited && n_cand >= 2)
         audit_multi_rhs_op(q_ptrs, w_ptrs);
 
-      // 2-pass MGS in W-space preserving w_j = M_l * u_j and W^T W = I
-      const size_t m_old = U.size();
-      std::vector<double> mgs_h;
+      // Append UNMODIFIED (C, Sigma = M_l C) pairs and update symmetric G and H
+      const size_t m_old = C_basis.size();
       for (size_t c = 0; c < n_cand; ++c) {
-        auto u_cand = std::move(q_batch[c]);
-        auto w_cand = std::move(w_batch[c]);
-        const double w_orig = mt_norm_parallel(*w_cand);
-        if (!std::isfinite(w_orig) || w_orig <= 1.0e-30) {
-          ws.release_multitensor(std::move(u_cand));
-          ws.release_multitensor(std::move(w_cand));
-          continue;
-        }
-        if (!W.empty()) {
-          for (int pass = 0; pass < 2; ++pass) {
-            mt_dots_parallel(W, 0, W.size(), *w_cand, mgs_h);
-            mt_mgs_subtract_uw_parallel(U, W, 0, W.size(), mgs_h, *u_cand, *w_cand);
-          }
-        }
-        const double wn = mt_norm_parallel(*w_cand);
-        if (!std::isfinite(wn) || wn <= 1.0e-4 * w_orig || wn <= 1.0e-30) {
-          ws.release_multitensor(std::move(u_cand));
-          ws.release_multitensor(std::move(w_cand));
-          continue;
-        }
-        const double inv_wn = 1.0 / wn;
-        mt_scale_parallel(inv_wn, *u_cand);
-        mt_scale_parallel(inv_wn, *w_cand);
-        subspace_cond = std::max(subspace_cond, w_orig / wn);
-        U.push_back(std::move(u_cand));
-        W.push_back(std::move(w_cand));
+        C_basis.push_back(std::move(q_batch[c]));
+        Sigma_basis.push_back(std::move(w_batch[c]));
       }
+      const size_t m_new = C_basis.size();
 
-      if (U.size() == m_old) {
-        if (m_old > 0) {
-          release_subspace();
-          refresh_true_residuals(active_list);
-          continue;
+      std::vector<double> g_dots;
+      for (size_t j = m_old; j < m_new; ++j) {
+        mt_dots_parallel(Sigma_basis, 0, j + 1, *Sigma_basis[j], g_dots);
+        for (size_t i_g = 0; i_g <= j; ++i_g) {
+          G_mat[i_g + ldG * j] = g_dots[i_g];
+          G_mat[j + ldG * i_g] = g_dots[i_g];
         }
-        break;
       }
-
-      // Optimal minimum-residual update across ALL active targets onto W[m_old .. U.size()-1]
-      const size_t n_added = U.size() - m_old;
-      std::vector<double> alpha;
-      std::vector<size_t> newly_conv;
-      double max_b_conv = 0.0;
+      std::vector<double> h_dots;
       for (size_t i_a = 0; i_a < active_list.size(); ++i_a) {
         const size_t a = active_list[i_a];
-        mt_dots_parallel(W, m_old, n_added, *r[a], alpha);
-        for (size_t j = 0; j < n_added; ++j) alpha[j] = -alpha[j];
-        const double r_norm = mt_update_xr_parallel(U, W, m_old, n_added, alpha, *x[a], *r[a]);
-        const double err = r_norm / full_scale;
-        if (std::isfinite(err) && err < conv_thresh) {
-          newly_conv.push_back(a);
-          if (b_norm[a] > max_b_conv) max_b_conv = b_norm[a];
+        mt_dots_parallel(Sigma_basis, m_old, n_cand, *r0[a], h_dots);
+        for (size_t c = 0; c < n_cand; ++c)
+          H_mat[(m_old + c) + ldG * a] = -h_dots[c];
+      }
+
+      // Exact symmetric eigendecomposition of tiny m_new x m_new Gram matrix G
+      const int mi = static_cast<int>(m_new);
+      std::vector<double> g_eig_vecs(m_new * m_new, 0.0);
+      for (size_t j = 0; j < m_new; ++j)
+        for (size_t i_g = 0; i_g < m_new; ++i_g)
+          g_eig_vecs[i_g + m_new * j] = G_mat[i_g + ldG * j];
+      std::vector<double> eigs(m_new, 0.0);
+      int dsyev_info = 0;
+      {
+        ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(1);
+        double work_q = 0.0;
+        int lwork_q = -1;
+        ::dsyev_("V", "U", &mi, g_eig_vecs.data(), &mi, eigs.data(), &work_q, &lwork_q, &dsyev_info);
+        if (dsyev_info == 0) {
+          int lwork = std::max<int>(3 * mi + 64, static_cast<int>(work_q) + 1);
+          std::vector<double> lap_work(static_cast<size_t>(lwork), 0.0);
+          ::dsyev_("V", "U", &mi, g_eig_vecs.data(), &mi, eigs.data(), lap_work.data(), &lwork, &dsyev_info);
         }
       }
+      if (dsyev_info != 0 || !std::isfinite(eigs[m_new - 1]) || eigs[m_new - 1] <= 0.0) {
+        fold_and_restart(active_list);
+        continue;
+      }
+
+      const double max_eig = eigs[m_new - 1];
+      const double eig_cut = 1.0e-14 * std::max(1.0e-30, max_eig);
+      double min_used_eig = max_eig;
+      for (size_t p = 0; p < m_new; ++p) {
+        if (eigs[p] > eig_cut && eigs[p] < min_used_eig) min_used_eig = eigs[p];
+      }
+      const double cond_G = max_eig / std::max(1.0e-30, min_used_eig);
+
+      // Optimal minimum-residual coefficients & exact residual r[a] = r0[a] + Sigma * alpha[a]
+      std::vector<size_t> newly_conv;
+      double max_alpha_norm = 0.0;
+      for (size_t i_a = 0; i_a < active_list.size(); ++i_a) {
+        const size_t a = active_list[i_a];
+        auto& alp = last_alpha[a];
+        alp.assign(m_new, 0.0);
+        for (size_t p = 0; p < m_new; ++p) {
+          if (eigs[p] <= eig_cut) continue;
+          const double* vp = g_eig_vecs.data() + p * m_new;
+          double proj = 0.0;
+          for (size_t j = 0; j < m_new; ++j) proj += vp[j] * H_mat[j + ldG * a];
+          const double coeff = proj / eigs[p];
+          for (size_t j = 0; j < m_new; ++j) alp[j] += coeff * vp[j];
+        }
+        double an2 = 0.0;
+        for (size_t j = 0; j < m_new; ++j) an2 += alp[j] * alp[j];
+        const double an = std::sqrt(an2);
+        if (an > max_alpha_norm) max_alpha_norm = an;
+        const double r_norm = mt_combine_r_from_r0(*r0[a], Sigma_basis, alp, *r[a]);
+        const double err = r_norm / full_scale;
+        if (std::isfinite(err) && err < conv_thresh)
+          newly_conv.push_back(a);
+      }
+
       if (!newly_conv.empty()) {
+        // Materialize converged solutions x[a] += C * alpha[a] once
+        for (size_t i_c = 0; i_c < newly_conv.size(); ++i_c) {
+          const size_t a = newly_conv[i_c];
+          mt_axpy_combo_parallel(C_basis, last_alpha[a], *x[a], 1.0);
+          last_alpha[a].clear();
+        }
         const bool need_true_verify =
             check_batch ||
-            (subspace_cond * 1.0e-13 * max_b_conv >= 0.05 * conv_thresh * full_scale);
+            (a1_ctx.max_ovlp_cond() > 1.0e8) ||
+            (cond_G > 1.0e8) ||
+            (std::sqrt(std::max(1.0, max_eig)) * max_alpha_norm * 1.0e-13 >= 0.05 * conv_thresh * full_scale);
         if (need_true_verify) {
-          refresh_true_residuals(newly_conv);
+          refresh_true_residuals_to_r0(newly_conv);
           bool any_rejected = false;
           for (size_t i_c = 0; i_c < newly_conv.size(); ++i_c) {
             if (!converged[newly_conv[i_c]]) { any_rejected = true; break; }
           }
           if (any_rejected) {
-            release_subspace();
-            std::vector<size_t> rem_list;
+            std::vector<size_t> other_unconv;
             for (size_t a = 0; a < n_act; ++a) {
-              if (!converged[a]) rem_list.push_back(a);
+              if (!converged[a] && !last_alpha[a].empty()) {
+                mt_axpy_combo_parallel(C_basis, last_alpha[a], *x[a], 1.0);
+                last_alpha[a].clear();
+                other_unconv.push_back(a);
+              }
             }
-            refresh_true_residuals(rem_list);
+            release_subspace();
+            refresh_true_residuals_to_r0(other_unconv);
           }
         } else {
           for (size_t i_c = 0; i_c < newly_conv.size(); ++i_c)
@@ -4840,6 +4916,7 @@ void CASPT2::CASPT2::precompute_lambda_batch(const std::vector<std::pair<int, in
       if (!converged[a]) { all_conv = false; break; }
     }
     release_subspace();
+    r0.clear();
     r.clear();
     rhs.clear();
     ws = bagel::SMITH::CASPT2::SolverWorkspace(1);
