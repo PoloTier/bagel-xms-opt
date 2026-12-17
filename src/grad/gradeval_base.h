@@ -38,6 +38,14 @@ class GradEval_base;
 #include <src/grad/gradtask.hpp>
 #undef  GRADTASK_INCLUDE
 
+struct GradContractTarget {
+  std::shared_ptr<const Matrix> d;
+  std::shared_ptr<const Matrix> w;
+  std::shared_ptr<const DFDist> o;
+  std::shared_ptr<const Matrix> o2;
+  std::shared_ptr<const Matrix> v;
+};
+
 // base class for gradient evaluations
 class GradEval_base {
   protected:
@@ -78,6 +86,8 @@ class GradEval_base {
                                                 const std::shared_ptr<const Geometry> g2 = nullptr,
                                                 const std::shared_ptr<const DFDist> g2o = nullptr,
                                                 const std::shared_ptr<const Matrix> g2o2 = nullptr);
+    /// exact multi-target derivative integral contraction (evaluates each shell batch once for all targets)
+    std::vector<std::shared_ptr<GradFile>> contract_gradient_batch(const std::vector<GradContractTarget>& targets);
     virtual std::shared_ptr<GradFile> compute() { assert(false); return nullptr; }
 
     friend class GradTask1;

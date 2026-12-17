@@ -23,6 +23,7 @@
 //
 
 #include <bagel_config.h>
+#include <algorithm>
 #include <limits>
 #include <mutex>
 #include <unordered_map>
@@ -42,6 +43,8 @@
 #include <src/prop/hyperfine.h>
 #include <src/prop/moprint.h>
 #include <src/util/f77.h>
+#include <src/util/namd/atomic_following_transport.h>
+#include <src/util/parallel/thread_budget.h>
 
 
 using namespace std;
@@ -445,48 +448,72 @@ tuple<shared_ptr<const DFHalfDist>, shared_ptr<const DFHalfDist>, shared_ptr<con
 }
 
 
-template<>
-shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared_ptr<const GradInfo> gradinfo) {
 #ifdef COMPILE_SMITH
-  smith_opt::ScopedSmithOptGuard opt_guard(task_->opt_config());
+namespace {
+
+struct PreparedCASPT2GradTarget {
+  bool needs_grad = false;
+  string jobtitle;
+  shared_ptr<const GradInfo> gradinfo;
+  double egap = 0.0;
+  double energy = 0.0;
+  GradContractTarget target;
+  size_t orig_idx = 0;
+};
+
+PreparedCASPT2GradTarget prepare_caspt2_grad_target(
+    const shared_ptr<CASPT2Grad>& task,
+    const shared_ptr<const Geometry>& geom,
+    const shared_ptr<const Reference>& eval_ref,
+    vector<double>& dipole_out,
+    const string& jobtitle,
+    const shared_ptr<const GradInfo>& gradinfo) {
+  PreparedCASPT2GradTarget prep;
+  prep.jobtitle = jobtitle;
+  prep.gradinfo = gradinfo;
+
+  smith_opt::ScopedSmithOptGuard opt_guard(task->opt_config());
   const int istate = gradinfo->target_state();
   const int jstate = (jobtitle == "nacme") ? gradinfo->target_state2() : istate;
+  ::bagel::namd::ScopedTargetKey namd_z_tgt(jobtitle, istate, jstate);
 
   native_csf::Context ctx;
-  const bool native=native_csf::requested(task_->idata()) && gradinfo->cider_eval();
+  const bool native=native_csf::requested(task->idata()) && gradinfo->cider_eval();
   if (native) {
-    ctx.table_path=task_->idata()->get<string>("csf_table");
-    ctx.audit=task_->idata()->get<bool>("csf_audit",false);
+    ctx.table_path=task->idata()->get<string>("csf_table");
+    ctx.audit=task->idata()->get<bool>("csf_audit",false);
   }
   native_csf::TargetScope scope(native ? &ctx : nullptr);
-  task_->compute_gradient(istate, jstate, gradinfo->nacmtype(), !gradinfo->cider_eval());
+  task->compute_gradient(istate, jstate, gradinfo->nacmtype(), !gradinfo->cider_eval());
 
   Timer timer;
 
-  shared_ptr<const Reference> ref = task_->ref();
-  auto fci = task_->fci();
+  shared_ptr<const Reference> ref = task->ref();
+  auto fci = task->fci();
 
-  const double egap = task_->smith()->algo()->energy(jstate) - task_->smith()->algo()->energy(istate);
+  const double egap = task->smith()->algo()->energy(jstate) - task->smith()->algo()->energy(istate);
+  prep.egap = egap;
+  prep.energy = (jobtitle == "force") ? task->energy() : 0.0;
 
   const int nclosed = ref->nclosed();
   const int nact = ref->nact();
 
   // second order density matrix
-  shared_ptr<const Matrix> d1 = task_->d1();
+  shared_ptr<const Matrix> d1 = task->d1();
   // first order density matrices
-  shared_ptr<const Matrix> d11 = task_->d11();
-  shared_ptr<const Dvec> cider = nact ? task_->cideriv() : nullptr;
+  shared_ptr<const Matrix> d11 = task->d11();
+  shared_ptr<const Dvec> cider = nact ? task->cideriv() : nullptr;
 
-  shared_ptr<const Matrix> coeff = task_->coeff();
+  shared_ptr<const Matrix> coeff = task->coeff();
 
-  const int ncore = task_->ncore();
+  const int ncore = task->ncore();
   const int nocc  = ref->nocc();
   const int nmobasis = coeff->mdim();
 
   // d0 including core
   auto d0ms = make_shared<Matrix>(nmobasis, nmobasis);
   if (nact)
-    d0ms->add_block(1.0, nclosed, nclosed, nact, nact, task_->d10ms());
+    d0ms->add_block(1.0, nclosed, nclosed, nact, nact, task->d10ms());
   if (jobtitle == "nacme") {
     d0ms->symmetrize();
   } else {
@@ -499,7 +526,7 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
   if (jobtitle == "nacme") {
     const string tdmlabel = "Transition dipole moment between " + to_string(istate) + " - " + to_string(jstate);
     auto dtotao = make_shared<Matrix>(*coeff * (*d0ms + *d11 + *d1) ^ *coeff);
-    Dipole dipole(geom_, dtotao, tdmlabel);
+    Dipole dipole(geom, dtotao, tdmlabel);
     auto moment = dipole.compute();
 
     const double r2 = moment[0] * moment[0] + moment[1] * moment[1] + moment[2] * moment[2];
@@ -509,21 +536,22 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
       << jstate << setprecision(6) << setw(10) << fnm << " a.u." << endl << endl;
   } else {
     auto dtotao = make_shared<Matrix>(*coeff * (*d0ms + *d11 + *d1) ^ *coeff);
-    Dipole dipole(geom_, dtotao, "CASPT2 unrelaxed");
+    Dipole dipole(geom, dtotao, "CASPT2 unrelaxed");
     dipole.compute();
   }
 
   if (!gradinfo->cider_eval()) {
-    return make_shared<GradFile>(geom_->natom());
+    prep.needs_grad = false;
+    return prep;
   }
 
   // compute Yrs (the reference DF half-transforms are target-independent and cached)
   shared_ptr<const DFHalfDist> half, halfj, halfjj;
-  tie(half, halfj, halfjj) = task_->half_transforms();
+  tie(half, halfj, halfjj) = task->half_transforms();
   shared_ptr<caspt2grad_cache::TargetCache> tcache = caspt2grad_cache::find(halfj.get());
   shared_ptr<Matrix> yrs;
   shared_ptr<const DFFullDist> fulld1; // (gamma| ir) D(ir,js)
-  tie(yrs, fulld1) = task_->compute_Y(half, halfj, halfjj, /*nacme=*/(jobtitle=="nacme"));
+  tie(yrs, fulld1) = task->compute_Y(half, halfj, halfjj, /*nacme=*/(jobtitle=="nacme"));
 
   timer.tick_print("Yrs evaluation");
 
@@ -533,7 +561,7 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
 
   if (jobtitle == "nacme" && (gradinfo->nacmtype()->is_full() || gradinfo->nacmtype()->is_etf())) {
     if (native) {
-      g0->add_block(egap, 0, 0, nmobasis, nmobasis, *task_->vd1());
+      g0->add_block(egap, 0, 0, nmobasis, nmobasis, *task->vd1());
       if (nact) {
         if (!ctx.source) throw logic_error("missing native CSF derivative before NACME augment_Y");
         const auto refs = ctx.reference(*ref->ciwfn()->civectors());
@@ -541,13 +569,13 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
         for (int ist = 0; ist != nst; ++ist)
           for (int jst = 0; jst != nst; ++jst)
             if (ist != jst) {
-              const double fac = 0.5 * (task_->msrot(ist, istate) * task_->msrot(jst, jstate)
-                                      - task_->msrot(ist, jstate) * task_->msrot(jst, istate)) * egap;
+              const double fac = 0.5 * (task->msrot(ist, istate) * task->msrot(jst, jstate)
+                                      - task->msrot(ist, jstate) * task->msrot(jst, istate)) * egap;
               daxpy_(ctx.source->ndim(), fac, refs->element_ptr(0, ist), 1, ctx.source->element_ptr(0, jst), 1);
             }
       }
     } else {
-      task_->augment_Y(d0ms, g0, g1, halfj, istate, jstate, egap);
+      task->augment_Y(d0ms, g0, g1, halfj, istate, jstate, egap);
     }
   }
 
@@ -575,12 +603,12 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
       CPCASSCF::seed_shared_fullb(z_ctx, halfj, coeff, fullo_seed);
   }
   Timer ztimer;
-  casopt::ScopedConfigGuard casopt_guard(task_->idata());
-  auto cp = make_shared<CPCASSCF>(grad, civector, halfj, ref, fci, ncore, task_->smith()->algo()->info()->shift_imag(), coeff, halfjj, z_ctx);
+  casopt::ScopedConfigGuard casopt_guard(task->idata());
+  auto cp = make_shared<CPCASSCF>(grad, civector, halfj, ref, fci, ncore, task->smith()->algo()->info()->shift_imag(), coeff, halfjj, z_ctx);
   ztimer.tick_print("Z-CASSCF object construction");
   shared_ptr<const Matrix> zmat, xmat, smallz;
   shared_ptr<const Dvec> zvec;
-  tie(zmat, zvec, xmat, smallz) = cp->solve(task_->thresh(), gradinfo->maxziter(), task_->dcheck(), /*xms*/!!task_->dcheck());
+  tie(zmat, zvec, xmat, smallz) = cp->solve(task->thresh(), gradinfo->maxziter(), task->dcheck(), /*xms*/!!task->dcheck());
   ztimer.tick_print("Z-CASSCF solve (nested)");
 
   timer.tick_print("Z-CASSCF solution");
@@ -613,13 +641,13 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
   // compute relaxed dipole to check
   auto dtotao = make_shared<Matrix>(*coeff * *dtot ^ *coeff);
   {
-    Dipole dipole(geom_, dtotao, "CASPT2 relaxed");
-    dipole_ = dipole.compute();
+    Dipole dipole(geom, dtotao, "CASPT2 relaxed");
+    dipole_out = dipole.compute();
   }
 
   // print relaxed density if requested
   if (gradinfo->density_print()) {
-    auto density_print = make_shared<MOPrint>(gradinfo->moprint_info(), geom_, ref_, /*is_density=*/true, make_shared<const ZMatrix>(*dtotao, 1.0));
+    auto density_print = make_shared<MOPrint>(gradinfo->moprint_info(), geom, eval_ref, /*is_density=*/true, make_shared<const ZMatrix>(*dtotao, 1.0));
     density_print->compute();
   }
 
@@ -627,7 +655,7 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
   auto xmatao = make_shared<Matrix>(*coeff * *xmat ^ *coeff);
   shared_ptr<Matrix> qxmatao;
   if (jobtitle == "nacme") {
-    auto qxmat = task_->vd1()->resize(nmobasis, nmobasis);
+    auto qxmat = task->vd1()->resize(nmobasis, nmobasis);
 
     if (gradinfo->nacmtype()->is_full())
       qxmat->scale(egap);
@@ -656,8 +684,8 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
   {
     shared_ptr<const Matrix> ztrans = make_shared<Matrix>(*coeff * zmat->slice(0,nocc));
     if (nact) {
-      RDM<2> D(*task_->d20ms()+*zrdm2);
-      RDM<1> dd(*task_->d10ms()+*zrdm1);
+      RDM<2> D(*task->d20ms()+*zrdm2);
+      RDM<1> dd(*task->d10ms()+*zrdm1);
       // symetrize dd (zrdm1 needs symmetrization)
       for (int i = 0; i != nact; ++i)
         for (int j = 0; j != nact; ++j)
@@ -697,14 +725,14 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
   }
 
   // computing hyperfine coupling
-  if (task_->do_hyperfine()) {
-    shared_ptr<Matrix> dhfcc = task_->spin_density_unrelaxed();
+  if (task->do_hyperfine()) {
+    shared_ptr<Matrix> dhfcc = task->spin_density_unrelaxed();
     { // for the time being, print unrelaxed HFCC
-      HyperFine hfcc(geom_, dhfcc, fci->det()->nspin(), "CASPT2 unrelaxed");
+      HyperFine hfcc(geom, dhfcc, fci->det()->nspin(), "CASPT2 unrelaxed");
       hfcc.compute();
     }
-    dhfcc->ax_plus_y(1.0, task_->spin_density_relax(zrdm1, zrdm2, zmat));
-    HyperFine hfcc(geom_, dhfcc, fci->det()->nspin(), "CASPT2 relaxed");
+    dhfcc->ax_plus_y(1.0, task->spin_density_relax(zrdm1, zrdm2, zmat));
+    HyperFine hfcc(geom, dhfcc, fci->det()->nspin(), "CASPT2 relaxed");
     hfcc.compute();
   }
 
@@ -731,7 +759,7 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
   vector<shared_ptr<const Matrix>> da;
   vector<shared_ptr<const VectorB>> ca;
 
-  auto separable_pair = [&,this](shared_ptr<const Matrix> d0occ, shared_ptr<const Matrix> d1bas) {
+  auto separable_pair = [&](shared_ptr<const Matrix> d0occ, shared_ptr<const Matrix> d1bas) {
     shared_ptr<const Matrix> d0mo;
     shared_ptr<const VectorB> cd0;
     if (tcache && mpi__->size() == 1 && nact > 0) {
@@ -742,7 +770,7 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
     if (!d0mo || !cd0) {
       d0mo = make_shared<Matrix>(*d0occ ^ ocoeff);
       shared_ptr<const Matrix> d0ao = make_shared<Matrix>(ocoeff * *d0mo);
-      cd0 = geom_->df()->compute_cd(d0ao);
+      cd0 = geom->df()->compute_cd(d0ao);
       if (tcache && mpi__->size() == 1 && nact > 0) {
         lock_guard<mutex> lk(tcache->mu);
         tcache->d0mo = d0mo;
@@ -750,7 +778,7 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
       }
     }
     shared_ptr<const Matrix> d1ao = make_shared<Matrix>((*coeff * *d1bas) ^ *coeff);
-    shared_ptr<const VectorB> cd1 = geom_->df()->compute_cd(d1ao);
+    shared_ptr<const VectorB> cd1 = geom->df()->compute_cd(d1ao);
     ca.push_back(cd0);
     da.push_back(d1ao);
 
@@ -775,22 +803,104 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
 
   timer.tick_print("Effective densities");
 
-  // compute gradients
-  shared_ptr<GradFile> gradient = contract_gradient(dtotao, xmatao, qrs, qq, qxmatao);
+  prep.needs_grad = true;
+  prep.target.d = std::move(dtotao);
+  prep.target.w = std::move(xmatao);
+  prep.target.o = std::move(qrs);
+  prep.target.o2 = std::move(qq);
+  prep.target.v = std::move(qxmatao);
+  return prep;
+}
+
+}  // namespace
+#endif
+
+
+template<>
+shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared_ptr<const GradInfo> gradinfo) {
+#ifdef COMPILE_SMITH
+  PreparedCASPT2GradTarget prep = prepare_caspt2_grad_target(task_, geom_, ref_, dipole_, jobtitle, gradinfo);
+  if (!prep.needs_grad)
+    return make_shared<GradFile>(geom_->natom());
+
+  Timer gtimer;
+  shared_ptr<GradFile> gradient = contract_gradient(prep.target.d, prep.target.w, prep.target.o, prep.target.o2, prep.target.v);
 
   if ((jobtitle == "nacme") && !(gradinfo->nacmtype()->is_noweight()))
-    gradient->scale(1.0/egap);
+    gradient->scale(1.0 / prep.egap);
   gradient->print();
-  timer.tick_print("Gradient integral contraction");
+  gtimer.tick_print("Gradient integral contraction");
 
-  if (jobtitle == "force")
-    energy_ = task_->energy();
-  else
-    energy_ = 0.0;
-
+  energy_ = (jobtitle == "force") ? prep.energy : 0.0;
   return gradient;
 #else
   throw logic_error("CASPT2 gradients require SMITH-generated code. Please compile BAGEL with --enable-smith");
   return nullptr;
+#endif
+}
+
+
+template<>
+vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pair<string, shared_ptr<const GradInfo>>>& jobs) {
+#ifdef COMPILE_SMITH
+  vector<shared_ptr<GradFile>> outs(jobs.size());
+  if (jobs.empty()) return outs;
+
+  const size_t nbas = geom_->nbasis();
+  const size_t naux = geom_->naux();
+  const size_t qrs_bytes = naux * nbas * nbas * sizeof(double);
+  size_t max_batch_bytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+  const auto mem_snap = ::bagel::thread_budget::query_memory_snapshot();
+  if (mem_snap.available_bytes > 0)
+    max_batch_bytes = std::min<size_t>(max_batch_bytes, static_cast<size_t>(mem_snap.available_bytes / 4));
+  const size_t max_k = (qrs_bytes > 0) ? std::max<size_t>(1, max_batch_bytes / qrs_bytes) : std::max<size_t>(1, jobs.size());
+
+  vector<PreparedCASPT2GradTarget> pending;
+  auto flush_pending = [&]() {
+    if (pending.empty()) return;
+    Timer gtimer;
+    vector<GradContractTarget> ctargets;
+    ctargets.reserve(pending.size());
+    for (const auto& p : pending)
+      ctargets.push_back(p.target);
+    if (pending.size() > 1 && mpi__->rank() == 0)
+      cout << "    * GradInt multi-target batch: contracting " << pending.size() << " targets in single integral pass" << endl;
+    vector<shared_ptr<GradFile>> grads = contract_gradient_batch(ctargets);
+    for (size_t k = 0; k < pending.size(); ++k) {
+      const auto& p = pending[k];
+      if ((p.jobtitle == "nacme") && !(p.gradinfo->nacmtype()->is_noweight()))
+        grads[k]->scale(1.0 / p.egap);
+      grads[k]->print();
+      energy_ = (p.jobtitle == "force") ? p.energy : 0.0;
+      outs[p.orig_idx] = grads[k];
+    }
+    gtimer.tick_print("Gradient integral contraction");
+    pending.clear();
+  };
+
+  for (size_t idx = 0; idx < jobs.size(); ++idx) {
+    const string& jobtitle = jobs[idx].first;
+    const shared_ptr<const GradInfo>& gradinfo = jobs[idx].second;
+    if (!gradinfo->cider_eval()) {
+      flush_pending();
+      outs[idx] = compute(jobtitle, gradinfo);
+      continue;
+    }
+    PreparedCASPT2GradTarget prep = prepare_caspt2_grad_target(task_, geom_, ref_, dipole_, jobtitle, gradinfo);
+    prep.orig_idx = idx;
+    if (!prep.needs_grad) {
+      flush_pending();
+      outs[idx] = make_shared<GradFile>(geom_->natom());
+      continue;
+    }
+    pending.push_back(std::move(prep));
+    if (pending.size() >= max_k)
+      flush_pending();
+  }
+  flush_pending();
+  return outs;
+#else
+  throw logic_error("CASPT2 gradients require SMITH-generated code. Please compile BAGEL with --enable-smith");
+  return vector<shared_ptr<GradFile>>();
 #endif
 }

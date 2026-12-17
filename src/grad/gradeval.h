@@ -26,6 +26,8 @@
 #ifndef __SRC_GRAD_GRADEVAL_H
 #define __SRC_GRAD_GRADEVAL_H
 
+#include <utility>
+#include <vector>
 #include <src/scf/hf/rohf.h>
 #include <src/scf/ks/ks.h>
 #include <src/scf/dhf/dirac.h>
@@ -75,6 +77,15 @@ class GradEval : public GradEval_base {
     std::shared_ptr<GradFile> compute(const std::string jobtitle = "force", std::shared_ptr<const GradInfo> gradinfo = std::make_shared<const GradInfo>())
       { throw std::logic_error("Nuclear gradient for this method has not been implemented"); }
 
+    // multi-target batch computation (reuses derivative AO/DF shell integrals across Force + NACME targets)
+    std::vector<std::shared_ptr<GradFile>> compute_batch(const std::vector<std::pair<std::string, std::shared_ptr<const GradInfo>>>& jobs) {
+      std::vector<std::shared_ptr<GradFile>> out;
+      out.reserve(jobs.size());
+      for (const auto& j : jobs)
+        out.push_back(compute(j.first, j.second));
+      return out;
+    }
+
     // computes unrelaxed dipole moments
     void compute_dipole() const
       { throw std::logic_error("compute_dipole() only works for CASSCF and CASPT2"); }
@@ -98,6 +109,7 @@ template<> std::shared_ptr<GradFile> GradEval<KS>::compute(const std::string job
 template<> std::shared_ptr<GradFile> GradEval<MP2Grad>::compute(const std::string jobtitle, std::shared_ptr<const GradInfo> gradinfo);
 template<> std::shared_ptr<GradFile> GradEval<Dirac>::compute(const std::string jobtitle, std::shared_ptr<const GradInfo> gradinfo);
 template<> std::shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const std::string jobtitle, std::shared_ptr<const GradInfo> gradinfo);
+template<> std::vector<std::shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const std::vector<std::pair<std::string, std::shared_ptr<const GradInfo>>>& jobs);
 
 // These functions are implemented in casgrad.cc
 template<> void GradEval<CASSCF>::init();

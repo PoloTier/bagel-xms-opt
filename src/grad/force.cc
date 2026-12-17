@@ -23,9 +23,12 @@
 //
 
 #include <string>
+#include <utility>
+#include <vector>
 #include <src/grad/force.h>
 #include <src/grad/gradeval.h>
 #include <src/grad/finite.h>
+#include <src/util/parallel/mpi_interface.h>
 #include <src/wfn/get_energy.h>
 
 using namespace std;
@@ -98,13 +101,25 @@ shared_ptr<GradFile> Force::compute() {
       ref = force->ref();
       if (compute_dipole)
         force->compute_dipole();
-      for (auto& m : *joblist) {
-        const string mtitle= to_lower(m->get<string>("title", "force"));
-        auto gradinfo = make_shared<const GradInfo>(m);
-        out = force->compute(mtitle, gradinfo);
-
-        if (export_grad)
-          force_export(mtitle, gradinfo, energyvec, out, export_single);
+      vector<pair<string, shared_ptr<const GradInfo>>> jobs;
+      jobs.reserve(joblist->size());
+      for (auto& jm : *joblist) {
+        const string mtitle = to_lower(jm->get<string>("title", "force"));
+        jobs.emplace_back(mtitle, make_shared<const GradInfo>(jm));
+      }
+      if (jobs.size() > 1 && mpi__->size() == 1 && !geom_->hcoreinfo()->dkh() && !geom_->has_finite_nucleus()) {
+        vector<shared_ptr<GradFile>> outs = force->compute_batch(jobs);
+        for (size_t idx = 0; idx < jobs.size(); ++idx) {
+          out = outs[idx];
+          if (export_grad)
+            force_export(jobs[idx].first, jobs[idx].second, energyvec, out, export_single);
+        }
+      } else {
+        for (size_t idx = 0; idx < jobs.size(); ++idx) {
+          out = force->compute(jobs[idx].first, jobs[idx].second);
+          if (export_grad)
+            force_export(jobs[idx].first, jobs[idx].second, energyvec, out, export_single);
+        }
       }
 
     } else {
