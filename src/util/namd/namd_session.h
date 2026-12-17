@@ -241,9 +241,9 @@ inline void divide_ortho_by_denom_guarded(
     for (int iext = SMITH::Excitations::arbs; iext != SMITH::Excitations::total; ++iext) {
       if (skip_aibj && iext == SMITH::Excitations::aibj) continue;
       auto xt = x_mt.at(iext);
-      if (!xt) continue;
+      if (!xt || !xt->allocated() || xt->size_alloc() == 0) continue;
       RMAWindow<double>::visit_local(
-          {}, {&xt->storage_window()},
+          {&xt->storage_window()}, {&xt->storage_window()},
           [nth, reg_min, reg2, dview, istate, iext, panel](
               size_t n, const std::vector<const double*>&, const std::vector<double*>& out) {
             if (!n) return;
@@ -276,7 +276,7 @@ inline void divide_ortho_by_denom_guarded(
     if (skip_aibj && iext == SMITH::Excitations::aibj) continue;
     auto xt = x_mt.at(iext);
     auto dt = dmt->at(iext);
-    if (!xt || !dt) continue;
+    if (!xt || !dt || !xt->allocated() || !dt->allocated() || xt->size_alloc() == 0) continue;
     RMAWindow<double>::visit_local(
         {&dt->storage_window()}, {&xt->storage_window()},
         [nth, reg_min, reg2](size_t n, const std::vector<const double*>& in, const std::vector<double*>& out) {
