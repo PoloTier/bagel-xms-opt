@@ -1061,15 +1061,26 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         (!info_->rdm4_eval() || ::bagel::smith_opt::tensor_map_windows_are_local(rdm4all_));
 
     const bool use_fast_dd = opt_cfg.fast_density_deci && (mpi__->size() == 1) && density_windows_local;
+    const bool use_fast_p2 = use_fast_dd && direct4 && (info_->nact() > 0);
+    const bool fast_dd_check = use_fast_dd && opt_cfg.fast_density_deci_check;
     const bool can_density_par =
+        !fast_dd_check &&
         ::bagel::smith_opt::can_parallel_smith_states(opt_cfg, density_windows_local, nstates);
     const size_t t2_bytes = (t2all_.empty() || !t2all_[0]->at(0)) ? 0 : t2all_[0]->at(0)->size_alloc() * sizeof(double);
     const size_t den4_bytes = den4ci ? den4ci->size_alloc() * sizeof(double) : 0;
-    const size_t density_worker_bytes = use_fast_dd
-        ? std::max<size_t>(64ull * 1024 * 1024, t2_bytes + 4ull * den4_bytes)
-        : std::max<size_t>(64ull * 1024 * 1024, (use_direct_aibj ? 2ull : 3ull) * t2_bytes + 4ull * den4_bytes);
+    const size_t nact_s = static_cast<size_t>(info_->nact());
+    const size_t nc_s = static_cast<size_t>(closed_.size());
+    const size_t nv_s = static_cast<size_t>(virt_.size());
+    const size_t fast_p2_worker_bytes =
+        (4ull * nact_s * nact_s * nc_s * nv_s + 8ull * nact_s * nact_s * nact_s * nv_s +
+         16ull * nv_s * nv_s) * sizeof(double) + 128ull * 1024ull * 1024ull + 4ull * den4_bytes;
+    const size_t density_worker_bytes = use_fast_p2
+        ? std::max<size_t>(64ull * 1024 * 1024, fast_p2_worker_bytes)
+        : (use_fast_dd
+            ? std::max<size_t>(64ull * 1024 * 1024, t2_bytes + 4ull * den4_bytes)
+            : std::max<size_t>(64ull * 1024 * 1024, (use_direct_aibj ? 2ull : 3ull) * t2_bytes + 4ull * den4_bytes));
     const bool keep_l_half_for_deci =
-        use_fast_dd && !nocider && info_->nact() && info_->orthogonal_basis() &&
+        use_fast_dd && !use_fast_p2 && !nocider && info_->nact() && info_->orthogonal_basis() &&
         (static_cast<size_t>(nstates) * t2_bytes <= 256ull * 1024ull * 1024ull);
     if (keep_l_half_for_deci)
       l_half_shared.resize(static_cast<size_t>(nstates));
@@ -1094,6 +1105,52 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         obj.rdm4_ = obj.rdm4all_->at(jst, ist);
     };
 
+    // Exact self-audit comparator for fast_density_deci == "check"
+    auto compare_local_arrays = [](const double* a, const double* b, const size_t n,
+                                   const char* label, const int istate,
+                                   double& max_abs_out) {
+      double ma = 0.0, mr = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+          std::ostringstream oss;
+          oss << "FAST_DENSITY2_DIRECT4_CHECK FAILED (" << label << ", state=" << istate
+              << "): non-finite value at index " << i;
+          throw std::runtime_error(oss.str());
+        }
+        const double d = std::abs(a[i] - b[i]);
+        const double r = std::abs(b[i]);
+        if (d > ma) ma = d;
+        if (r > mr) mr = r;
+      }
+      if (ma > max_abs_out) max_abs_out = ma;
+      const double tol = 1.0e-12 * std::max<double>(1.0, mr);
+      if (ma > tol) {
+        std::ostringstream oss;
+        oss << std::scientific << std::setprecision(3)
+            << "FAST_DENSITY2_DIRECT4_CHECK FAILED (" << label << ", state=" << istate
+            << "): max_abs=" << ma << " > tol=" << tol << " (max_ref=" << mr << ")";
+        throw std::runtime_error(oss.str());
+      }
+    };
+    auto compare_local_tensors = [&](const Tensor& a, const Tensor& b,
+                                     const char* label, const int istate,
+                                     double& max_abs_out) {
+      const size_t na = a.storage_window().localsize();
+      const size_t nb = b.storage_window().localsize();
+      if (na != nb) {
+        std::ostringstream oss;
+        oss << "FAST_DENSITY2_DIRECT4_CHECK FAILED (" << label << ", state=" << istate
+            << "): size mismatch " << na << " vs " << nb;
+        throw std::runtime_error(oss.str());
+      }
+      compare_local_arrays(a.storage_window().local_data(), b.storage_window().local_data(),
+                           na, label, istate, max_abs_out);
+    };
+
+    double chk_max_dd1 = 0.0, chk_max_dv1 = 0.0, chk_max_dd2 = 0.0, chk_max_dw4 = 0.0, chk_max_dDen1 = 0.0;
+    vector<int> skipped_st(static_cast<size_t>(nstates), 0);
+    vector<int> fused_vden_st(static_cast<size_t>(nstates), 0);
+
     auto eval_density_state = [&](MSCASPT2& obj, const int istate,
                                   shared_ptr<Tensor>& d1_out, shared_ptr<Tensor>& d2_out,
                                   shared_ptr<Tensor>& vd1_out) {
@@ -1102,6 +1159,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
       shared_ptr<Tensor> resultv = (targetJ != targetI) ? obj.den1->clone() : nullptr;
 
       // Phase 1: off-diagonal jst != istate contributions (linear in rdm0..3, fused parallel combine)
+      bool phase1_empty = false;
       {
         const double isheffJ = (*obj.heff_)(istate, targetJ);
         const double isheffI = (*obj.heff_)(istate, targetI);
@@ -1131,28 +1189,121 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
             t3_v.emplace_back(ijvJI, r3);
           }
         }
+        phase1_empty = t0_h.empty() && t0_v.empty();
         obj.l2 = obj.t2all_[istate]->at(istate);
-        if (!t0_h.empty()) {
-          if (use_fast_dd) {
+        if (use_fast_dd) {
+          shared_ptr<Tensor> den1_p1_fast = (fast_dd_check && need_den2 && !t0_h.empty()) ? obj.Den1->clone() : nullptr;
+          if (!t0_h.empty() && !t0_v.empty()) {
+            // Wave 6(a): single-pass fused symmetric den1 + antisymmetric vden1 for NACME
             auto mixed1 = obj.rdm1all_->at(istate, istate)->clone();
             auto mixed2 = obj.rdm2all_->at(istate, istate)->clone();
+            auto vmixed1 = obj.rdm1all_->at(istate, istate)->clone();
+            auto vmixed2 = obj.rdm2all_->at(istate, istate)->clone();
             fuse_linear_comb_local(*mixed1, t1_h);
             fuse_linear_comb_local(*mixed2, t2_h);
+            fuse_linear_comb_local(*vmixed1, t1_v);
+            fuse_linear_comb_local(*vmixed2, t2_v);
             ::bagel::SMITH::MSCASPT2::fast_dd::eval_density1_fast(
                 *obj.den1, /*reset=*/false, mixed1.get(), mixed2.get(),
-                *obj.l2, 0.0, nullptr, obj.closed_, obj.active_, obj.virt_);
+                *obj.l2, 0.0, nullptr, obj.closed_, obj.active_, obj.virt_,
+                resultv.get(), /*reset_v=*/false, vmixed1.get(), vmixed2.get());
+            fused_vden_st[static_cast<size_t>(istate)] = 1;
             if (need_den2) {
               auto mixed0 = obj.rdm0all_->at(istate, istate)->clone();
               auto mixed3 = obj.rdm3all_->at(istate, istate)->clone();
               fuse_linear_comb_local(*mixed0, t0_h);
               fuse_linear_comb_local(*mixed3, t3_h);
               ::bagel::SMITH::MSCASPT2::fast_dd::eval_density2_fast(
-                  *obj.Den1, /*reset=*/false, /*include_caca=*/false,
-                  /*shared_den1_output=*/(density_sched.outer_teams > 1),
+                  den1_p1_fast ? *den1_p1_fast : *obj.Den1, /*reset=*/false, /*include_caca=*/false,
+                  /*shared_den1_output=*/(!den1_p1_fast && density_sched.outer_teams > 1),
                   mixed0.get(), mixed1.get(), mixed2.get(), mixed3.get(),
                   *obj.l2, 0.0, nullptr, obj.closed_, obj.active_, obj.virt_);
+              if (den1_p1_fast) obj.Den1->ax_plus_y(1.0, den1_p1_fast);
             }
           } else {
+            if (!t0_h.empty()) {
+              auto mixed1 = obj.rdm1all_->at(istate, istate)->clone();
+              auto mixed2 = obj.rdm2all_->at(istate, istate)->clone();
+              fuse_linear_comb_local(*mixed1, t1_h);
+              fuse_linear_comb_local(*mixed2, t2_h);
+              ::bagel::SMITH::MSCASPT2::fast_dd::eval_density1_fast(
+                  *obj.den1, /*reset=*/false, mixed1.get(), mixed2.get(),
+                  *obj.l2, 0.0, nullptr, obj.closed_, obj.active_, obj.virt_);
+              if (need_den2) {
+                auto mixed0 = obj.rdm0all_->at(istate, istate)->clone();
+                auto mixed3 = obj.rdm3all_->at(istate, istate)->clone();
+                fuse_linear_comb_local(*mixed0, t0_h);
+                fuse_linear_comb_local(*mixed3, t3_h);
+                ::bagel::SMITH::MSCASPT2::fast_dd::eval_density2_fast(
+                    den1_p1_fast ? *den1_p1_fast : *obj.Den1, /*reset=*/false, /*include_caca=*/false,
+                    /*shared_den1_output=*/(!den1_p1_fast && density_sched.outer_teams > 1),
+                    mixed0.get(), mixed1.get(), mixed2.get(), mixed3.get(),
+                    *obj.l2, 0.0, nullptr, obj.closed_, obj.active_, obj.virt_);
+                if (den1_p1_fast) obj.Den1->ax_plus_y(1.0, den1_p1_fast);
+              }
+            }
+            if (!t0_v.empty()) {
+              auto vmixed1 = obj.rdm1all_->at(istate, istate)->clone();
+              auto vmixed2 = obj.rdm2all_->at(istate, istate)->clone();
+              fuse_linear_comb_local(*vmixed1, t1_v);
+              fuse_linear_comb_local(*vmixed2, t2_v);
+              ::bagel::SMITH::MSCASPT2::fast_dd::eval_density1_fast(
+                  *resultv, /*reset=*/false, vmixed1.get(), vmixed2.get(),
+                  *obj.l2, 0.0, nullptr, obj.closed_, obj.active_, obj.virt_);
+            }
+          }
+          if (fast_dd_check && (!t0_h.empty() || !t0_v.empty())) {
+            if (!t0_h.empty()) {
+              auto mixed0 = obj.rdm0all_->at(istate, istate)->clone();
+              auto mixed1 = obj.rdm1all_->at(istate, istate)->clone();
+              auto mixed2 = obj.rdm2all_->at(istate, istate)->clone();
+              auto mixed3 = obj.rdm3all_->at(istate, istate)->clone();
+              fuse_linear_comb_local(*mixed0, t0_h);
+              fuse_linear_comb_local(*mixed1, t1_h);
+              fuse_linear_comb_local(*mixed2, t2_h);
+              fuse_linear_comb_local(*mixed3, t3_h);
+              obj.rdm0_ = mixed0;
+              obj.rdm1_ = mixed1;
+              obj.rdm2_ = mixed2;
+              obj.rdm3_ = mixed3;
+              shared_ptr<Tensor> d1_ref = obj.den1->clone();
+              swap(obj.den1, d1_ref);
+              shared_ptr<Queue> q1 = obj.make_density1q(false, false);
+              while (!q1->done()) q1->next_compute();
+              swap(obj.den1, d1_ref);
+              compare_local_tensors(*obj.den1, *d1_ref, "Phase1_den1", istate, chk_max_dd1);
+              if (need_den2) {
+                shared_ptr<Tensor> Den1_ref = obj.Den1->clone();
+                swap(obj.Den1, Den1_ref);
+                shared_ptr<Queue> q2 = obj.make_density2q(false, false);
+                while (!q2->done()) q2->next_compute();
+                swap(obj.Den1, Den1_ref);
+                compare_local_tensors(*den1_p1_fast, *Den1_ref, "Phase1_Den1", istate, chk_max_dDen1);
+              }
+            }
+            if (!t0_v.empty()) {
+              auto vmixed0 = obj.rdm0all_->at(istate, istate)->clone();
+              auto vmixed1 = obj.rdm1all_->at(istate, istate)->clone();
+              auto vmixed2 = obj.rdm2all_->at(istate, istate)->clone();
+              auto vmixed3 = obj.rdm3all_->at(istate, istate)->clone();
+              fuse_linear_comb_local(*vmixed0, t0_v);
+              fuse_linear_comb_local(*vmixed1, t1_v);
+              fuse_linear_comb_local(*vmixed2, t2_v);
+              fuse_linear_comb_local(*vmixed3, t3_v);
+              obj.rdm0_ = vmixed0;
+              obj.rdm1_ = vmixed1;
+              obj.rdm2_ = vmixed2;
+              obj.rdm3_ = vmixed3;
+              shared_ptr<Tensor> vd1_ref = resultv->clone();
+              swap(obj.den1, vd1_ref);
+              shared_ptr<Queue> qv = obj.make_density1q(false, false);
+              while (!qv->done()) qv->next_compute();
+              swap(obj.den1, vd1_ref);
+              compare_local_tensors(*resultv, *vd1_ref, "Phase1_vden1", istate, chk_max_dv1);
+            }
+          }
+        } else {
+          if (!t0_h.empty()) {
             auto mixed0 = obj.rdm0all_->at(istate, istate)->clone();
             auto mixed1 = obj.rdm1all_->at(istate, istate)->clone();
             auto mixed2 = obj.rdm2all_->at(istate, istate)->clone();
@@ -1174,17 +1325,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
                 queue2->next_compute();
             }
           }
-        }
-        if (!t0_v.empty()) {
-          if (use_fast_dd) {
-            auto vmixed1 = obj.rdm1all_->at(istate, istate)->clone();
-            auto vmixed2 = obj.rdm2all_->at(istate, istate)->clone();
-            fuse_linear_comb_local(*vmixed1, t1_v);
-            fuse_linear_comb_local(*vmixed2, t2_v);
-            ::bagel::SMITH::MSCASPT2::fast_dd::eval_density1_fast(
-                *resultv, /*reset=*/false, vmixed1.get(), vmixed2.get(),
-                *obj.l2, 0.0, nullptr, obj.closed_, obj.active_, obj.virt_);
-          } else {
+          if (!t0_v.empty()) {
             auto vmixed0 = obj.rdm0all_->at(istate, istate)->clone();
             auto vmixed1 = obj.rdm1all_->at(istate, istate)->clone();
             auto vmixed2 = obj.rdm2all_->at(istate, istate)->clone();
@@ -1206,42 +1347,113 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         }
       }
 
-      // Phase 2: diagonal (istate, istate) second-order density (den2 / direct4)
+      // Phase 2 & Phase 3: diagonal (istate, istate) second-order & first-order densities
       set_rdm_nobarrier(obj, istate, istate);
       const double w_s = (*obj.heff_)(istate, targetJ) * (*obj.heff_)(istate, targetI);
       const auto& l_diag = obj.lall_[istate]->at(istate);
       const auto& t_diag = obj.t2all_[istate]->at(istate);
-      shared_ptr<Tensor> l2_work;
-      if (obj.info_->orthogonal_basis() && w_s != 0.0) {
-        l2_work = make_linear_comb_local(l_diag, w_s, t_diag);
-      } else {
-        l2_work = l_diag;
+
+      // Wave 6(c): exact spectator zero-weight skip when Phase 1 is empty, w_s == 0, and l_diag == 0
+      const bool skip_p23 =
+          use_fast_dd && phase1_empty && (w_s == 0.0) &&
+          ::bagel::SMITH::MSCASPT2::fast_dd::tensor_is_all_zero_local(*l_diag);
+      if (skip_p23) {
+        skipped_st[static_cast<size_t>(istate)] = 1;
+        if (keep_l_half_for_deci)
+          l_half_shared[static_cast<size_t>(istate)] = l_diag;
       }
-      obj.l2 = l2_work;
-      obj.t2 = t_diag;
-      {
-        shared_ptr<Queue> queue = direct4
-            ? obj.make_densityq_direct4(true, true, four_weights[istate])
+
+      shared_ptr<Tensor> l2_work;
+      if (!skip_p23) {
+        // Phase 2: diagonal (istate, istate) second-order density (den2 / direct4)
+        if (use_fast_p2) {
+          const double alpha_p2 = obj.info_->orthogonal_basis() ? w_s : 0.0;
+          ::bagel::SMITH::MSCASPT2::fast_dd::eval_density2_direct4_fast(
+              *obj.den2, /*reset=*/true, four_weights[istate].get(),
+              obj.rdm0_.get(), obj.rdm1_.get(), obj.rdm2_.get(), obj.rdm3_.get(),
+              *t_diag, *l_diag, alpha_p2, t_diag.get(),
+              obj.closed_, obj.active_, obj.virt_);
+        } else {
+          if (obj.info_->orthogonal_basis() && w_s != 0.0) {
+            l2_work = make_linear_comb_local(l_diag, w_s, t_diag);
+          } else {
+            l2_work = l_diag;
+          }
+          obj.l2 = l2_work;
+          obj.t2 = t_diag;
+          shared_ptr<Queue> queue = direct4
+              ? obj.make_densityq_direct4(true, true, four_weights[istate])
+              : obj.make_densityq(true, true);
+          while (!queue->done())
+            queue->next_compute();
+        }
+      }
+
+      // Phase 2 exact check against legacy make_densityq_direct4 (also audits skip_p23!)
+      if (fast_dd_check && (use_fast_p2 || skip_p23)) {
+        shared_ptr<Tensor> l2_ref =
+            (obj.info_->orthogonal_basis() && w_s != 0.0) ? make_linear_comb_local(l_diag, w_s, t_diag) : l_diag;
+        shared_ptr<Tensor> den2_ref = obj.den2->clone();
+        shared_ptr<RDM<3>> w4_ref = direct4 ? make_shared<RDM<3>>(obj.info_->nact()) : nullptr;
+        obj.l2 = l2_ref;
+        obj.t2 = t_diag;
+        swap(obj.den2, den2_ref);
+        shared_ptr<Queue> qref = direct4
+            ? obj.make_densityq_direct4(true, true, w4_ref)
             : obj.make_densityq(true, true);
-        while (!queue->done())
-          queue->next_compute();
+        while (!qref->done()) qref->next_compute();
+        swap(obj.den2, den2_ref);
+        obj.l2.reset();
+        obj.t2.reset();
+        compare_local_tensors(*obj.den2, *den2_ref, "Phase2_den2", istate, chk_max_dd2);
+        if (direct4) {
+          compare_local_arrays(four_weights[istate]->data(), w4_ref->data(),
+                               four_weights[istate]->size(), "Phase2_four_weights", istate, chk_max_dw4);
+        }
       }
 
       // Phase 3: diagonal (istate, istate) first-order lambda + folded T contribution
       if (use_fast_dd) {
         const double alpha_p3 = obj.info_->orthogonal_basis() ? (2.0 * w_s) : w_s;
-        ::bagel::SMITH::MSCASPT2::fast_dd::eval_density1_fast(
-            *obj.den1, /*reset=*/false, obj.rdm1_.get(), obj.rdm2_.get(),
-            *l_diag, alpha_p3, t_diag.get(), obj.closed_, obj.active_, obj.virt_);
-        if (need_den2) {
-          ::bagel::SMITH::MSCASPT2::fast_dd::eval_density2_fast(
-              *obj.Den1, /*reset=*/false, /*include_caca=*/!use_direct_aibj,
-              /*shared_den1_output=*/(density_sched.outer_teams > 1),
-              obj.rdm0_.get(), obj.rdm1_.get(), obj.rdm2_.get(), obj.rdm3_.get(),
+        shared_ptr<Tensor> den1_p3_fast = fast_dd_check ? obj.den1->clone() : nullptr;
+        shared_ptr<Tensor> Den1_p3_fast = (fast_dd_check && need_den2) ? obj.Den1->clone() : nullptr;
+        if (!skip_p23) {
+          ::bagel::SMITH::MSCASPT2::fast_dd::eval_density1_fast(
+              den1_p3_fast ? *den1_p3_fast : *obj.den1, /*reset=*/false,
+              obj.rdm1_.get(), obj.rdm2_.get(),
               *l_diag, alpha_p3, t_diag.get(), obj.closed_, obj.active_, obj.virt_);
+          if (den1_p3_fast) obj.den1->ax_plus_y(1.0, den1_p3_fast);
+          if (need_den2) {
+            ::bagel::SMITH::MSCASPT2::fast_dd::eval_density2_fast(
+                Den1_p3_fast ? *Den1_p3_fast : *obj.Den1, /*reset=*/false, /*include_caca=*/!use_direct_aibj,
+                /*shared_den1_output=*/(!Den1_p3_fast && density_sched.outer_teams > 1),
+                obj.rdm0_.get(), obj.rdm1_.get(), obj.rdm2_.get(), obj.rdm3_.get(),
+                *l_diag, alpha_p3, t_diag.get(), obj.closed_, obj.active_, obj.virt_);
+            if (Den1_p3_fast) obj.Den1->ax_plus_y(1.0, Den1_p3_fast);
+          }
+          if (keep_l_half_for_deci)
+            l_half_shared[static_cast<size_t>(istate)] = std::move(l2_work);
         }
-        if (keep_l_half_for_deci)
-          l_half_shared[static_cast<size_t>(istate)] = std::move(l2_work);
+        if (fast_dd_check) {
+          shared_ptr<Tensor> l2_p3_ref =
+              (alpha_p3 != 0.0) ? make_linear_comb_local(l_diag, alpha_p3, t_diag) : l_diag;
+          shared_ptr<Tensor> d1_ref = obj.den1->clone();
+          obj.l2 = l2_p3_ref;
+          swap(obj.den1, d1_ref);
+          shared_ptr<Queue> q1 = obj.make_density1q(false, true);
+          while (!q1->done()) q1->next_compute();
+          swap(obj.den1, d1_ref);
+          compare_local_tensors(*den1_p3_fast, *d1_ref, "Phase3_den1", istate, chk_max_dd1);
+          if (need_den2) {
+            shared_ptr<Tensor> Den1_ref = obj.Den1->clone();
+            swap(obj.Den1, Den1_ref);
+            shared_ptr<Queue> q2 = obj.make_density2q(false, /*diagonal=*/!use_direct_aibj);
+            while (!q2->done()) q2->next_compute();
+            swap(obj.Den1, Den1_ref);
+            compare_local_tensors(*Den1_p3_fast, *Den1_ref, "Phase3_Den1", istate, chk_max_dDen1);
+          }
+          obj.l2.reset();
+        }
       } else {
         // Reuse l2_work in-place when orthogonal_basis() && w_s != 0 to avoid a second full copy.
         if (obj.info_->orthogonal_basis()) {
@@ -1305,11 +1517,27 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         eval_density_state(*this, istate, den1_st[istate], den2_st[istate], vden1_st[istate]);
     }
 
+    if (fast_dd_check) {
+      std::ostringstream chk_oss;
+      chk_oss << "FAST_DENSITY2_DIRECT4_CHECK states=" << nstates
+              << std::scientific << std::setprecision(3)
+              << " max_dd1=" << chk_max_dd1
+              << " max_dv1=" << chk_max_dv1
+              << " max_dd2=" << chk_max_dd2
+              << " max_dw4=" << chk_max_dw4
+              << " max_dDen1=" << chk_max_dDen1
+              << " PASS";
+      cout << chk_oss.str() << endl;
+    }
+
     // Deterministic state-order reduction
     den1->zero();
     den2->zero();
     shared_ptr<Tensor> vden_acc = den1->clone();
+    int n_skipped = 0, n_fused_v = 0;
     for (int s = 0; s < nstates; ++s) {
+      n_skipped += skipped_st[static_cast<size_t>(s)];
+      n_fused_v += fused_vden_st[static_cast<size_t>(s)];
       den1->ax_plus_y(1.0, den1_st[s]);
       den2->ax_plus_y(1.0, den2_st[s]);
       if (vden1_st[s])
@@ -1333,6 +1561,9 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
          << " teams=" << density_sched.outer_teams << "x" << density_sched.inner_threads
          << " direct_aibj=" << (use_direct_aibj ? 1 : 0)
          << " fast_dd=" << (use_fast_dd ? 1 : 0)
+         << " fast_p2=" << (use_fast_p2 ? 1 : 0)
+         << (n_fused_v > 0 ? " fused_vden1=1" : "")
+         << (n_skipped > 0 ? (" spectator_skip=" + std::to_string(n_skipped)) : "")
          << (targetJ == targetI ? "" : " offdiag_vden1=1") << endl;
   } else {
     shared_ptr<Tensor> result = den1->clone();
