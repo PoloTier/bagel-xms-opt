@@ -4433,6 +4433,14 @@ void CASPT2::CASPT2::precompute_lambda_batch(const std::vector<std::pair<int, in
       state_ok[l] = 0;
       return;
     }
+    // In auto mode, when overlap conditioning is extreme relative to a loose solver threshold
+    // (cond(S) * thresh > 100, e.g. cond > 1e10 at thresh = 1e-8), fall back to sequential LinearRM
+    // so trajectory-dependent truncation error matches single-RHS BAGEL; "on"/"check" still run batched.
+    if (opt_cfg.lambda_batch == "auto" &&
+        a1_ctx.max_ovlp_cond() * info_->thresh() > 1.0e2) {
+      state_ok[l] = 0;
+      return;
+    }
 
     const Tensor_<double>* ref_d_ten = cached_diag[l]->at(Excitations::aibj)
         ? cached_diag[l]->at(Excitations::aibj).get()
@@ -4529,8 +4537,6 @@ void CASPT2::CASPT2::precompute_lambda_batch(const std::vector<std::pair<int, in
     double conv_thresh = (state_use_schur && info_->grad())
         ? std::min(info_->thresh(), std::max(1.0e-13, 0.1 * info_->thresh()))
         : info_->thresh();
-    if (info_->grad() && a1_ctx.max_ovlp_cond() > 1.0e8)
-      conv_thresh = std::min(conv_thresh, std::max(1.0e-13, 0.1 * info_->thresh()));
     if (check_batch)
       conv_thresh = std::min(conv_thresh, 1.0e-12);
 
