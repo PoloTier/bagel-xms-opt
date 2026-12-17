@@ -4345,12 +4345,13 @@ inline void run_gemm_step_in_team(
     }
   }
 
-  if (sh.free_lazyA || sh.free_lazyB) {
-    #pragma omp single
-    {
-      if (sh.free_lazyA) { st.slots[sh.lazy_slotA].reset(); st.slot_bases[sh.lazy_slotA] = nullptr; }
-      if (sh.free_lazyB) { st.slots[sh.lazy_slotB].reset(); st.slot_bases[sh.lazy_slotB] = nullptr; }
-    }
+  // Unconditional trailing single+barrier: guarantees every thread has finished reading
+  // sh.gemm_mode / sh.free_lazy* before any thread can enter the next step's #pragma omp single
+  // and mutate PersistentTeamShared (prevents cross-step sh.gemm_mode race / deadlock!).
+  #pragma omp single
+  {
+    if (sh.free_lazyA) { st.slots[sh.lazy_slotA].reset(); st.slot_bases[sh.lazy_slotA] = nullptr; sh.free_lazyA = false; }
+    if (sh.free_lazyB) { st.slots[sh.lazy_slotB].reset(); st.slot_bases[sh.lazy_slotB] = nullptr; sh.free_lazyB = false; }
   }
 }
 
@@ -4420,98 +4421,57 @@ inline void run_ddot_step_in_team(
       });
     }
   }
-  if (!sh.ddot_active) return;
+  if (sh.ddot_active) {
+    const int K = d.k_rank;
+    int k_tags[8], k_id_list[8];
+    for (int ki = 0; ki < K; ++ki) { k_tags[ki] = -1 - ki; k_id_list[ki] = ki; }
+    double thread_total = 0.0;
 
-  const int K = d.k_rank;
-  int k_tags[8], k_id_list[8];
-  for (int ki = 0; ki < K; ++ki) { k_tags[ki] = -1 - ki; k_id_list[ki] = ki; }
-  double thread_total = 0.0;
-
-  #pragma omp for schedule(dynamic) nowait
-  for (size_t kt = 0; kt < cd.k_tiles.size(); ++kt) {
-    if (pexc.has_exception()) continue;
-    pexc.run([&]() {
-      Index k_idx[8];
-      size_t k_ext[8], k_off[8];
-      size_t n_el = 1;
-      for (int ki = 0; ki < K; ++ki) {
-        k_idx[ki] = cd.k_tiles[kt][ki];
-        k_ext[ki] = k_idx[ki].size();
-        k_off[ki] = k_idx[ki].offset();
-        n_el *= k_ext[ki];
-      }
-      if (!d.is_unary_trace) {
-        const double* ptrA = pack_operand_view(
-            st, d.opA, d.opA.rank, cd.opA_axes,
-            K, k_tags, k_ext, k_off,
-            nullptr, k_idx,
-            true, d.n_keigs, d.k_eigs, k_id_list, ws.b0);
-        const double* ptrB = pack_operand_view(
-            st, d.opB, d.opB.rank, cd.opB_axes,
-            K, k_tags, k_ext, k_off,
-            nullptr, k_idx,
-            false, 0, nullptr, k_id_list, ws.b1);
-        double loc = 0.0;
-        for (size_t i = 0; i < n_el; ++i) loc += ptrA[i] * ptrB[i];
-        thread_total += loc;
-      } else {
-        const bool need_keig = (d.n_keigs > 0);
-        const double* eig_ptr = st.eig ? st.eig->data() : nullptr;
-        Index src_idx[8];
-        for (int p = 0; p < d.opA.rank; ++p) src_idx[p] = k_idx[d.opA_perm_to_k[p]];
-        size_t src_ext[8], src_stride[8];
-        for (int p = 0; p < d.opA.rank; ++p) src_ext[p] = src_idx[p].size();
-        compute_strides(d.opA.rank, src_ext, src_stride);
-
-        size_t step_by_k[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (int p = 0; p < d.opA.rank; ++p) step_by_k[d.opA_perm_to_k[p]] += src_stride[p];
-        size_t d_k[8] = {1, 1, 1, 1, 1, 1, 1, 1};
-        for (int ki = 0; ki < K; ++ki) d_k[ki] = k_ext[ki];
-
-        if (!d.opA.is_linear_comb) {
-          const double* src = locate_block_const(
-              st.slots[d.opA.direct_slot].get(), st.slot_bases[d.opA.direct_slot], d.opA.rank, src_idx);
-          size_t kc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    #pragma omp for schedule(dynamic) nowait
+    for (size_t kt = 0; kt < cd.k_tiles.size(); ++kt) {
+      if (pexc.has_exception()) continue;
+      pexc.run([&]() {
+        Index k_idx[8];
+        size_t k_ext[8], k_off[8];
+        size_t n_el = 1;
+        for (int ki = 0; ki < K; ++ki) {
+          k_idx[ki] = cd.k_tiles[kt][ki];
+          k_ext[ki] = k_idx[ki].size();
+          k_off[ki] = k_idx[ki].offset();
+          n_el *= k_ext[ki];
+        }
+        if (!d.is_unary_trace) {
+          const double* ptrA = pack_operand_view(
+              st, d.opA, d.opA.rank, cd.opA_axes,
+              K, k_tags, k_ext, k_off,
+              nullptr, k_idx,
+              true, d.n_keigs, d.k_eigs, k_id_list, ws.b0);
+          const double* ptrB = pack_operand_view(
+              st, d.opB, d.opB.rank, cd.opB_axes,
+              K, k_tags, k_ext, k_off,
+              nullptr, k_idx,
+              false, 0, nullptr, k_id_list, ws.b1);
           double loc = 0.0;
-          for (kc[7] = 0; kc[7] < d_k[7]; ++kc[7])
-            for (kc[6] = 0; kc[6] < d_k[6]; ++kc[6])
-              for (kc[5] = 0; kc[5] < d_k[5]; ++kc[5])
-                for (kc[4] = 0; kc[4] < d_k[4]; ++kc[4])
-                  for (kc[3] = 0; kc[3] < d_k[3]; ++kc[3])
-                    for (kc[2] = 0; kc[2] < d_k[2]; ++kc[2])
-                      for (kc[1] = 0; kc[1] < d_k[1]; ++kc[1]) {
-                        const size_t b1 = kc[1] * step_by_k[1] + kc[2] * step_by_k[2] +
-                                          kc[3] * step_by_k[3] + kc[4] * step_by_k[4] +
-                                          kc[5] * step_by_k[5] + kc[6] * step_by_k[6] +
-                                          kc[7] * step_by_k[7];
-                        for (kc[0] = 0; kc[0] < d_k[0]; ++kc[0]) {
-                          double kw = 1.0;
-                          if (need_keig) {
-                            for (int e = 0; e < d.n_keigs; ++e)
-                              kw *= eig_ptr[k_off[d.k_eigs[e].k_idx] + kc[d.k_eigs[e].k_idx]];
-                          }
-                          loc += kw * src[b1 + kc[0] * step_by_k[0]];
-                        }
-                      }
+          for (size_t i = 0; i < n_el; ++i) loc += ptrA[i] * ptrB[i];
           thread_total += loc;
         } else {
-          for (int lti = 0; lti < d.opA.n_terms; ++lti) {
-            const LinearTermSpec& lt = d.opA.terms[lti];
-            if (!guard_active(lt.guard, st.diagonal, st.has_weight)) continue;
-            Index psrc_idx[8];
-            for (int p = 0; p < d.opA.rank; ++p) psrc_idx[lt.perm[p]] = src_idx[p];
-            size_t psrc_ext[8], psrc_stride[8], p_orb[8];
-            for (int p = 0; p < d.opA.rank; ++p) {
-              psrc_ext[p] = psrc_idx[p].size();
-              p_orb[p] = src_idx[p].offset();
-            }
-            compute_strides(d.opA.rank, psrc_ext, psrc_stride);
-            size_t pstep_by_k[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            for (int p = 0; p < d.opA.rank; ++p) pstep_by_k[d.opA_perm_to_k[p]] += psrc_stride[lt.perm[p]];
+          const bool need_keig = (d.n_keigs > 0);
+          const double* eig_ptr = st.eig ? st.eig->data() : nullptr;
+          Index src_idx[8];
+          for (int p = 0; p < d.opA.rank; ++p) src_idx[p] = k_idx[d.opA_perm_to_k[p]];
+          size_t src_ext[8], src_stride[8];
+          for (int p = 0; p < d.opA.rank; ++p) src_ext[p] = src_idx[p].size();
+          compute_strides(d.opA.rank, src_ext, src_stride);
+
+          size_t step_by_k[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+          for (int p = 0; p < d.opA.rank; ++p) step_by_k[d.opA_perm_to_k[p]] += src_stride[p];
+          size_t d_k[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+          for (int ki = 0; ki < K; ++ki) d_k[ki] = k_ext[ki];
+
+          if (!d.opA.is_linear_comb) {
             const double* src = locate_block_const(
-                st.slots[lt.tensor_slot].get(), st.slot_bases[lt.tensor_slot], d.opA.rank, psrc_idx);
+                st.slots[d.opA.direct_slot].get(), st.slot_bases[d.opA.direct_slot], d.opA.rank, src_idx);
             size_t kc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            size_t ovc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             double loc = 0.0;
             for (kc[7] = 0; kc[7] < d_k[7]; ++kc[7])
               for (kc[6] = 0; kc[6] < d_k[6]; ++kc[6])
@@ -4520,32 +4480,74 @@ inline void run_ddot_step_in_team(
                     for (kc[3] = 0; kc[3] < d_k[3]; ++kc[3])
                       for (kc[2] = 0; kc[2] < d_k[2]; ++kc[2])
                         for (kc[1] = 0; kc[1] < d_k[1]; ++kc[1]) {
-                          const size_t b1 = kc[1] * pstep_by_k[1] + kc[2] * pstep_by_k[2] +
-                                            kc[3] * pstep_by_k[3] + kc[4] * pstep_by_k[4] +
-                                            kc[5] * pstep_by_k[5] + kc[6] * pstep_by_k[6] +
-                                            kc[7] * pstep_by_k[7];
+                          const size_t b1 = kc[1] * step_by_k[1] + kc[2] * step_by_k[2] +
+                                            kc[3] * step_by_k[3] + kc[4] * step_by_k[4] +
+                                            kc[5] * step_by_k[5] + kc[6] * step_by_k[6] +
+                                            kc[7] * step_by_k[7];
                           for (kc[0] = 0; kc[0] < d_k[0]; ++kc[0]) {
-                            for (int p = 0; p < d.opA.rank; ++p) ovc[p] = kc[d.opA_perm_to_k[p]];
-                            double w = eval_weight_elem(
-                                lt.weight, st.e0, st.scalar_vals.data(), eig_ptr, p_orb, ovc);
+                            double kw = 1.0;
                             if (need_keig) {
                               for (int e = 0; e < d.n_keigs; ++e)
-                                w *= eig_ptr[k_off[d.k_eigs[e].k_idx] + kc[d.k_eigs[e].k_idx]];
+                                kw *= eig_ptr[k_off[d.k_eigs[e].k_idx] + kc[d.k_eigs[e].k_idx]];
                             }
-                            loc += w * src[b1 + kc[0] * pstep_by_k[0]];
+                            loc += kw * src[b1 + kc[0] * step_by_k[0]];
                           }
                         }
             thread_total += loc;
+          } else {
+            for (int lti = 0; lti < d.opA.n_terms; ++lti) {
+              const LinearTermSpec& lt = d.opA.terms[lti];
+              if (!guard_active(lt.guard, st.diagonal, st.has_weight)) continue;
+              Index psrc_idx[8];
+              for (int p = 0; p < d.opA.rank; ++p) psrc_idx[lt.perm[p]] = src_idx[p];
+              size_t psrc_ext[8], psrc_stride[8], p_orb[8];
+              for (int p = 0; p < d.opA.rank; ++p) {
+                psrc_ext[p] = psrc_idx[p].size();
+                p_orb[p] = src_idx[p].offset();
+              }
+              compute_strides(d.opA.rank, psrc_ext, psrc_stride);
+              size_t pstep_by_k[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+              for (int p = 0; p < d.opA.rank; ++p) pstep_by_k[d.opA_perm_to_k[p]] += psrc_stride[lt.perm[p]];
+              const double* src = locate_block_const(
+                  st.slots[lt.tensor_slot].get(), st.slot_bases[lt.tensor_slot], d.opA.rank, psrc_idx);
+              size_t kc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+              size_t ovc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+              double loc = 0.0;
+              for (kc[7] = 0; kc[7] < d_k[7]; ++kc[7])
+                for (kc[6] = 0; kc[6] < d_k[6]; ++kc[6])
+                  for (kc[5] = 0; kc[5] < d_k[5]; ++kc[5])
+                    for (kc[4] = 0; kc[4] < d_k[4]; ++kc[4])
+                      for (kc[3] = 0; kc[3] < d_k[3]; ++kc[3])
+                        for (kc[2] = 0; kc[2] < d_k[2]; ++kc[2])
+                          for (kc[1] = 0; kc[1] < d_k[1]; ++kc[1]) {
+                            const size_t b1 = kc[1] * pstep_by_k[1] + kc[2] * pstep_by_k[2] +
+                                              kc[3] * pstep_by_k[3] + kc[4] * pstep_by_k[4] +
+                                              kc[5] * pstep_by_k[5] + kc[6] * pstep_by_k[6] +
+                                              kc[7] * pstep_by_k[7];
+                            for (kc[0] = 0; kc[0] < d_k[0]; ++kc[0]) {
+                              for (int p = 0; p < d.opA.rank; ++p) ovc[p] = kc[d.opA_perm_to_k[p]];
+                              double w = eval_weight_elem(
+                                  lt.weight, st.e0, st.scalar_vals.data(), eig_ptr, p_orb, ovc);
+                              if (need_keig) {
+                                for (int e = 0; e < d.n_keigs; ++e)
+                                  w *= eig_ptr[k_off[d.k_eigs[e].k_idx] + kc[d.k_eigs[e].k_idx]];
+                              }
+                              loc += w * src[b1 + kc[0] * pstep_by_k[0]];
+                            }
+                          }
+              thread_total += loc;
+            }
           }
         }
-      }
-    });
+      });
+    }
+    sh.ddot_partials[static_cast<size_t>(tid)] = thread_total;
+    #pragma omp barrier
   }
-  sh.ddot_partials[static_cast<size_t>(tid)] = thread_total;
-  #pragma omp barrier
+  // Unconditional trailing single+barrier prevents next step from mutating sh.ddot_active prematurely.
   #pragma omp single
   {
-    if (!pexc.has_exception()) {
+    if (sh.ddot_active && !pexc.has_exception()) {
       pexc.run([&]() {
         double total = 0.0;
         for (int t = 0; t < nteam; ++t) total += sh.ddot_partials[static_cast<size_t>(t)];
@@ -4778,208 +4780,209 @@ inline void run_stream_step_in_team(
       });
     }
   }
-  if (!sh.stream_active) return;
+  if (sh.stream_active) {
+    const IndexRange* ns_rng[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    for (int d = 0; d < cs.n_nonstream; ++d) ns_rng[d] = st.pindex[cs.ns_spaces[d]].get();
 
-  const IndexRange* ns_rng[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-  for (int d = 0; d < cs.n_nonstream; ++d) ns_rng[d] = st.pindex[cs.ns_spaces[d]].get();
-
-  auto eval_slab = [&](const Index* fixed_stream_idx,
-                       std::vector<double>& slab_vec,
-                       std::vector<size_t>& tile_offsets) -> SlabOverride {
-    const size_t n_ns = cs.nonstream_tiles.size();
-    tile_offsets.resize(n_ns);
-    size_t cursor = 0;
-    size_t stream_el = 1;
-    for (int s = 0; s < cs.n_stream; ++s) stream_el *= fixed_stream_idx[s].size();
-    for (size_t nt = 0; nt < n_ns; ++nt) {
-      tile_offsets[nt] = cursor;
-      size_t ns_el = 1;
-      for (int d = 0; d < cs.n_nonstream; ++d) ns_el *= cs.nonstream_tiles[nt][d].size();
-      cursor += stream_el * ns_el;
-    }
-    double* sptr = auto_rt::AutoWorkspace::ensure(slab_vec, cursor);
-    std::fill_n(sptr, cursor, 0.0);
-    for (size_t nt = 0; nt < n_ns; ++nt) {
-      Index full_T[8];
-      for (int s = 0; s < cs.n_stream; ++s) full_T[cs.stream_axes[s]] = fixed_stream_idx[s];
-      for (int d = 0; d < cs.n_nonstream; ++d) full_T[cs.nonstream_axes[d]] = cs.nonstream_tiles[nt][d];
-      double* dst = sptr + tile_offsets[nt];
-      for (int pi = 0; pi < sc.prod_count; ++pi) {
-        const StreamProdSpec& pr = st.table.stream_prods[sc.prod_start + pi];
-        if (pr.kind == 0) {
-          const GemmSpec& pg = st.table.gemms[pr.op_idx];
-          if (!guard_active(pg.guard, st.diagonal, st.has_weight)) continue;
-          execute_gemm_out_tile(st, pg, full_T, cs.prod_ktiles[static_cast<size_t>(pi)], dst, ws, false, nullptr, nullptr);
-        } else {
-          const LinearSpec& pls = st.table.linears[pr.op_idx];
-          run_linear_tile_into_buf(st, pls, full_T, dst, false, nullptr);
-        }
+    auto eval_slab = [&](const Index* fixed_stream_idx,
+                         std::vector<double>& slab_vec,
+                         std::vector<size_t>& tile_offsets) -> SlabOverride {
+      const size_t n_ns = cs.nonstream_tiles.size();
+      tile_offsets.resize(n_ns);
+      size_t cursor = 0;
+      size_t stream_el = 1;
+      for (int s = 0; s < cs.n_stream; ++s) stream_el *= fixed_stream_idx[s].size();
+      for (size_t nt = 0; nt < n_ns; ++nt) {
+        tile_offsets[nt] = cursor;
+        size_t ns_el = 1;
+        for (int d = 0; d < cs.n_nonstream; ++d) ns_el *= cs.nonstream_tiles[nt][d].size();
+        cursor += stream_el * ns_el;
       }
-    }
-    SlabOverride ov;
-    ov.temp_slot = sc.temp_slot;
-    ov.rank = sc.temp_rank;
-    ov.n_nonstream = cs.n_nonstream;
-    for (int d = 0; d < cs.n_nonstream; ++d) {
-      ov.nonstream_axes[d] = cs.nonstream_axes[d];
-      ov.ns_nblk[d] = cs.ns_nblk[d];
-      ov.ns_rng[d] = ns_rng[d];
-    }
-    ov.tile_offsets = tile_offsets.data();
-    ov.data = sptr;
-    return ov;
-  };
-
-  auto eval_sink = [&](int ski, const Index* fixed_stream_idx, const SlabOverride& ov) {
-    const StreamSinkSpec& sk = st.table.stream_sinks[sc.sink_start + ski];
-    double* priv_base = sk.use_private
-        ? (sh.stream_priv_bufs[static_cast<size_t>(sk.private_group)].data() +
-           static_cast<size_t>(tid) * cs.pmetas[static_cast<size_t>(sk.private_group)].total_elems)
-        : nullptr;
-    Tensor* tgt_t = sk.use_private ? nullptr : st.slots[sk.target_slot].get();
-    double* tgt_base = sk.use_private ? nullptr : const_cast<double*>(st.slot_bases[sk.target_slot]);
-    auto get_dst = [&](int rank, const Index* out_idx) -> double* {
-      if (sk.use_private) return priv_base + cs.pmetas[static_cast<size_t>(sk.private_group)].offset_of(out_idx);
-      return locate_block_mut(tgt_t, tgt_base, rank, out_idx);
-    };
-    if (sk.kind == 0) {
-      const GemmSpec& g = st.table.gemms[sk.op_idx];
-      if (!guard_active(g.guard, st.diagonal, st.has_weight)) return;
-      if (!operand_view_has_active_term(g.opA, st.diagonal, st.has_weight) ||
-          !operand_view_has_active_term(g.opB, st.diagonal, st.has_weight)) return;
-      if (!weight_has_eig(g.outer_weight) &&
-          eval_weight_scalar(g.outer_weight, st.e0, st.scalar_vals.data()) == 0.0) return;
-
-      const int* opT_axes = sk.temp_is_opA ? g.opA_axes : g.opB_axes;
-      bool out_pinned[8] = {false, false, false, false, false, false, false, false};
-      Index out_pin_val[8];
-      bool k_pinned[8] = {false, false, false, false, false, false, false, false};
-      Index k_pin_val[8];
-      for (int s = 0; s < cs.n_stream; ++s) {
-        const int tag = opT_axes[cs.stream_axes[s]];
-        if (tag >= 0) {
-          if (out_pinned[tag] && out_pin_val[tag].key() != fixed_stream_idx[s].key()) return;
-          out_pinned[tag] = true;
-          out_pin_val[tag] = fixed_stream_idx[s];
-        } else if (tag < 0) {
-          const int ko = -1 - tag;
-          if (k_pinned[ko] && k_pin_val[ko].key() != fixed_stream_idx[s].key()) return;
-          k_pinned[ko] = true;
-          k_pin_val[ko] = fixed_stream_idx[s];
-        }
-      }
-      tmp_ktiles.clear();
-      if (g.k_rank == 0) {
-        tmp_ktiles.push_back(std::array<Index, 8>{});
-      } else {
-        std::array<Index, 8> cur_k{};
-        std::function<void(int)> dfs_k = [&](int ki) {
-          if (ki == g.k_rank) { tmp_ktiles.push_back(cur_k); return; }
-          const int k_orig = g.k_order[ki];
-          if (k_pinned[k_orig]) {
-            cur_k[ki] = k_pin_val[k_orig];
-            dfs_k(ki + 1);
+      double* sptr = auto_rt::AutoWorkspace::ensure(slab_vec, cursor);
+      std::fill_n(sptr, cursor, 0.0);
+      for (size_t nt = 0; nt < n_ns; ++nt) {
+        Index full_T[8];
+        for (int s = 0; s < cs.n_stream; ++s) full_T[cs.stream_axes[s]] = fixed_stream_idx[s];
+        for (int d = 0; d < cs.n_nonstream; ++d) full_T[cs.nonstream_axes[d]] = cs.nonstream_tiles[nt][d];
+        double* dst = sptr + tile_offsets[nt];
+        for (int pi = 0; pi < sc.prod_count; ++pi) {
+          const StreamProdSpec& pr = st.table.stream_prods[sc.prod_start + pi];
+          if (pr.kind == 0) {
+            const GemmSpec& pg = st.table.gemms[pr.op_idx];
+            if (!guard_active(pg.guard, st.diagonal, st.has_weight)) continue;
+            execute_gemm_out_tile(st, pg, full_T, cs.prod_ktiles[static_cast<size_t>(pi)], dst, ws, false, nullptr, nullptr);
           } else {
-            for (const auto& idx : *st.pindex[g.k_spaces[ki]]) {
-              cur_k[ki] = idx;
+            const LinearSpec& pls = st.table.linears[pr.op_idx];
+            run_linear_tile_into_buf(st, pls, full_T, dst, false, nullptr);
+          }
+        }
+      }
+      SlabOverride ov;
+      ov.temp_slot = sc.temp_slot;
+      ov.rank = sc.temp_rank;
+      ov.n_nonstream = cs.n_nonstream;
+      for (int d = 0; d < cs.n_nonstream; ++d) {
+        ov.nonstream_axes[d] = cs.nonstream_axes[d];
+        ov.ns_nblk[d] = cs.ns_nblk[d];
+        ov.ns_rng[d] = ns_rng[d];
+      }
+      ov.tile_offsets = tile_offsets.data();
+      ov.data = sptr;
+      return ov;
+    };
+
+    auto eval_sink = [&](int ski, const Index* fixed_stream_idx, const SlabOverride& ov) {
+      const StreamSinkSpec& sk = st.table.stream_sinks[sc.sink_start + ski];
+      double* priv_base = sk.use_private
+          ? (sh.stream_priv_bufs[static_cast<size_t>(sk.private_group)].data() +
+             static_cast<size_t>(tid) * cs.pmetas[static_cast<size_t>(sk.private_group)].total_elems)
+          : nullptr;
+      Tensor* tgt_t = sk.use_private ? nullptr : st.slots[sk.target_slot].get();
+      double* tgt_base = sk.use_private ? nullptr : const_cast<double*>(st.slot_bases[sk.target_slot]);
+      auto get_dst = [&](int rank, const Index* out_idx) -> double* {
+        if (sk.use_private) return priv_base + cs.pmetas[static_cast<size_t>(sk.private_group)].offset_of(out_idx);
+        return locate_block_mut(tgt_t, tgt_base, rank, out_idx);
+      };
+      if (sk.kind == 0) {
+        const GemmSpec& g = st.table.gemms[sk.op_idx];
+        if (!guard_active(g.guard, st.diagonal, st.has_weight)) return;
+        if (!operand_view_has_active_term(g.opA, st.diagonal, st.has_weight) ||
+            !operand_view_has_active_term(g.opB, st.diagonal, st.has_weight)) return;
+        if (!weight_has_eig(g.outer_weight) &&
+            eval_weight_scalar(g.outer_weight, st.e0, st.scalar_vals.data()) == 0.0) return;
+
+        const int* opT_axes = sk.temp_is_opA ? g.opA_axes : g.opB_axes;
+        bool out_pinned[8] = {false, false, false, false, false, false, false, false};
+        Index out_pin_val[8];
+        bool k_pinned[8] = {false, false, false, false, false, false, false, false};
+        Index k_pin_val[8];
+        for (int s = 0; s < cs.n_stream; ++s) {
+          const int tag = opT_axes[cs.stream_axes[s]];
+          if (tag >= 0) {
+            if (out_pinned[tag] && out_pin_val[tag].key() != fixed_stream_idx[s].key()) return;
+            out_pinned[tag] = true;
+            out_pin_val[tag] = fixed_stream_idx[s];
+          } else if (tag < 0) {
+            const int ko = -1 - tag;
+            if (k_pinned[ko] && k_pin_val[ko].key() != fixed_stream_idx[s].key()) return;
+            k_pinned[ko] = true;
+            k_pin_val[ko] = fixed_stream_idx[s];
+          }
+        }
+        tmp_ktiles.clear();
+        if (g.k_rank == 0) {
+          tmp_ktiles.push_back(std::array<Index, 8>{});
+        } else {
+          std::array<Index, 8> cur_k{};
+          std::function<void(int)> dfs_k = [&](int ki) {
+            if (ki == g.k_rank) { tmp_ktiles.push_back(cur_k); return; }
+            const int k_orig = g.k_order[ki];
+            if (k_pinned[k_orig]) {
+              cur_k[ki] = k_pin_val[k_orig];
               dfs_k(ki + 1);
+            } else {
+              for (const auto& idx : *st.pindex[g.k_spaces[ki]]) {
+                cur_k[ki] = idx;
+                dfs_k(ki + 1);
+              }
+            }
+          };
+          dfs_k(0);
+        }
+        std::array<Index, 8> cur_o{};
+        std::function<void(int)> dfs_o = [&](int d) {
+          if (d == g.out_rank) {
+            double* dst_block = get_dst(g.out_rank, cur_o.data());
+            execute_gemm_out_tile(st, g, cur_o.data(), tmp_ktiles, dst_block, ws, false, nullptr, &ov);
+            return;
+          }
+          if (out_pinned[d]) {
+            cur_o[d] = out_pin_val[d];
+            dfs_o(d + 1);
+          } else {
+            for (const auto& idx : *st.pindex[g.out_spaces[d]]) {
+              cur_o[d] = idx;
+              dfs_o(d + 1);
             }
           }
         };
-        dfs_k(0);
-      }
-      std::array<Index, 8> cur_o{};
-      std::function<void(int)> dfs_o = [&](int d) {
-        if (d == g.out_rank) {
-          double* dst_block = get_dst(g.out_rank, cur_o.data());
-          execute_gemm_out_tile(st, g, cur_o.data(), tmp_ktiles, dst_block, ws, false, nullptr, &ov);
-          return;
-        }
-        if (out_pinned[d]) {
-          cur_o[d] = out_pin_val[d];
-          dfs_o(d + 1);
-        } else {
-          for (const auto& idx : *st.pindex[g.out_spaces[d]]) {
-            cur_o[d] = idx;
-            dfs_o(d + 1);
-          }
-        }
-      };
-      dfs_o(0);
-    } else {
-      const LinearSpec& ls = st.table.linears[sk.op_idx];
-      const LinearTermSpec& lt = ls.terms[0];
-      if (!guard_active(lt.guard, st.diagonal, st.has_weight)) return;
-      if (!weight_has_eig(lt.weight) &&
-          eval_weight_scalar(lt.weight, st.e0, st.scalar_vals.data()) == 0.0) return;
-
-      bool out_pinned[8] = {false, false, false, false, false, false, false, false};
-      Index out_pin_val[8];
-      for (int ax = 0; ax < ls.out_rank; ++ax) {
-        for (int s = 0; s < cs.n_stream; ++s) {
-          if (lt.perm[ax] == cs.stream_axes[s]) {
-            out_pinned[ax] = true;
-            out_pin_val[ax] = fixed_stream_idx[s];
-            break;
-          }
-        }
-      }
-      std::array<Index, 8> cur_o{};
-      std::function<void(int)> dfs_o = [&](int d) {
-        if (d == ls.out_rank) {
-          double* dst_block = get_dst(ls.out_rank, cur_o.data());
-          run_linear_tile_into_buf(st, ls, cur_o.data(), dst_block, false, &ov);
-          return;
-        }
-        if (out_pinned[d]) {
-          cur_o[d] = out_pin_val[d];
-          dfs_o(d + 1);
-        } else {
-          for (const auto& idx : *st.pindex[ls.out_spaces[d]]) {
-            cur_o[d] = idx;
-            dfs_o(d + 1);
-          }
-        }
-      };
-      dfs_o(0);
-    }
-  };
-
-  #pragma omp for schedule(dynamic, 1)
-  for (size_t ji = 0; ji < cs.jobs.size(); ++ji) {
-    if (pexc.has_exception()) continue;
-    pexc.run([&]() {
-      const CachedStreamOuterJob& jb = cs.jobs[ji];
-      if (jb.is_swap) {
-        Index fixed1[8];
-        for (int i = 0; i < sc.n_outer; ++i) fixed1[i] = jb.tup1[i];
-        SlabOverride ov1 = eval_slab(fixed1, ws.stream_slab, toff1);
-        if (jb.same_uv) {
-          for (int ski = 0; ski < sc.sink_count; ++ski) eval_sink(ski, fixed1, ov1);
-        } else {
-          Index fixed2[8];
-          for (int i = 0; i < sc.n_outer; ++i) fixed2[i] = jb.tup2[i];
-          SlabOverride ov2 = eval_slab(fixed2, ws.stream_slab2, toff2);
-          for (int ski = 0; ski < sc.sink_count; ++ski) {
-            eval_sink(ski, fixed1, ov1);
-            eval_sink(ski, fixed2, ov2);
-          }
-        }
+        dfs_o(0);
       } else {
-        for (size_t ii = 0; ii < cs.inner_tuples.size(); ++ii) {
+        const LinearSpec& ls = st.table.linears[sk.op_idx];
+        const LinearTermSpec& lt = ls.terms[0];
+        if (!guard_active(lt.guard, st.diagonal, st.has_weight)) return;
+        if (!weight_has_eig(lt.weight) &&
+            eval_weight_scalar(lt.weight, st.e0, st.scalar_vals.data()) == 0.0) return;
+
+        bool out_pinned[8] = {false, false, false, false, false, false, false, false};
+        Index out_pin_val[8];
+        for (int ax = 0; ax < ls.out_rank; ++ax) {
+          for (int s = 0; s < cs.n_stream; ++s) {
+            if (lt.perm[ax] == cs.stream_axes[s]) {
+              out_pinned[ax] = true;
+              out_pin_val[ax] = fixed_stream_idx[s];
+              break;
+            }
+          }
+        }
+        std::array<Index, 8> cur_o{};
+        std::function<void(int)> dfs_o = [&](int d) {
+          if (d == ls.out_rank) {
+            double* dst_block = get_dst(ls.out_rank, cur_o.data());
+            run_linear_tile_into_buf(st, ls, cur_o.data(), dst_block, false, &ov);
+            return;
+          }
+          if (out_pinned[d]) {
+            cur_o[d] = out_pin_val[d];
+            dfs_o(d + 1);
+          } else {
+            for (const auto& idx : *st.pindex[ls.out_spaces[d]]) {
+              cur_o[d] = idx;
+              dfs_o(d + 1);
+            }
+          }
+        };
+        dfs_o(0);
+      }
+    };
+
+    #pragma omp for schedule(dynamic, 1)
+    for (size_t ji = 0; ji < cs.jobs.size(); ++ji) {
+      if (pexc.has_exception()) continue;
+      pexc.run([&]() {
+        const CachedStreamOuterJob& jb = cs.jobs[ji];
+        if (jb.is_swap) {
           Index fixed1[8];
           for (int i = 0; i < sc.n_outer; ++i) fixed1[i] = jb.tup1[i];
-          for (int i = 0; i < sc.n_inner; ++i) fixed1[sc.n_outer + i] = cs.inner_tuples[ii][i];
           SlabOverride ov1 = eval_slab(fixed1, ws.stream_slab, toff1);
-          for (int ski = 0; ski < sc.sink_count; ++ski) eval_sink(ski, fixed1, ov1);
+          if (jb.same_uv) {
+            for (int ski = 0; ski < sc.sink_count; ++ski) eval_sink(ski, fixed1, ov1);
+          } else {
+            Index fixed2[8];
+            for (int i = 0; i < sc.n_outer; ++i) fixed2[i] = jb.tup2[i];
+            SlabOverride ov2 = eval_slab(fixed2, ws.stream_slab2, toff2);
+            for (int ski = 0; ski < sc.sink_count; ++ski) {
+              eval_sink(ski, fixed1, ov1);
+              eval_sink(ski, fixed2, ov2);
+            }
+          }
+        } else {
+          for (size_t ii = 0; ii < cs.inner_tuples.size(); ++ii) {
+            Index fixed1[8];
+            for (int i = 0; i < sc.n_outer; ++i) fixed1[i] = jb.tup1[i];
+            for (int i = 0; i < sc.n_inner; ++i) fixed1[sc.n_outer + i] = cs.inner_tuples[ii][i];
+            SlabOverride ov1 = eval_slab(fixed1, ws.stream_slab, toff1);
+            for (int ski = 0; ski < sc.sink_count; ++ski) eval_sink(ski, fixed1, ov1);
+          }
         }
-      }
-    });
+      });
+    }
   }
 
+  // Unconditional trailing single+barrier prevents next step from mutating sh.stream_active prematurely.
   #pragma omp single
   {
-    if (!pexc.has_exception()) {
+    if (sh.stream_active && !pexc.has_exception()) {
       pexc.run([&]() {
         for (int pg = 0; pg < sc.n_priv_groups; ++pg) {
           const CachedPrivGroupMeta& pm = cs.pmetas[static_cast<size_t>(pg)];
