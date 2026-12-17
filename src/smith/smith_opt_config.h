@@ -75,6 +75,7 @@ struct SmithOptConfig {
   std::string sssr_offdiag_rdm4 = "f";  // "f" | "full" | "check"
   std::string sssr_offdiag_rdm4f = "full";  // "diag_only" | "full" | "check" (default "diag_only" when enabled)
   bool fast_density_deci = false;       // zero-temp parallel BLAS-3 density1q/2q/deci2q/3q (default true when enabled)
+  bool fast_density_deci_check = false; // audit fast_density_deci (incl. Phase-2 direct4) against legacy queues
   bool heff_deci3_fusion = false;       // fuse Heff(i!=j) via deci3(T_j) + populate DeciTCache (default true when enabled)
   bool heff_deci3_check = false;        // audit fused Heff(i!=j) against reference sourceq
   bool rdm_bra_batch = false;
@@ -158,7 +159,9 @@ struct SmithOptConfig {
   bool v2_plan_cache = false;           // cache V2 tile enumerations & Schur active plans (default true when enabled)
   bool v2_persistent_omp = false;       // single inner OMP region across V2 steps (default true when enabled)
   std::string orth_residual = "off";    // Phase 5B A1: "off" | "auto" | "on" | "check" (default "auto" when enabled)
-  bool orth_residual_verify = true;     // exact FP64 residual check when metric conditioning is poor
+  bool orth_residual_verify = true;     // exact FP64 residual check when metric conditioning exceeds threshold
+  double orth_residual_verify_cond = 1.0e12; // Wave 6: condition-number trigger for final V2 verify (0.0 = always)
+  std::string lambda_batch = "off";     // Wave 6: multi-RHS PT2_Lambda batch ("off" | "auto" | "on" | "check")
 };
 
 enum class StateMemoryPhase {
@@ -307,7 +310,25 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
   cfg.sssr_offdiag_rdm4f = sub->get<std::string>("sssr_offdiag_rdm4f", "diag_only");
   if (cfg.sssr_offdiag_rdm4f != "diag_only" && cfg.sssr_offdiag_rdm4f != "full" && cfg.sssr_offdiag_rdm4f != "check")
     throw std::invalid_argument("smith_opt.sssr_offdiag_rdm4f must be diag_only, full, or check");
-  cfg.fast_density_deci = sub->get<bool>("fast_density_deci", true);
+  {
+    std::string fdd_raw = sub->get<std::string>("fast_density_deci", "true");
+    std::string fdd;
+    fdd.reserve(fdd_raw.size());
+    for (char ch : fdd_raw)
+      fdd.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    if (fdd == "true" || fdd == "1" || fdd == "on") {
+      cfg.fast_density_deci = true;
+      cfg.fast_density_deci_check = false;
+    } else if (fdd == "false" || fdd == "0" || fdd == "off") {
+      cfg.fast_density_deci = false;
+      cfg.fast_density_deci_check = false;
+    } else if (fdd == "check") {
+      cfg.fast_density_deci = true;
+      cfg.fast_density_deci_check = true;
+    } else {
+      throw std::invalid_argument("smith_opt.fast_density_deci must be true/false/1/0/on/off/check");
+    }
+  }
   cfg.heff_deci3_fusion = sub->get<bool>("heff_deci3_fusion", true);
   cfg.heff_deci3_check = sub->get<bool>("heff_deci3_check", false);
   cfg.rdm_bra_batch = sub->get<bool>("rdm_bra_batch", true);
@@ -492,6 +513,13 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
       cfg.orth_residual != "on" && cfg.orth_residual != "check")
     throw std::invalid_argument("smith_opt.orth_residual must be off, auto, on, or check");
   cfg.orth_residual_verify = sub->get<bool>("orth_residual_verify", true);
+  cfg.orth_residual_verify_cond = sub->get<double>("orth_residual_verify_cond", 1.0e12);
+  if (!std::isfinite(cfg.orth_residual_verify_cond) || cfg.orth_residual_verify_cond < 0.0)
+    throw std::invalid_argument("smith_opt.orth_residual_verify_cond must be finite and >= 0");
+  cfg.lambda_batch = sub->get<std::string>("lambda_batch", "auto");
+  if (cfg.lambda_batch != "off" && cfg.lambda_batch != "auto" &&
+      cfg.lambda_batch != "on" && cfg.lambda_batch != "check")
+    throw std::invalid_argument("smith_opt.lambda_batch must be off, auto, on, or check");
 
   return cfg;
 }

@@ -209,6 +209,36 @@ class OrthogonalResidualContext {
   };
   mutable ApplyWorkspace ws_;
 
+  // Reusable multi-RHS workspace for Wave 6 Block-LinearRM (chunked B <= 4, released by release_workspace())
+  struct MultiRhsWorkspace {
+    std::vector<std::vector<double>> dx_arst_v, yr_arst_v, Q_arst_v, U_arst_v;
+    std::vector<std::vector<double>> q_tr_arst_v, v_tr_arst_v, q_arbi_v, t_arbi_ca_v;
+    std::vector<std::vector<double>> T_arst_arbs_1_v, T_arst_arbs_2_v, T_arbs_f_v;
+    std::vector<std::vector<double>> dx_airs_v, yr_airs_v, m_airs_v, s_ca_v;
+    std::vector<std::vector<double>> T_airs_arbi_v, T_airs_airj_v, S_arbi_airs_v, S_airj_airs_v;
+    std::vector<std::vector<double>> dx_airj_v, yr_airj_v;
+    std::vector<std::vector<double>> dx_rist_c, yr_rist_c, Q_rist_c, U_rist_c;
+    std::vector<std::vector<double>> q_tr_risj_c, v_tr_rist_c, q_airj_c, t_airj_ca_c;
+    std::vector<std::vector<double>> dx_risj_c, yr_risj_c, T_risj_airj_c, S3_risj_c, Y3_a_c, Y3_b_c;
+
+    void clear_and_release() {
+      auto drop2 = [](std::vector<std::vector<double>>& v) {
+        std::vector<std::vector<double>>().swap(v);
+      };
+      drop2(dx_arst_v); drop2(yr_arst_v); drop2(Q_arst_v); drop2(U_arst_v);
+      drop2(q_tr_arst_v); drop2(v_tr_arst_v); drop2(q_arbi_v); drop2(t_arbi_ca_v);
+      drop2(T_arst_arbs_1_v); drop2(T_arst_arbs_2_v); drop2(T_arbs_f_v);
+      drop2(dx_airs_v); drop2(yr_airs_v); drop2(m_airs_v); drop2(s_ca_v);
+      drop2(T_airs_arbi_v); drop2(T_airs_airj_v); drop2(S_arbi_airs_v); drop2(S_airj_airs_v);
+      drop2(dx_airj_v); drop2(yr_airj_v);
+      drop2(dx_rist_c); drop2(yr_rist_c); drop2(Q_rist_c); drop2(U_rist_c);
+      drop2(q_tr_risj_c); drop2(v_tr_rist_c); drop2(q_airj_c); drop2(t_airj_ca_c);
+      drop2(dx_risj_c); drop2(yr_risj_c); drop2(T_risj_airj_c); drop2(S3_risj_c);
+      drop2(Y3_a_c); drop2(Y3_b_c);
+    }
+  };
+  mutable MultiRhsWorkspace mws_;
+
   struct ThreadScratch {
     std::vector<double> t0, t1, t2, t3, t4, t5, t6, t7;
     std::vector<double> H01, H10, dxd01, dxd10, that01, that10;
@@ -780,7 +810,10 @@ class OrthogonalResidualContext {
   double max_ovlp_cond() const noexcept { return max_ovlp_cond_; }
   size_t retained_dim(int iext) const noexcept { return rdim_[static_cast<size_t>(iext)]; }
   size_t full_dim(int iext) const noexcept { return fdim_[static_cast<size_t>(iext)]; }
-  void release_workspace() const { ws_.clear_and_release(); }
+  void release_workspace() const {
+    ws_.clear_and_release();
+    mws_.clear_and_release();
+  }
 
   static size_t estimate_workspace_bytes(size_t nc, size_t na, size_t nv) {
     const size_t a2 = na * na;
@@ -1369,11 +1402,11 @@ class OrthogonalResidualContext {
   }
 
   // Exact A1-Schur RHS builder:
-  //   schur_rhs_R = src_R + M_{RD} (-M_{DD}^{-1} b_D)
+  //   schur_rhs_R = (src_mt ? src_R : 0) + M_{RD} (-M_{DD}^{-1} b_D)
   // Streams over b_d with ZERO t_red / work / residualq / to_orth allocation!
-  void eval_schur_rhs_from_bd(const Tensor_<double>& b_d,
-                              const MultiTensor_<double>& src_mt,
-                              MultiTensor_<double>& out_mt) const {
+  void eval_schur_rhs_from_bd_impl(const Tensor_<double>& b_d,
+                                   const MultiTensor_<double>* src_mt,
+                                   MultiTensor_<double>& out_mt) const {
     if (!ready_) throw std::runtime_error("OrthogonalResidualContext::eval_schur_rhs_from_bd not initialized");
     const int nth = ::bagel::thread_budget::worker_threads();
     const size_t nc = nc_, nv = nv_;
@@ -1381,22 +1414,34 @@ class OrthogonalResidualContext {
     const size_t rh = rdim_[DenominatorView::SEC_AIRJ];
     const size_t rxh = rdim_[DenominatorView::SEC_AIRS];
 
-    // Copy sectors 0..6 from src_mt -> out_mt first
-    for (size_t s = 0; s < out_mt.nref() && s < src_mt.nref(); ++s)
-      out_mt.fac(s) = src_mt.fac(s);
+    // Copy sectors 0..6 from src_mt -> out_mt (or zero out_mt if src_mt == nullptr)
+    for (size_t s = 0; s < out_mt.nref(); ++s)
+      out_mt.fac(s) = (src_mt && s < src_mt->nref()) ? src_mt->fac(s) : 0.0;
     for (int iext = 0; iext < 7; ++iext) {
-      auto s_ten = src_mt.at(iext);
       auto d_ten = out_mt.at(iext);
-      if (!s_ten || !d_ten) continue;
-      RMAWindow<double>::visit_local({&s_ten->storage_window()}, {&d_ten->storage_window()},
-          [nth](size_t n, const std::vector<const double*>& in, const std::vector<double*>& outp) {
-            const double* sp = in[0];
-            double* dp = outp[0];
+      if (!d_ten) continue;
+      if (src_mt && src_mt->at(iext)) {
+        auto s_ten = src_mt->at(iext);
+        RMAWindow<double>::visit_local({&s_ten->storage_window()}, {&d_ten->storage_window()},
+            [nth](size_t n, const std::vector<const double*>& in, const std::vector<double*>& outp) {
+              const double* sp = in[0];
+              double* dp = outp[0];
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
+              #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
 #endif
-            for (size_t j = 0; j < n; ++j) dp[j] = sp[j];
-          });
+              for (size_t j = 0; j < n; ++j) dp[j] = sp[j];
+            });
+      } else {
+        auto& dwin = d_ten->storage_window();
+        RMAWindow<double>::visit_local({&dwin}, {&dwin},
+            [nth](size_t n, const std::vector<const double*>&, const std::vector<double*>& outp) {
+              double* dp = outp[0];
+#ifdef _OPENMP
+              #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
+#endif
+              for (size_t j = 0; j < n; ++j) dp[j] = 0.0;
+            });
+      }
     }
     zero_nullspace_mt(out_mt);
 
@@ -1655,10 +1700,24 @@ class OrthogonalResidualContext {
     }
   }
 
-  // Exact A1-Schur recovery of amp_aibj = -(b_d + M_{DR} x_7) / M_{DD} directly from orthogonal x_7!
+  void eval_schur_rhs_from_bd(const Tensor_<double>& b_d,
+                              const MultiTensor_<double>& src_mt,
+                              MultiTensor_<double>& out_mt) const {
+    eval_schur_rhs_from_bd_impl(b_d, &src_mt, out_mt);
+  }
+
+  // Compute pure Schur correction M_{RD} (-M_{DD}^{-1} x_d_ref) into zeroed corr_out ONCE per state
+  // (reused across all K batched lambda targets whose b_D^(k) = alpha_k * x_D^(PT2_E)!).
+  void eval_schur_corr_from_bd(const Tensor_<double>& x_d_ref,
+                               MultiTensor_<double>& corr_out) const {
+    eval_schur_rhs_from_bd_impl(x_d_ref, nullptr, corr_out);
+  }
+
+  // Exact A1-Schur recovery of amp_aibj = -(bd_scale * b_d + M_{DR} x_7) / M_{DD} directly from orthogonal x_7!
   void recover_aibj(const MultiTensor_<double>& amp7_mt,
                     const Tensor_<double>& b_d,
-                    Tensor_<double>& amp_aibj_out) const {
+                    Tensor_<double>& amp_aibj_out,
+                    const double bd_scale = 1.0) const {
     if (!ready_) throw std::runtime_error("OrthogonalResidualContext::recover_aibj not initialized");
     const int nth = ::bagel::thread_budget::worker_threads();
     const size_t nc = nc_, nv = nv_;
@@ -1768,7 +1827,7 @@ class OrthogonalResidualContext {
                           for (size_t j0 = 0; j0 < n0c; ++j0) {
                             const double D = e321 - eig_c_[o0c + j0];
                             const double u = h0p[j0] + h1_base[h1_off + j0 * h1_stride];
-                            ap[j0] = -(bp[j0] + u) / (D * (D + e0loc_) + shift2_);
+                            ap[j0] = -(bd_scale * bp[j0] + u) / (D * (D + e0loc_) + shift2_);
                           }
                         }
                       }
@@ -1793,7 +1852,7 @@ class OrthogonalResidualContext {
                             for (size_t j0 = 0; j0 < n0c; ++j0) {
                               const double D = e123 - eig_c_[o0c + j0];
                               const double u = h1p[j0] + H01[h0_off + j0 * h0_stride];
-                              ap[j0] = -(bp[j0] + u) / (D * (D + e0loc_) + shift2_);
+                              ap[j0] = -(bd_scale * bp[j0] + u) / (D * (D + e0loc_) + shift2_);
                             }
                           }
                         }
@@ -1876,7 +1935,7 @@ class OrthogonalResidualContext {
     ensure_size(ws_.dx_rist, rxhh * nc);
     ensure_zero(ws_.yr_rist, rxhh * nc);
 
-    ensure_size(ws_.m_airs, nc * nv);
+    ensure_zero(ws_.m_airs, nc * nv);
     ensure_zero(ws_.s_ca_aibj, nc * nv);
     ensure_size(ws_.Q_arst, a3 * nv);
     ensure_size(ws_.q_tr_arst, na * nv);
@@ -3374,6 +3433,1786 @@ class OrthogonalResidualContext {
       }
     }
     exc.rethrow_if_any();
+  }
+
+ private:
+  // Wave 6 Multi-RHS chunk engine (2 <= B <= 4): single persistent OMP region,
+  // BLAS-3 DGEMMs widened across all B RHS simultaneously (streaming all coupling
+  // matrices Z_xxh, Z_xhh, K_*, W_*, M_*, Y_*, F_* ONCE per chunk!).
+  void eval_residual_multi_rhs_chunk(const std::vector<MultiTensor_<double>*>& x_mts,
+                                     const std::vector<MultiTensor_<double>*>& y_mts,
+                                     const bool schur_mode,
+                                     const std::vector<double>& inv_norms,
+                                     const size_t beg,
+                                     const size_t B) const {
+    const int nth = ::bagel::thread_budget::worker_threads();
+    const size_t nc = nc_, na = na_, nv = nv_;
+    const size_t nsq = na * na;
+    const size_t a3 = na * nsq;
+    const size_t rx = rdim_[DenominatorView::SEC_ARBI];
+    const size_t rh = rdim_[DenominatorView::SEC_AIRJ];
+    const size_t rxx = rdim_[DenominatorView::SEC_ARBS];
+    const size_t rhh = rdim_[DenominatorView::SEC_RISJ];
+    const size_t rxh = rdim_[DenominatorView::SEC_AIRS];
+    const size_t rxxh = rdim_[DenominatorView::SEC_ARST];
+    const size_t rxhh = rdim_[DenominatorView::SEC_RIST];
+    const size_t rxa = rx * na;
+    const size_t rha = rh * na;
+    const size_t nvblk = ax_v_.nblk;
+    const size_t ncblk = ax_c_.nblk;
+    const size_t nvpair = v_pairs_.size();
+    const double s05 = std::sqrt(0.5);
+
+    std::vector<double> inv_n(B, 1.0);
+    std::vector<uint8_t> do_sc(B, 0);
+    std::vector<double*> x_arbs(B), x_arbi(B), x_airj(B), x_risj(B), x_airs(B), x_arst(B), x_rist(B), x_aibj(B, nullptr);
+    std::vector<double*> y_arbs(B), y_arbi(B), y_airj(B), y_risj(B), y_airs(B), y_arst(B), y_rist(B), y_aibj(B, nullptr);
+    for (size_t b = 0; b < B; ++b) {
+      MultiTensor_<double>& xm = *x_mts[beg + b];
+      MultiTensor_<double>& ym = *y_mts[beg + b];
+      if (!inv_norms.empty()) inv_n[b] = inv_norms[beg + b];
+      do_sc[b] = (inv_n[b] != 1.0) ? 1 : 0;
+      if (do_sc[b]) {
+        for (size_t s = 0; s < xm.nref(); ++s) xm.fac(s) *= inv_n[b];
+      }
+      for (size_t s = 0; s < ym.nref(); ++s) ym.fac(s) = 0.0;
+      x_arbs[b] = const_cast<double*>(xm.at(DenominatorView::SEC_ARBS)->storage_window().local_data());
+      x_arbi[b] = const_cast<double*>(xm.at(DenominatorView::SEC_ARBI)->storage_window().local_data());
+      x_airj[b] = const_cast<double*>(xm.at(DenominatorView::SEC_AIRJ)->storage_window().local_data());
+      x_risj[b] = const_cast<double*>(xm.at(DenominatorView::SEC_RISJ)->storage_window().local_data());
+      x_airs[b] = const_cast<double*>(xm.at(DenominatorView::SEC_AIRS)->storage_window().local_data());
+      x_arst[b] = const_cast<double*>(xm.at(DenominatorView::SEC_ARST)->storage_window().local_data());
+      x_rist[b] = const_cast<double*>(xm.at(DenominatorView::SEC_RIST)->storage_window().local_data());
+      if (!schur_mode && xm.at(DenominatorView::SEC_AIBJ))
+        x_aibj[b] = const_cast<double*>(xm.at(DenominatorView::SEC_AIBJ)->storage_window().local_data());
+
+      y_arbs[b] = const_cast<double*>(ym.at(DenominatorView::SEC_ARBS)->storage_window().local_data());
+      y_arbi[b] = const_cast<double*>(ym.at(DenominatorView::SEC_ARBI)->storage_window().local_data());
+      y_airj[b] = const_cast<double*>(ym.at(DenominatorView::SEC_AIRJ)->storage_window().local_data());
+      y_risj[b] = const_cast<double*>(ym.at(DenominatorView::SEC_RISJ)->storage_window().local_data());
+      y_airs[b] = const_cast<double*>(ym.at(DenominatorView::SEC_AIRS)->storage_window().local_data());
+      y_arst[b] = const_cast<double*>(ym.at(DenominatorView::SEC_ARST)->storage_window().local_data());
+      y_rist[b] = const_cast<double*>(ym.at(DenominatorView::SEC_RIST)->storage_window().local_data());
+      if (!schur_mode && ym.at(DenominatorView::SEC_AIBJ))
+        y_aibj[b] = const_cast<double*>(ym.at(DenominatorView::SEC_AIBJ)->storage_window().local_data());
+    }
+
+    auto ensure_sz = [](std::vector<double>& v, size_t n) {
+      if (v.size() != n) v.resize(n);
+    };
+    auto ensure_z = [](std::vector<double>& v, size_t n) {
+      if (v.size() != n) v.assign(n, 0.0);
+      else if (n > 0) std::fill_n(v.data(), n, 0.0);
+    };
+    auto prep_v = [&](std::vector<std::vector<double>>& vv, size_t nblk) {
+      if (vv.size() != nblk) vv.resize(nblk);
+    };
+    prep_v(mws_.dx_arst_v, nvblk); prep_v(mws_.yr_arst_v, nvblk);
+    prep_v(mws_.Q_arst_v, nvblk);  prep_v(mws_.U_arst_v, nvblk);
+    prep_v(mws_.q_tr_arst_v, nvblk); prep_v(mws_.v_tr_arst_v, nvblk);
+    prep_v(mws_.q_arbi_v, nvblk);  prep_v(mws_.t_arbi_ca_v, nvblk);
+    prep_v(mws_.T_arst_arbs_1_v, nvblk); prep_v(mws_.T_arst_arbs_2_v, nvblk);
+    prep_v(mws_.T_arbs_f_v, nvblk);
+    prep_v(mws_.dx_airs_v, nvblk); prep_v(mws_.yr_airs_v, nvblk);
+    prep_v(mws_.m_airs_v, nvblk);  prep_v(mws_.s_ca_v, nvblk);
+    prep_v(mws_.T_airs_arbi_v, nvblk); prep_v(mws_.T_airs_airj_v, nvblk);
+    prep_v(mws_.S_arbi_airs_v, nvblk); prep_v(mws_.S_airj_airs_v, nvblk);
+    prep_v(mws_.dx_airj_v, nvblk); prep_v(mws_.yr_airj_v, nvblk);
+    for (size_t vb = 0; vb < nvblk; ++vb) {
+      const size_t n1 = ax_v_.sz[vb];
+      ensure_sz(mws_.dx_arst_v[vb], rxxh * n1 * B);
+      ensure_z(mws_.yr_arst_v[vb], rxxh * n1 * B);
+      ensure_sz(mws_.Q_arst_v[vb], a3 * n1 * B);
+      ensure_z(mws_.U_arst_v[vb], a3 * n1 * B);
+      ensure_sz(mws_.q_tr_arst_v[vb], na * n1 * B);
+      ensure_z(mws_.v_tr_arst_v[vb], na * n1 * B);
+      ensure_sz(mws_.q_arbi_v[vb], rx * n1 * B);
+      ensure_z(mws_.t_arbi_ca_v[vb], rx * n1 * B);
+      ensure_sz(mws_.T_arst_arbs_1_v[vb], rxx * na * n1 * B);
+      ensure_sz(mws_.T_arst_arbs_2_v[vb], rxx * na * n1 * B);
+      ensure_z(mws_.T_arbs_f_v[vb], rxx * na * n1 * B);
+      ensure_sz(mws_.dx_airs_v[vb], rxh * nc * n1 * B);
+      ensure_z(mws_.yr_airs_v[vb], rxh * nc * n1 * B);
+      ensure_z(mws_.m_airs_v[vb], nc * n1 * B);
+      ensure_z(mws_.s_ca_v[vb], nc * n1 * B);
+      ensure_sz(mws_.T_airs_arbi_v[vb], (2 * rxa) * nc * n1 * B);
+      ensure_sz(mws_.T_airs_airj_v[vb], (2 * rha) * nc * n1 * B);
+      ensure_z(mws_.S_arbi_airs_v[vb], (2 * rxa) * nc * n1 * B);
+      ensure_z(mws_.S_airj_airs_v[vb], (2 * rha) * nc * n1 * B);
+      ensure_sz(mws_.dx_airj_v[vb], rh * nc * n1 * nc * B);
+      ensure_z(mws_.yr_airj_v[vb], rh * nc * n1 * nc * B);
+    }
+
+    prep_v(mws_.dx_rist_c, ncblk); prep_v(mws_.yr_rist_c, ncblk);
+    prep_v(mws_.Q_rist_c, ncblk);  prep_v(mws_.U_rist_c, ncblk);
+    prep_v(mws_.q_tr_risj_c, ncblk); prep_v(mws_.v_tr_rist_c, ncblk);
+    prep_v(mws_.q_airj_c, ncblk);  prep_v(mws_.t_airj_ca_c, ncblk);
+    prep_v(mws_.dx_risj_c, ncblk); prep_v(mws_.yr_risj_c, ncblk);
+    prep_v(mws_.T_risj_airj_c, ncblk); prep_v(mws_.S3_risj_c, ncblk);
+    prep_v(mws_.Y3_a_c, ncblk);    prep_v(mws_.Y3_b_c, ncblk);
+    for (size_t cb = 0; cb < ncblk; ++cb) {
+      const size_t n0c = ax_c_.sz[cb];
+      ensure_sz(mws_.dx_rist_c[cb], rxhh * n0c * B);
+      ensure_z(mws_.yr_rist_c[cb], rxhh * n0c * B);
+      ensure_sz(mws_.Q_rist_c[cb], a3 * n0c * B);
+      ensure_z(mws_.U_rist_c[cb], a3 * n0c * B);
+      ensure_sz(mws_.q_tr_risj_c[cb], na * n0c * B);
+      ensure_z(mws_.v_tr_rist_c[cb], na * n0c * B);
+      ensure_sz(mws_.q_airj_c[cb], rh * n0c * B);
+      ensure_z(mws_.t_airj_ca_c[cb], rh * n0c * B);
+      ensure_sz(mws_.dx_risj_c[cb], rhh * nc * n0c * B);
+      ensure_z(mws_.yr_risj_c[cb], rhh * nc * n0c * B);
+      ensure_sz(mws_.T_risj_airj_c[cb], rha * nc * n0c * B);
+      ensure_z(mws_.S3_risj_c[cb], rha * nc * n0c * B);
+      ensure_sz(mws_.Y3_a_c[cb], rhh * nc * n0c * B);
+      ensure_sz(mws_.Y3_b_c[cb], rhh * nc * n0c * B);
+    }
+
+    auto& dx_arst_v = mws_.dx_arst_v; auto& yr_arst_v = mws_.yr_arst_v;
+    auto& Q_arst_v = mws_.Q_arst_v;   auto& U_arst_v = mws_.U_arst_v;
+    auto& q_tr_arst_v = mws_.q_tr_arst_v; auto& v_tr_arst_v = mws_.v_tr_arst_v;
+    auto& q_arbi_v = mws_.q_arbi_v;   auto& t_arbi_ca_v = mws_.t_arbi_ca_v;
+    auto& T_arst_arbs_1_v = mws_.T_arst_arbs_1_v; auto& T_arst_arbs_2_v = mws_.T_arst_arbs_2_v;
+    auto& T_arbs_f_v = mws_.T_arbs_f_v;
+    auto& dx_airs_v = mws_.dx_airs_v; auto& yr_airs_v = mws_.yr_airs_v;
+    auto& m_airs_v = mws_.m_airs_v;   auto& s_ca_v = mws_.s_ca_v;
+    auto& T_airs_arbi_v = mws_.T_airs_arbi_v; auto& T_airs_airj_v = mws_.T_airs_airj_v;
+    auto& S_arbi_airs_v = mws_.S_arbi_airs_v; auto& S_airj_airs_v = mws_.S_airj_airs_v;
+    auto& dx_airj_v = mws_.dx_airj_v; auto& yr_airj_v = mws_.yr_airj_v;
+    auto& dx_rist_c = mws_.dx_rist_c; auto& yr_rist_c = mws_.yr_rist_c;
+    auto& Q_rist_c = mws_.Q_rist_c;   auto& U_rist_c = mws_.U_rist_c;
+    auto& q_tr_risj_c = mws_.q_tr_risj_c; auto& v_tr_rist_c = mws_.v_tr_rist_c;
+    auto& q_airj_c = mws_.q_airj_c;   auto& t_airj_ca_c = mws_.t_airj_ca_c;
+    auto& dx_risj_c = mws_.dx_risj_c; auto& yr_risj_c = mws_.yr_risj_c;
+    auto& T_risj_airj_c = mws_.T_risj_airj_c; auto& S3_risj_c = mws_.S3_risj_c;
+    auto& Y3_a_c = mws_.Y3_a_c;       auto& Y3_b_c = mws_.Y3_b_c;
+
+    std::unique_ptr<std::mutex[]> vb_locks(new std::mutex[nvblk]);
+    std::unique_ptr<std::mutex[]> cb_locks(new std::mutex[ncblk]);
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
+
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nth) proc_bind(close) if(nth > 1)
+#endif
+    {
+      ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(1);
+      ThreadScratch ts;
+      auto& tbuf0 = ts.t0;
+      auto& tbuf1 = ts.t1;
+      auto& tbuf2 = ts.t2;
+      auto& tbuf3 = ts.t3;
+      auto& tbuf4 = ts.t4;
+      auto& tbuf5 = ts.t5;
+      auto& tbuf6 = ts.t6;
+      auto& tbuf7 = ts.t7;
+
+      // =====================================================================
+      // STAGE 1: Pack small sectors (arst, airj, airs, rist, risj) for all B!
+      // =====================================================================
+#ifdef _OPENMP
+      #pragma omp for schedule(static) nowait
+#endif
+      for (size_t vb = 0; vb < nvblk; ++vb) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
+          const size_t n1 = ax_v_.sz[vb], o1 = ax_v_.off[vb];
+          for (size_t b = 0; b < B; ++b) {
+            const bool ds = (do_sc[b] != 0);
+            const double inv = inv_n[b];
+            if (rxxh > 0) {
+              gather_dx_tile_2d(DenominatorView::SEC_ARST, vb, n1, eig_v_.data() + o1, 1.0, e0_,
+                                x_arst[b], ds, inv, dx_arst_v[vb].data() + b * (rxxh * n1));
+            } else if (ds) {
+              const auto& slices = interm_slices_[DenominatorView::SEC_ARST];
+              const auto& tm = tmap_[DenominatorView::SEC_ARST];
+              for (size_t is = 0; is < slices.size(); ++is) {
+                double* blk = x_arst[b] + tm.off2(slices[is].b0, vb);
+                const size_t tot = slices[is].n0 * n1;
+                for (size_t k = 0; k < tot; ++k) blk[k] *= inv;
+              }
+            }
+            if (rh > 0) {
+              gather_dx_airj_vblk(vb, x_airj[b], ds, inv, dx_airj_v[vb].data() + b * (rh * nc * n1 * nc));
+            } else if (ds) {
+              const auto& slices = interm_slices_[DenominatorView::SEC_AIRJ];
+              const auto& tm = tmap_[DenominatorView::SEC_AIRJ];
+              for (size_t cb2 = 0; cb2 < ncblk; ++cb2)
+                for (size_t cb0 = 0; cb0 < ncblk; ++cb0)
+                  for (size_t is = 0; is < slices.size(); ++is) {
+                    double* blk = x_airj[b] + tm.off4(slices[is].b0, cb0, vb, cb2);
+                    const size_t tot = slices[is].n0 * ax_c_.sz[cb0] * n1 * ax_c_.sz[cb2];
+                    for (size_t k = 0; k < tot; ++k) blk[k] *= inv;
+                  }
+            }
+            for (size_t cb0 = 0; cb0 < ncblk; ++cb0) {
+              const size_t n0c = ax_c_.sz[cb0], o0c = ax_c_.off[cb0];
+              if (rxh > 0) {
+                tbuf0.resize(rxh * n0c * n1);
+                gather_dx_tile_3d(DenominatorView::SEC_AIRS, cb0, vb, n0c, n1,
+                                  eig_c_.data() + o0c, eig_v_.data() + o1, -1.0, 1.0, e0_,
+                                  x_airs[b], ds, inv, tbuf0.data());
+                double* dst_b = dx_airs_v[vb].data() + b * (rxh * nc * n1);
+                for (size_t j1 = 0; j1 < n1; ++j1)
+                  for (size_t j0 = 0; j0 < n0c; ++j0)
+                    std::copy_n(tbuf0.data() + rxh * (j0 + n0c * j1), rxh,
+                                dst_b + rxh * ((o0c + j0) + nc * j1));
+              } else if (ds) {
+                const auto& slices = interm_slices_[DenominatorView::SEC_AIRS];
+                const auto& tm = tmap_[DenominatorView::SEC_AIRS];
+                for (size_t is = 0; is < slices.size(); ++is) {
+                  double* blk = x_airs[b] + tm.off3(slices[is].b0, cb0, vb);
+                  const size_t tot = slices[is].n0 * n0c * n1;
+                  for (size_t k = 0; k < tot; ++k) blk[k] *= inv;
+                }
+              }
+            }
+          }
+        });
+      }
+
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t cb2 = 0; cb2 < ncblk; ++cb2) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
+          const size_t n2 = ax_c_.sz[cb2], o2 = ax_c_.off[cb2];
+          for (size_t b = 0; b < B; ++b) {
+            const bool ds = (do_sc[b] != 0);
+            const double inv = inv_n[b];
+            if (rxhh > 0) {
+              gather_dx_tile_2d(DenominatorView::SEC_RIST, cb2, n2, eig_c_.data() + o2, -1.0, e0_,
+                                x_rist[b], ds, inv, dx_rist_c[cb2].data() + b * (rxhh * n2));
+            } else if (ds) {
+              const auto& slices = interm_slices_[DenominatorView::SEC_RIST];
+              const auto& tm = tmap_[DenominatorView::SEC_RIST];
+              for (size_t is = 0; is < slices.size(); ++is) {
+                double* blk = x_rist[b] + tm.off2(slices[is].b0, cb2);
+                const size_t tot = slices[is].n0 * n2;
+                for (size_t k = 0; k < tot; ++k) blk[k] *= inv;
+              }
+            }
+            for (size_t cb0 = 0; cb0 < ncblk; ++cb0) {
+              const size_t n0c = ax_c_.sz[cb0], o0c = ax_c_.off[cb0];
+              if (rhh > 0) {
+                tbuf0.resize(rhh * n0c * n2);
+                gather_dx_tile_3d(DenominatorView::SEC_RISJ, cb0, cb2, n0c, n2,
+                                  eig_c_.data() + o0c, eig_c_.data() + o2, -1.0, -1.0, e0_,
+                                  x_risj[b], ds, inv, tbuf0.data());
+                double* dst_b = dx_risj_c[cb2].data() + b * (rhh * nc * n2);
+                for (size_t j2 = 0; j2 < n2; ++j2)
+                  for (size_t j0 = 0; j0 < n0c; ++j0)
+                    std::copy_n(tbuf0.data() + rhh * (j0 + n0c * j2), rhh,
+                                dst_b + rhh * ((o0c + j0) + nc * j2));
+              } else if (ds) {
+                const auto& slices = interm_slices_[DenominatorView::SEC_RISJ];
+                const auto& tm = tmap_[DenominatorView::SEC_RISJ];
+                for (size_t is = 0; is < slices.size(); ++is) {
+                  double* blk = x_risj[b] + tm.off3(slices[is].b0, cb0, cb2);
+                  const size_t tot = slices[is].n0 * n0c * n2;
+                  for (size_t k = 0; k < tot; ++k) blk[k] *= inv;
+                }
+              }
+            }
+          }
+        });
+      }
+      // Implicit barrier: Stage 1 complete for all B vectors!
+
+      // =====================================================================
+      // STAGE 1.5: B-widened BLAS-3 outgoing arst/rist + airs + risj!
+      // =====================================================================
+#ifdef _OPENMP
+      #pragma omp for schedule(static) nowait
+#endif
+      for (size_t vb = 0; vb < nvblk; ++vb) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
+          const size_t n1 = ax_v_.sz[vb];
+          const size_t n1B = n1 * B;
+          if (rxxh > 0) {
+            const double* da = dx_arst_v[vb].data();
+            double* qa = Q_arst_v[vb].data();
+            call_dgemm("T", "N", a3, n1B, rxxh, 1.0, Z_xxh_.data(), rxxh, da, rxxh, 0.0, qa, a3);
+            call_dgemm("T", "N", na, n1B, rxxh, 1.0, W_tr_xxh_.data(), rxxh, da, rxxh, 0.0,
+                       q_tr_arst_v[vb].data(), na);
+            if (rx > 0) {
+              call_dgemm("T", "N", rx, n1B, rxxh, 1.0, W_arbi_arst_.data(), rxxh, da, rxxh, 0.0,
+                         q_arbi_v[vb].data(), rx);
+            }
+            if (rxx > 0) {
+              call_dgemm("N", "N", rxx, na * n1B, nsq, s05, Y_xx_.data(), rxx, qa, nsq,
+                         0.0, T_arst_arbs_1_v[vb].data(), rxx);
+              tbuf0.resize(nsq * na * n1B);
+              for (size_t col = 0; col < na * n1B; ++col) {
+                const double* src_c = qa + nsq * col;
+                double* dst_c = tbuf0.data() + nsq * col;
+                for (size_t k1 = 0; k1 < na; ++k1)
+                  for (size_t k0 = 0; k0 < na; ++k0)
+                    dst_c[k1 + na * k0] = src_c[k0 + na * k1];
+              }
+              call_dgemm("N", "N", rxx, na * n1B, nsq, s05, Y_xx_.data(), rxx, tbuf0.data(), nsq,
+                         0.0, T_arst_arbs_2_v[vb].data(), rxx);
+            }
+          }
+          if (rxh > 0) {
+            const size_t ncols = nc * n1B;
+            const double* da = dx_airs_v[vb].data();
+            call_dgemm("T", "N", 1, ncols, rxh, 1.0, v_airs_aibj_.data(), rxh, da, rxh,
+                       0.0, m_airs_v[vb].data(), 1);
+            if (rx > 0) {
+              call_dgemm("N", "N", 2 * rxa, ncols, rxh, 1.0, K_airs_arbi_.data(), 2 * rxa,
+                         da, rxh, 0.0, T_airs_arbi_v[vb].data(), 2 * rxa);
+            }
+            if (rh > 0) {
+              call_dgemm("N", "N", 2 * rha, ncols, rxh, 1.0, K_airs_airj_.data(), 2 * rha,
+                         da, rxh, 0.0, T_airs_airj_v[vb].data(), 2 * rha);
+            }
+            if (rxxh > 0) {
+              tbuf0.resize(rxh * na);
+              tbuf1.resize(2 * nsq * na);
+              tbuf2.resize(2 * nsq * na);
+              tbuf3.resize(rxh * na);
+              for (size_t col_v = 0; col_v < n1B; ++col_v) {
+                // 6a-ii: airs -> U_arst + v_tr_arst
+                const double* dx_a1 = da + rxh * nc * col_v;
+                call_dgemm("N", "N", rxh, na, nc, 1.0, dx_a1, rxh, F_cx_.data(), nc, 0.0, tbuf0.data(), rxh);
+                call_dgemm("T", "N", 2 * nsq, na, rxh, 1.0, Y_xh_.data(), rxh, tbuf0.data(), rxh,
+                           0.0, tbuf1.data(), 2 * nsq);
+                double* u_a1 = U_arst_v[vb].data() + a3 * col_v;
+                for (size_t k = 0; k < na; ++k) {
+                  const double* e0 = tbuf1.data() + (2 * nsq) * k;
+                  const double* e1 = e0 + nsq;
+                  for (size_t p2 = 0; p2 < na; ++p2)
+                    for (size_t p1 = 0; p1 < na; ++p1) {
+                      const size_t c0 = p1 + na * p2;
+                      u_a1[p1 + na * (k + na * p2)] -= e1[c0];
+                      u_a1[k + na * (p1 + na * p2)] -= e0[c0];
+                    }
+                }
+                double* vtr = v_tr_arst_v[vb].data() + na * col_v;
+                for (size_t k = 0; k < na; ++k) {
+                  const double* tk = tbuf0.data() + rxh * k;
+                  for (size_t k0 = 0; k0 < na; ++k0) {
+                    double acc = 0.0;
+                    const size_t row = k0 + na * k;
+                    for (size_t nu = 0; nu < rxh; ++nu)
+                      acc += P_airs_tr_[row + nsq * nu] * tk[nu];
+                    vtr[k0] += acc;
+                  }
+                }
+                // 6b-ii: arst -> airs
+                const double* qa = Q_arst_v[vb].data() + a3 * col_v;
+                for (size_t k = 0; k < na; ++k) {
+                  double* q0 = tbuf2.data() + (2 * nsq) * k;
+                  double* q1 = q0 + nsq;
+                  for (size_t p2 = 0; p2 < na; ++p2)
+                    for (size_t p1 = 0; p1 < na; ++p1) {
+                      const size_t c0 = p1 + na * p2;
+                      q0[c0] = -qa[k + na * (p1 + na * p2)];
+                      q1[c0] = -qa[p1 + na * (k + na * p2)];
+                    }
+                }
+                call_dgemm("N", "N", rxh, na, 2 * nsq, 1.0, Y_xh_.data(), rxh, tbuf2.data(), 2 * nsq,
+                           0.0, tbuf3.data(), rxh);
+                const double* qtr = q_tr_arst_v[vb].data() + na * col_v;
+                for (size_t k = 0; k < na; ++k) {
+                  double* ukk = tbuf3.data() + rxh * k;
+                  for (size_t k0 = 0; k0 < na; ++k0) {
+                    const double qv = qtr[k0];
+                    const size_t row = k0 + na * k;
+                    for (size_t nu = 0; nu < rxh; ++nu)
+                      ukk[nu] += P_airs_tr_[row + nsq * nu] * qv;
+                  }
+                }
+                call_dgemm("N", "T", rxh, nc, na, 1.0, tbuf3.data(), rxh, F_cx_.data(), nc,
+                           1.0, yr_airs_v[vb].data() + rxh * nc * col_v, rxh);
+              }
+            }
+          }
+        });
+      }
+
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t cb = 0; cb < ncblk; ++cb) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
+          const size_t n0c = ax_c_.sz[cb], o0c = ax_c_.off[cb];
+          const size_t n0cB = n0c * B;
+          if (rxhh > 0) {
+            const double* dr = dx_rist_c[cb].data();
+            double* qr = Q_rist_c[cb].data();
+            call_dgemm("T", "N", a3, n0cB, rxhh, 1.0, Z_xhh_.data(), rxhh, dr, rxhh, 0.0, qr, a3);
+            call_dgemm("T", "N", na, n0cB, rxhh, 1.0, W_tr_xhh_risj_.data(), rxhh, dr, rxhh, 0.0,
+                       q_tr_risj_c[cb].data(), na);
+            if (rh > 0) {
+              call_dgemm("T", "N", rh, n0cB, rxhh, 1.0, W_airj_rist_.data(), rxhh, dr, rxhh, 0.0,
+                         q_airj_c[cb].data(), rh);
+            }
+          }
+          if (rh > 0 && rhh > 0) {
+            call_dgemm("N", "N", rha, nc * n0cB, rhh, 1.0, K_risj_airj_.data(), rha,
+                       dx_risj_c[cb].data(), rhh, 0.0, T_risj_airj_c[cb].data(), rha);
+          }
+          // 7a-i: airs -> U_rist for all (b, j0) in cb!
+          if (rxhh > 0 && rxh > 0) {
+            tbuf0.resize(rxh * nv);
+            tbuf1.resize(rxh * na);
+            tbuf2.resize(2 * nsq * na);
+            for (size_t b = 0; b < B; ++b) {
+              for (size_t j0 = 0; j0 < n0c; ++j0) {
+                const size_t gi2 = o0c + j0;
+                for (size_t vb = 0; vb < nvblk; ++vb) {
+                  const size_t n1 = ax_v_.sz[vb], o1 = ax_v_.off[vb];
+                  const double* da_vb = dx_airs_v[vb].data() + b * (rxh * nc * n1);
+                  for (size_t j1 = 0; j1 < n1; ++j1)
+                    std::copy_n(da_vb + rxh * (gi2 + nc * j1), rxh, tbuf0.data() + rxh * (o1 + j1));
+                }
+                call_dgemm("N", "T", rxh, na, nv, 1.0, tbuf0.data(), rxh, F_xa_.data(), na, 0.0, tbuf1.data(), rxh);
+                call_dgemm("T", "N", 2 * nsq, na, rxh, 1.0, Y_xh_.data(), rxh, tbuf1.data(), rxh,
+                           0.0, tbuf2.data(), 2 * nsq);
+                double* ur = U_rist_c[cb].data() + a3 * (j0 + n0c * b);
+                for (size_t u = 0; u < na; ++u) {
+                  const double* e0 = tbuf2.data() + (2 * nsq) * u;
+                  const double* e1 = e0 + nsq;
+                  for (size_t r3 = 0; r3 < na; ++r3)
+                    for (size_t r2 = 0; r2 < na; ++r2) {
+                      const size_t c0 = r2 + na * r3;
+                      ur[r2 + na * (r3 + na * u)] += e0[c0];
+                      ur[r2 + na * (u + na * r3)] += e1[c0];
+                    }
+                }
+              }
+            }
+          }
+          // 7a-ii: risj -> U_rist + v_tr_rist for all (b, j0) in cb!
+          if (rxhh > 0 && rhh > 0) {
+            tbuf0.resize(rhh * na);
+            tbuf1.resize(nsq * na);
+            for (size_t col_c = 0; col_c < n0cB; ++col_c) {
+              call_dgemm("N", "N", rhh, na, nc, 2.0 * s05, dx_risj_c[cb].data() + rhh * nc * col_c, rhh,
+                         F_cx_.data(), nc, 0.0, tbuf0.data(), rhh);
+              call_dgemm("T", "N", nsq, na, rhh, 1.0, Y_hh_.data(), rhh, tbuf0.data(), rhh,
+                         0.0, tbuf1.data(), nsq);
+              double* ur = U_rist_c[cb].data() + a3 * col_c;
+              double* vtr = v_tr_rist_c[cb].data() + na * col_c;
+              for (size_t u = 0; u < na; ++u) {
+                const double* eh = tbuf1.data() + nsq * u;
+                for (size_t r3 = 0; r3 < na; ++r3)
+                  for (size_t r1 = 0; r1 < na; ++r1)
+                    ur[u + na * (r1 + na * r3)] -= eh[r1 + na * r3];
+                for (size_t r = 0; r < na; ++r)
+                  vtr[r] += eh[r + na * u] - 2.0 * eh[u + na * r];
+              }
+            }
+          }
+        });
+      }
+      // Implicit barrier: Q_arst_v, Q_rist_c, T_arst_arbs_{1,2}_v, T_airs_*, T_risj_airj_c ready!
+
+      // 7b-i (rist -> airs, disjoint across gi2) and 7b-ii (rist -> risj, disjoint across b)
+      if (rxhh > 0 && rxh > 0) {
+#ifdef _OPENMP
+        #pragma omp for schedule(static) nowait
+#endif
+        for (size_t cb = 0; cb < ncblk; ++cb) {
+          if (exc.has_exception()) continue;
+          exc.run([&]() {
+            const size_t n0c = ax_c_.sz[cb], o0c = ax_c_.off[cb];
+            tbuf0.resize(2 * nsq * na);
+            tbuf1.resize(rxh * na);
+            tbuf2.resize(rxh * nv);
+            for (size_t b = 0; b < B; ++b) {
+              for (size_t j0 = 0; j0 < n0c; ++j0) {
+                const size_t gi2 = o0c + j0;
+                const double* qr = Q_rist_c[cb].data() + a3 * (j0 + n0c * b);
+                for (size_t u = 0; u < na; ++u) {
+                  double* q0 = tbuf0.data() + (2 * nsq) * u;
+                  double* q1 = q0 + nsq;
+                  for (size_t r3 = 0; r3 < na; ++r3)
+                    for (size_t r2 = 0; r2 < na; ++r2) {
+                      const size_t c0 = r2 + na * r3;
+                      q0[c0] = qr[r2 + na * (r3 + na * u)];
+                      q1[c0] = qr[r2 + na * (u + na * r3)];
+                    }
+                }
+                call_dgemm("N", "N", rxh, na, 2 * nsq, 1.0, Y_xh_.data(), rxh, tbuf0.data(), 2 * nsq,
+                           0.0, tbuf1.data(), rxh);
+                call_dgemm("N", "N", rxh, nv, na, 1.0, tbuf1.data(), rxh, F_xa_.data(), na,
+                           0.0, tbuf2.data(), rxh);
+                for (size_t vb = 0; vb < nvblk; ++vb) {
+                  const size_t n1 = ax_v_.sz[vb], o1 = ax_v_.off[vb];
+                  double* dst_vb = yr_airs_v[vb].data() + b * (rxh * nc * n1);
+                  for (size_t j1 = 0; j1 < n1; ++j1) {
+                    double* dst = dst_vb + rxh * (gi2 + nc * j1);
+                    const double* src = tbuf2.data() + rxh * (o1 + j1);
+                    for (size_t nu = 0; nu < rxh; ++nu) dst[nu] += src[nu];
+                  }
+                }
+              }
+            }
+          });
+        }
+      }
+      if (rxhh > 0 && rhh > 0) {
+#ifdef _OPENMP
+        #pragma omp for schedule(static) nowait
+#endif
+        for (size_t b = 0; b < B; ++b) {
+          if (exc.has_exception()) continue;
+          exc.run([&]() {
+            auto& T1 = ts.aux0;
+            auto& T2 = ts.aux1;
+            auto& t15a = ts.aux2;
+            auto& t15b = ts.aux3;
+            auto& tmp = ts.aux4;
+            T1.assign(rhh * na * nc, 0.0);
+            T2.assign(rhh * na * nc, 0.0);
+            t15a.resize(nsq * na);
+            t15b.resize(nsq * na);
+            tmp.resize(rhh * nc);
+            for (size_t cb = 0; cb < ncblk; ++cb) {
+              const size_t n0c = ax_c_.sz[cb], o0c = ax_c_.off[cb];
+              for (size_t j0 = 0; j0 < n0c; ++j0) {
+                const size_t j = o0c + j0;
+                const double* qr = Q_rist_c[cb].data() + a3 * (j0 + n0c * b);
+                const double* qtr = q_tr_risj_c[cb].data() + na * (j0 + n0c * b);
+                for (size_t u = 0; u < na; ++u) {
+                  double* d1 = t15a.data() + nsq * u;
+                  double* d2 = t15b.data() + nsq * u;
+                  for (size_t r3 = 0; r3 < na; ++r3)
+                    for (size_t r1 = 0; r1 < na; ++r1) {
+                      double val = -qr[u + na * (r1 + na * r3)];
+                      if (r3 == u) val += qtr[r1];
+                      if (r1 == u) val -= 2.0 * qtr[r3];
+                      d1[r1 + na * r3] = val;
+                      d2[r3 + na * r1] = val;
+                    }
+                }
+                call_dgemm("N", "N", rhh, na, nsq, s05, Y_hh_.data(), rhh, t15a.data(), nsq,
+                           0.0, T1.data() + rhh * na * j, rhh);
+                call_dgemm("N", "N", rhh, na, nsq, s05, Y_hh_.data(), rhh, t15b.data(), nsq,
+                           0.0, T2.data() + rhh * na * j, rhh);
+              }
+            }
+            // Accumulate into vector b's disjoint slice in yr_risj_c[cb2]!
+            for (size_t cb2 = 0; cb2 < ncblk; ++cb2) {
+              const size_t n2c = ax_c_.sz[cb2], o2c = ax_c_.off[cb2];
+              double* yr_b = yr_risj_c[cb2].data() + b * (rhh * nc * n2c);
+              for (size_t j2 = 0; j2 < n2c; ++j2) {
+                const size_t j = o2c + j2;
+                call_dgemm("N", "T", rhh, nc, na, 1.0, T1.data() + rhh * na * j, rhh, F_cx_.data(), nc,
+                           1.0, yr_b + rhh * nc * j2, rhh);
+              }
+            }
+            for (size_t j = 0; j < nc; ++j) {
+              call_dgemm("N", "T", rhh, nc, na, 1.0, T2.data() + rhh * na * j, rhh, F_cx_.data(), nc,
+                         0.0, tmp.data(), rhh);
+              for (size_t cb_i = 0; cb_i < ncblk; ++cb_i) {
+                const size_t ni = ax_c_.sz[cb_i], oi = ax_c_.off[cb_i];
+                double* yr_b = yr_risj_c[cb_i].data() + b * (rhh * nc * ni);
+                for (size_t ji = 0; ji < ni; ++ji) {
+                  double* dst = yr_b + rhh * (j + nc * ji);
+                  const double* src = tmp.data() + rhh * (oi + ji);
+                  for (size_t nu = 0; nu < rhh; ++nu) dst[nu] += src[nu];
+                }
+              }
+            }
+          });
+        }
+      }
+#ifdef _OPENMP
+      #pragma omp barrier
+#endif
+
+      // =====================================================================
+      // STAGE 2: FUSED L2-RESIDENT (vb1 <= vb3) PASS ACROSS ALL B VECTORS!
+      // =====================================================================
+#ifdef _OPENMP
+      #pragma omp for schedule(dynamic, 1)
+#endif
+      for (size_t pi = 0; pi < nvpair; ++pi) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
+          const size_t vb1 = v_pairs_[pi].first;
+          const size_t vb3 = v_pairs_[pi].second;
+          const size_t n1 = ax_v_.sz[vb1], o1 = ax_v_.off[vb1];
+          const size_t n3 = ax_v_.sz[vb3], o3 = ax_v_.off[vb3];
+          const double* ev1 = eig_v_.data() + o1;
+          const double* ev3 = eig_v_.data() + o3;
+          const bool offdiag = (vb1 < vb3);
+          const size_t n13 = n1 * n3;
+          const size_t n13B = n13 * B;
+          const size_t arbi_sz = rx * n1 * nc * n3;
+          const size_t arbs_sz = rxx * n13;
+
+          auto& dx_arbs01 = tbuf0;
+          auto& dx_arbs10 = tbuf1;
+          auto& dx_arbi01 = tbuf2;
+          auto& dx_arbi10 = tbuf3;
+          auto& yr_arbs01 = tbuf4;
+          auto& yr_arbs10 = tbuf5;
+          auto& yr_arbi01 = tbuf6;
+          auto& yr_arbi10 = tbuf7;
+
+          dx_arbs01.resize(arbs_sz * B);
+          yr_arbs01.assign(arbs_sz * B, 0.0);
+          if (offdiag) {
+            dx_arbs10.resize(arbs_sz * B);
+            yr_arbs10.assign(arbs_sz * B, 0.0);
+          }
+          dx_arbi01.resize(arbi_sz * B);
+          yr_arbi01.assign(arbi_sz * B, 0.0);
+          if (offdiag) {
+            dx_arbi10.resize(arbi_sz * B);
+            yr_arbi10.assign(arbi_sz * B, 0.0);
+          }
+
+          // 2.1 Gather dx_arbs and dx_arbi for all B vectors
+          for (size_t b = 0; b < B; ++b) {
+            const bool ds = (do_sc[b] != 0);
+            const double inv = inv_n[b];
+            if (rxx > 0) {
+              gather_dx_tile_3d(DenominatorView::SEC_ARBS, vb1, vb3, n1, n3, ev1, ev3, 1.0, 1.0, e0_,
+                                x_arbs[b], ds, inv, dx_arbs01.data() + b * arbs_sz);
+            } else if (ds) {
+              const auto& slices = interm_slices_[DenominatorView::SEC_ARBS];
+              const auto& tm = tmap_[DenominatorView::SEC_ARBS];
+              for (size_t is = 0; is < slices.size(); ++is) {
+                double* blk = x_arbs[b] + tm.off3(slices[is].b0, vb1, vb3);
+                const size_t tot = slices[is].n0 * n13;
+                for (size_t k = 0; k < tot; ++k) blk[k] *= inv;
+              }
+            }
+            if (offdiag) {
+              if (rxx > 0) {
+                gather_dx_tile_3d(DenominatorView::SEC_ARBS, vb3, vb1, n3, n1, ev3, ev1, 1.0, 1.0, e0_,
+                                  x_arbs[b], ds, inv, dx_arbs10.data() + b * arbs_sz);
+              } else if (ds) {
+                const auto& slices = interm_slices_[DenominatorView::SEC_ARBS];
+                const auto& tm = tmap_[DenominatorView::SEC_ARBS];
+                for (size_t is = 0; is < slices.size(); ++is) {
+                  double* blk = x_arbs[b] + tm.off3(slices[is].b0, vb3, vb1);
+                  const size_t tot = slices[is].n0 * n13;
+                  for (size_t k = 0; k < tot; ++k) blk[k] *= inv;
+                }
+              }
+            }
+            if (rx > 0) {
+              gather_dx_arbi_vpair(vb1, vb3, x_arbi[b], ds, inv, dx_arbi01.data() + b * arbi_sz);
+            } else if (ds) {
+              const auto& slices = interm_slices_[DenominatorView::SEC_ARBI];
+              const auto& tm = tmap_[DenominatorView::SEC_ARBI];
+              for (size_t cb2 = 0; cb2 < ncblk; ++cb2)
+                for (size_t is = 0; is < slices.size(); ++is) {
+                  double* blk = x_arbi[b] + tm.off4(slices[is].b0, vb1, cb2, vb3);
+                  const size_t tot = slices[is].n0 * n1 * ax_c_.sz[cb2] * n3;
+                  for (size_t k = 0; k < tot; ++k) blk[k] *= inv;
+                }
+            }
+            if (offdiag) {
+              if (rx > 0) {
+                gather_dx_arbi_vpair(vb3, vb1, x_arbi[b], ds, inv, dx_arbi10.data() + b * arbi_sz);
+              } else if (ds) {
+                const auto& slices = interm_slices_[DenominatorView::SEC_ARBI];
+                const auto& tm = tmap_[DenominatorView::SEC_ARBI];
+                for (size_t cb2 = 0; cb2 < ncblk; ++cb2)
+                  for (size_t is = 0; is < slices.size(); ++is) {
+                    double* blk = x_arbi[b] + tm.off4(slices[is].b0, vb3, cb2, vb1);
+                    const size_t tot = slices[is].n0 * n3 * ax_c_.sz[cb2] * n1;
+                    for (size_t k = 0; k < tot; ++k) blk[k] *= inv;
+                  }
+              }
+            }
+          }
+
+          // 2.2 Group 1: aibj <-> {arbi, airj, airs} (B-batched when tile fits <= 2 MiB, else chunked!)
+          {
+            const size_t sz_d = nc * n1 * nc * n3;
+            const size_t g1_bstep = (sz_d * B * sizeof(double) <= 2ull * 1024 * 1024) ? B : 1;
+            auto& H01 = ts.H01;
+            auto& H10 = ts.H10;
+            auto& dxd01 = ts.dxd01;
+            auto& dxd10 = ts.dxd10;
+            auto& that01 = ts.that01;
+            auto& that10 = ts.that10;
+
+            auto& tmp_aj_vb1 = ts.aux0;
+            auto& tmp_aj_vb3 = ts.aux1;
+            auto& tmp_sca_vb1 = ts.aux2;
+            auto& tmp_sca_vb3 = ts.aux3;
+            if (rh > 0) {
+              tmp_aj_vb1.assign(rh * nc * n1 * nc * B, 0.0);
+              if (offdiag) tmp_aj_vb3.assign(rh * nc * n3 * nc * B, 0.0);
+            }
+            if (rxh > 0) {
+              tmp_sca_vb1.assign(nc * n1 * B, 0.0);
+              if (offdiag) tmp_sca_vb3.assign(nc * n3 * B, 0.0);
+            }
+
+            for (size_t b0 = 0; b0 < B; b0 += g1_bstep) {
+              const size_t bb = std::min<size_t>(g1_bstep, B - b0);
+              H01.resize(sz_d * bb);
+              dxd01.resize(sz_d * bb);
+              that01.resize(sz_d * bb);
+              if (offdiag) {
+                H10.resize(sz_d * bb);
+                dxd10.resize(sz_d * bb);
+                that10.resize(sz_d * bb);
+              }
+              // Part A: 0.25 * F_ca * m_airs
+              for (size_t lb = 0; lb < bb; ++lb) {
+                const size_t b = b0 + lb;
+                const double* ma3 = m_airs_v[vb3].data() + b * (nc * n3);
+                double* h01_b = H01.data() + lb * sz_d;
+                for (size_t j3 = 0; j3 < n3; ++j3) {
+                  const double* m3 = ma3 + nc * j3;
+                  for (size_t i2 = 0; i2 < nc; ++i2) {
+                    const double mv = 0.25 * m3[i2];
+                    for (size_t j1 = 0; j1 < n1; ++j1) {
+                      const double* f1c = F_ca_.data() + nc * (o1 + j1);
+                      double* dst = h01_b + nc * (j1 + n1 * (i2 + nc * j3));
+#ifdef _OPENMP
+                      #pragma omp simd
+#endif
+                      for (size_t i0 = 0; i0 < nc; ++i0) dst[i0] = mv * f1c[i0];
+                    }
+                  }
+                }
+                if (offdiag) {
+                  const double* ma1 = m_airs_v[vb1].data() + b * (nc * n1);
+                  double* h10_b = H10.data() + lb * sz_d;
+                  for (size_t j1 = 0; j1 < n1; ++j1) {
+                    const double* m1 = ma1 + nc * j1;
+                    for (size_t i2 = 0; i2 < nc; ++i2) {
+                      const double mv = 0.25 * m1[i2];
+                      for (size_t j3 = 0; j3 < n3; ++j3) {
+                        const double* f3c = F_ca_.data() + nc * (o3 + j3);
+                        double* dst = h10_b + nc * (j3 + n3 * (i2 + nc * j1));
+#ifdef _OPENMP
+                        #pragma omp simd
+#endif
+                        for (size_t i0 = 0; i0 < nc; ++i0) dst[i0] = mv * f3c[i0];
+                      }
+                    }
+                  }
+                }
+              }
+              // Part B: ONE bb-widened BLAS-3 DGEMM -0.25 * M_cx_arbi * dx_arbi!
+              if (rx > 0) {
+                call_dgemm("N", "N", nc, n1 * nc * n3 * bb, rx,
+                           -0.25, M_cx_arbi_.data(), nc, dx_arbi01.data() + b0 * arbi_sz, rx,
+                           1.0, H01.data(), nc);
+                if (offdiag) {
+                  call_dgemm("N", "N", nc, n3 * nc * n1 * bb, rx,
+                             -0.25, M_cx_arbi_.data(), nc, dx_arbi10.data() + b0 * arbi_sz, rx,
+                             1.0, H10.data(), nc);
+                }
+              }
+              // Part C: +0.25 * dx_airj^T * M_xa_airj^T
+              if (rh > 0) {
+                for (size_t lb = 0; lb < bb; ++lb) {
+                  const size_t b = b0 + lb;
+                  call_dgemm("T", "T", nc * n1 * nc, n3, rh,
+                             0.25, dx_airj_v[vb1].data() + b * (rh * nc * n1 * nc), rh,
+                             M_xa_airj_.data() + o3, nv, 1.0, H01.data() + lb * sz_d, nc * n1 * nc);
+                  if (offdiag) {
+                    call_dgemm("T", "T", nc * n3 * nc, n1, rh,
+                               0.25, dx_airj_v[vb3].data() + b * (rh * nc * n3 * nc), rh,
+                               M_xa_airj_.data() + o1, nv, 1.0, H10.data() + lb * sz_d, nc * n3 * nc);
+                  }
+                }
+              }
+              // Build dxd01/10 & that01/10 (and write y_aibj when !schur_mode)
+              for (size_t lb = 0; lb < bb; ++lb) {
+                const size_t b = b0 + lb;
+                const double* h01_b = H01.data() + lb * sz_d;
+                const double* h10_b = offdiag ? (H10.data() + lb * sz_d) : h01_b;
+                double* d01_b = dxd01.data() + lb * sz_d;
+                double* d10_b = offdiag ? (dxd10.data() + lb * sz_d) : d01_b;
+                double* t01_b = that01.data() + lb * sz_d;
+                double* t10_b = offdiag ? (that10.data() + lb * sz_d) : t01_b;
+                if (schur_mode) {
+                  for (size_t j3 = 0; j3 < n3; ++j3) {
+                    const double e3 = ev3[j3];
+                    for (size_t i2 = 0; i2 < nc; ++i2) {
+                      const double e32 = e3 - eig_c_[i2];
+                      for (size_t j1 = 0; j1 < n1; ++j1) {
+                        const double e321 = e32 + ev1[j1];
+                        const double* h0p = h01_b + nc * (j1 + n1 * (i2 + nc * j3));
+                        double* d0p = d01_b + nc * (j1 + n1 * (i2 + nc * j3));
+                        const size_t h1_stride = nc * n3;
+                        const size_t h1_off = i2 + nc * (j3 + n3 * (nc * j1));
+                        for (size_t i0 = 0; i0 < nc; ++i0) {
+                          const double D = e321 - eig_c_[i0];
+                          const double u = h0p[i0] + h10_b[h1_off + i0 * h1_stride];
+                          d0p[i0] = -(D / (D * (D + e0loc_) + shift2_)) * u;
+                        }
+                      }
+                    }
+                  }
+                  if (offdiag) {
+                    for (size_t j1 = 0; j1 < n1; ++j1)
+                      for (size_t i2 = 0; i2 < nc; ++i2)
+                        for (size_t j3 = 0; j3 < n3; ++j3) {
+                          double* d1p = d10_b + nc * (j3 + n3 * (i2 + nc * j1));
+                          const size_t s0 = i2 + nc * (j1 + n1 * (nc * j3));
+                          const size_t st = nc * n1;
+                          for (size_t i0 = 0; i0 < nc; ++i0)
+                            d1p[i0] = d01_b[s0 + i0 * st];
+                        }
+                  }
+                } else {
+                  const bool ds = (do_sc[b] != 0);
+                  const double inv = inv_n[b];
+                  const auto& tm_d = tmap_[DenominatorView::SEC_AIBJ];
+                  for (size_t cb2 = 0; cb2 < ncblk; ++cb2) {
+                    const size_t n2c = ax_c_.sz[cb2], o2c = ax_c_.off[cb2];
+                    for (size_t cb0 = 0; cb0 < ncblk; ++cb0) {
+                      const size_t n0c = ax_c_.sz[cb0], o0c = ax_c_.off[cb0];
+                      const size_t off01 = tm_d.off4(cb0, vb1, cb2, vb3);
+                      double* xb01 = x_aibj[b] + off01;
+                      double* yb01 = y_aibj[b] + off01;
+                      for (size_t j3 = 0; j3 < n3; ++j3) {
+                        const double e3 = ev3[j3];
+                        for (size_t j2 = 0; j2 < n2c; ++j2) {
+                          const double e32 = e3 - eig_c_[o2c + j2];
+                          const size_t ic2 = o2c + j2;
+                          for (size_t j1 = 0; j1 < n1; ++j1) {
+                            const double e321 = e32 + ev1[j1];
+                            const size_t b_col = n0c * (j1 + n1 * (j2 + n2c * j3));
+                            double* xp = xb01 + b_col;
+                            double* yp = yb01 + b_col;
+                            const double* h0p = h01_b + o0c + nc * (j1 + n1 * (ic2 + nc * j3));
+                            double* d0p = d01_b + o0c + nc * (j1 + n1 * (ic2 + nc * j3));
+                            const size_t h1_stride = nc * n3;
+                            const size_t h1_off = ic2 + nc * (j3 + n3 * (o0c + nc * j1));
+                            for (size_t j0 = 0; j0 < n0c; ++j0) {
+                              double xv = xp[j0];
+                              if (ds) { xv *= inv; xp[j0] = xv; }
+                              const double D = e321 - eig_c_[o0c + j0];
+                              const double u = h0p[j0] + h10_b[h1_off + j0 * h1_stride];
+                              yp[j0] = (D * (D + e0loc_) + shift2_) * xv + u;
+                              d0p[j0] = D * xv;
+                            }
+                          }
+                        }
+                      }
+                      if (offdiag) {
+                        const size_t off10 = tm_d.off4(cb0, vb3, cb2, vb1);
+                        double* xb10 = x_aibj[b] + off10;
+                        double* yb10 = y_aibj[b] + off10;
+                        for (size_t j1 = 0; j1 < n1; ++j1) {
+                          const double e1 = ev1[j1];
+                          for (size_t j2 = 0; j2 < n2c; ++j2) {
+                            const double e12 = e1 - eig_c_[o2c + j2];
+                            const size_t ic2 = o2c + j2;
+                            for (size_t j3 = 0; j3 < n3; ++j3) {
+                              const double e123 = e12 + ev3[j3];
+                              const size_t b_col = n0c * (j3 + n3 * (j2 + n2c * j1));
+                              double* xp = xb10 + b_col;
+                              double* yp = yb10 + b_col;
+                              const double* h1p = h10_b + o0c + nc * (j3 + n3 * (ic2 + nc * j1));
+                              double* d1p = d10_b + o0c + nc * (j3 + n3 * (ic2 + nc * j1));
+                              const size_t h0_stride = nc * n1;
+                              const size_t h0_off = ic2 + nc * (j1 + n1 * (o0c + nc * j3));
+                              for (size_t j0 = 0; j0 < n0c; ++j0) {
+                                double xv = xp[j0];
+                                if (ds) { xv *= inv; xp[j0] = xv; }
+                                const double D = e123 - eig_c_[o0c + j0];
+                                const double u = h1p[j0] + h01_b[h0_off + j0 * h0_stride];
+                                yp[j0] = (D * (D + e0loc_) + shift2_) * xv + u;
+                                d1p[j0] = D * xv;
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                if (offdiag) {
+                  for (size_t j3 = 0; j3 < n3; ++j3)
+                    for (size_t i2 = 0; i2 < nc; ++i2)
+                      for (size_t j1 = 0; j1 < n1; ++j1) {
+                        const double* p0 = d01_b + nc * (j1 + n1 * (i2 + nc * j3));
+                        const double* p1 = d10_b + nc * (j3 + n3 * (i2 + nc * j1));
+                        double* t0 = t01_b + nc * (j1 + n1 * (i2 + nc * j3));
+                        double* t1 = t10_b + nc * (j3 + n3 * (i2 + nc * j1));
+#ifdef _OPENMP
+                        #pragma omp simd
+#endif
+                        for (size_t i0 = 0; i0 < nc; ++i0) {
+                          t0[i0] = 8.0 * p0[i0] - 4.0 * p1[i0];
+                          t1[i0] = 8.0 * p1[i0] - 4.0 * p0[i0];
+                        }
+                      }
+                } else {
+                  for (size_t j3 = 0; j3 < n3; ++j3)
+                    for (size_t i2 = 0; i2 < nc; ++i2)
+                      for (size_t j1 = 0; j1 < n1; ++j1) {
+                        const double* p0 = d01_b + nc * (j1 + n1 * (i2 + nc * j3));
+                        const double* p1 = d01_b + nc * (j3 + n3 * (i2 + nc * j1));
+                        double* t0 = t01_b + nc * (j1 + n1 * (i2 + nc * j3));
+#ifdef _OPENMP
+                        #pragma omp simd
+#endif
+                        for (size_t i0 = 0; i0 < nc; ++i0)
+                          t0[i0] = 8.0 * p0[i0] - 4.0 * p1[i0];
+                      }
+                }
+              }
+              // Group 1b: ONE bb-widened BLAS-3 DGEMM into yr_arbi, plus airj & s_ca!
+              if (rx > 0) {
+                call_dgemm("T", "N", rx, n1 * nc * n3 * bb, nc,
+                           -0.5, M_cx_arbi_.data(), nc, that01.data(), nc,
+                           1.0, yr_arbi01.data() + b0 * arbi_sz, rx);
+                if (offdiag) {
+                  call_dgemm("T", "N", rx, n3 * nc * n1 * bb, nc,
+                             -0.5, M_cx_arbi_.data(), nc, that10.data(), nc,
+                             1.0, yr_arbi10.data() + b0 * arbi_sz, rx);
+                }
+              }
+              for (size_t lb = 0; lb < bb; ++lb) {
+                const size_t b = b0 + lb;
+                const double* t01_b = that01.data() + lb * sz_d;
+                const double* t10_b = offdiag ? (that10.data() + lb * sz_d) : nullptr;
+                if (rh > 0) {
+                  call_dgemm("T", "T", rh, nc * n1 * nc, n3,
+                             0.5, M_xa_airj_.data() + o3, nv, t01_b, nc * n1 * nc,
+                             0.0, tmp_aj_vb1.data() + b * (rh * nc * n1 * nc), rh);
+                  if (offdiag) {
+                    call_dgemm("T", "T", rh, nc * n3 * nc, n1,
+                               0.5, M_xa_airj_.data() + o1, nv, t10_b, nc * n3 * nc,
+                               0.0, tmp_aj_vb3.data() + b * (rh * nc * n3 * nc), rh);
+                  }
+                }
+                if (rxh > 0) {
+                  call_dgemm("N", "N", nc * n1, 1, nc * n3,
+                             0.5, t01_b, nc * n1, F_ca_.data() + nc * o3, nc * n3,
+                             1.0, tmp_sca_vb1.data() + b * (nc * n1), nc * n1);
+                  if (offdiag) {
+                    call_dgemm("N", "N", nc * n3, 1, nc * n1,
+                               0.5, t10_b, nc * n3, F_ca_.data() + nc * o1, nc * n1,
+                               1.0, tmp_sca_vb3.data() + b * (nc * n3), nc * n3);
+                  }
+                }
+              }
+            }
+            // Flush Group 1b cross-tile accumulators with ONE lock per vb across all B!
+            if (rh > 0 || rxh > 0) {
+              {
+                std::lock_guard<std::mutex> lk(vb_locks[vb1]);
+                if (rh > 0) {
+                  double* dv = yr_airj_v[vb1].data();
+                  const size_t tot = tmp_aj_vb1.size();
+                  for (size_t k = 0; k < tot; ++k) dv[k] += tmp_aj_vb1[k];
+                }
+                if (rxh > 0) {
+                  double* sv = s_ca_v[vb1].data();
+                  const size_t tot = tmp_sca_vb1.size();
+                  for (size_t k = 0; k < tot; ++k) sv[k] += tmp_sca_vb1[k];
+                }
+              }
+              if (offdiag) {
+                std::lock_guard<std::mutex> lk(vb_locks[vb3]);
+                if (rh > 0) {
+                  double* dv = yr_airj_v[vb3].data();
+                  const size_t tot = tmp_aj_vb3.size();
+                  for (size_t k = 0; k < tot; ++k) dv[k] += tmp_aj_vb3[k];
+                }
+                if (rxh > 0) {
+                  double* sv = s_ca_v[vb3].data();
+                  const size_t tot = tmp_sca_vb3.size();
+                  for (size_t k = 0; k < tot; ++k) sv[k] += tmp_sca_vb3[k];
+                }
+              }
+            }
+          }
+
+          // 2.3 Group 2: arbs <-> arbi (B-widened BLAS-3 DGEMMs!)
+          if (rx > 0 && rxx > 0) {
+            if (fuse_fcx_arbs_arbi_) {
+              auto& tmp_y = ts.aux0;
+              tmp_y.resize(rx * nc * n13B);
+              call_dgemm("N", "N", rx * nc, n13B, rxx, 1.0, W_arbs_arbi_.data(), rx * nc,
+                         dx_arbs01.data(), rxx, 0.0, tmp_y.data(), rx * nc);
+              for (size_t b = 0; b < B; ++b) {
+                const double* ty_b = tmp_y.data() + b * (rx * nc * n13);
+                double* ybi_b = yr_arbi01.data() + b * arbi_sz;
+                for (size_t j3 = 0; j3 < n3; ++j3)
+                  for (size_t i2 = 0; i2 < nc; ++i2)
+                    for (size_t j1 = 0; j1 < n1; ++j1) {
+                      const double* sp = ty_b + rx * (i2 + nc * (j1 + n1 * j3));
+                      double* dp = ybi_b + rx * (j1 + n1 * (i2 + nc * j3));
+                      for (size_t mu = 0; mu < rx; ++mu) dp[mu] += sp[mu];
+                    }
+              }
+              if (offdiag) {
+                call_dgemm("N", "N", rx * nc, n13B, rxx, 1.0, W_arbs_arbi_.data(), rx * nc,
+                           dx_arbs10.data(), rxx, 0.0, tmp_y.data(), rx * nc);
+                for (size_t b = 0; b < B; ++b) {
+                  const double* ty_b = tmp_y.data() + b * (rx * nc * n13);
+                  double* ybi_b = yr_arbi10.data() + b * arbi_sz;
+                  for (size_t j1 = 0; j1 < n1; ++j1)
+                    for (size_t i2 = 0; i2 < nc; ++i2)
+                      for (size_t j3 = 0; j3 < n3; ++j3) {
+                        const double* sp = ty_b + rx * (i2 + nc * (j3 + n3 * j1));
+                        double* dp = ybi_b + rx * (j3 + n3 * (i2 + nc * j1));
+                        for (size_t mu = 0; mu < rx; ++mu) dp[mu] += sp[mu];
+                      }
+                }
+              }
+              auto& d01_rc = ts.aux1;
+              auto& d10_rc = ts.aux2;
+              auto& tmp_sw = ts.aux3;
+              d01_rc.resize(rx * nc * n13B);
+              for (size_t b = 0; b < B; ++b) {
+                const double* dbi_b = dx_arbi01.data() + b * arbi_sz;
+                double* drc_b = d01_rc.data() + b * (rx * nc * n13);
+                for (size_t j3 = 0; j3 < n3; ++j3)
+                  for (size_t j1 = 0; j1 < n1; ++j1)
+                    for (size_t i2 = 0; i2 < nc; ++i2)
+                      std::copy_n(dbi_b + rx * (j1 + n1 * (i2 + nc * j3)), rx,
+                                  drc_b + rx * (i2 + nc * (j1 + n1 * j3)));
+              }
+              if (offdiag) {
+                d10_rc.resize(rx * nc * n13B);
+                for (size_t b = 0; b < B; ++b) {
+                  const double* dbi_b = dx_arbi10.data() + b * arbi_sz;
+                  double* drc_b = d10_rc.data() + b * (rx * nc * n13);
+                  for (size_t j1 = 0; j1 < n1; ++j1)
+                    for (size_t j3 = 0; j3 < n3; ++j3)
+                      for (size_t i2 = 0; i2 < nc; ++i2)
+                        std::copy_n(dbi_b + rx * (j3 + n3 * (i2 + nc * j1)), rx,
+                                    drc_b + rx * (i2 + nc * (j3 + n3 * j1)));
+                }
+              }
+              call_dgemm("T", "N", rxx, n13B, rx * nc, 0.5, W_arbs_arbi_.data(), rx * nc,
+                         d01_rc.data(), rx * nc, 1.0, yr_arbs01.data(), rxx);
+              tmp_sw.resize(rxx * n13B);
+              if (offdiag) {
+                call_dgemm("T", "N", rxx, n13B, rx * nc, 0.5, W_arbs_arbi_sw_.data(), rx * nc,
+                           d10_rc.data(), rx * nc, 0.0, tmp_sw.data(), rxx);
+                for (size_t b = 0; b < B; ++b) {
+                  const double* sw_b = tmp_sw.data() + b * arbs_sz;
+                  double* ybs_b = yr_arbs01.data() + b * arbs_sz;
+                  for (size_t j3 = 0; j3 < n3; ++j3)
+                    for (size_t j1 = 0; j1 < n1; ++j1) {
+                      const double* sp = sw_b + rxx * (j3 + n3 * j1);
+                      double* dp = ybs_b + rxx * (j1 + n1 * j3);
+                      for (size_t nu = 0; nu < rxx; ++nu) dp[nu] += sp[nu];
+                    }
+                }
+                call_dgemm("T", "N", rxx, n13B, rx * nc, 0.5, W_arbs_arbi_.data(), rx * nc,
+                           d10_rc.data(), rx * nc, 1.0, yr_arbs10.data(), rxx);
+                call_dgemm("T", "N", rxx, n13B, rx * nc, 0.5, W_arbs_arbi_sw_.data(), rx * nc,
+                           d01_rc.data(), rx * nc, 0.0, tmp_sw.data(), rxx);
+                for (size_t b = 0; b < B; ++b) {
+                  const double* sw_b = tmp_sw.data() + b * arbs_sz;
+                  double* ybs_b = yr_arbs10.data() + b * arbs_sz;
+                  for (size_t j1 = 0; j1 < n1; ++j1)
+                    for (size_t j3 = 0; j3 < n3; ++j3) {
+                      const double* sp = sw_b + rxx * (j1 + n1 * j3);
+                      double* dp = ybs_b + rxx * (j3 + n3 * j1);
+                      for (size_t nu = 0; nu < rxx; ++nu) dp[nu] += sp[nu];
+                    }
+                }
+              } else {
+                call_dgemm("T", "N", rxx, n13B, rx * nc, 0.5, W_arbs_arbi_sw_.data(), rx * nc,
+                           d01_rc.data(), rx * nc, 0.0, tmp_sw.data(), rxx);
+                for (size_t b = 0; b < B; ++b) {
+                  const double* sw_b = tmp_sw.data() + b * arbs_sz;
+                  double* ybs_b = yr_arbs01.data() + b * arbs_sz;
+                  for (size_t j3 = 0; j3 < n3; ++j3)
+                    for (size_t j1 = 0; j1 < n1; ++j1) {
+                      const double* sp = sw_b + rxx * (j3 + n1 * j1);
+                      double* dp = ybs_b + rxx * (j1 + n1 * j3);
+                      for (size_t nu = 0; nu < rxx; ++nu) dp[nu] += sp[nu];
+                    }
+                }
+              }
+            } else {
+              // Large-c factored path (B-widened K_arbs_arbi DGEMMs!)
+              auto fwd_batch = [&](const double* da_bs, double* yr_bi, size_t na_l, size_t nb_l) {
+                const size_t nab = na_l * nb_l;
+                auto& tu = ts.aux0;
+                auto& tc = ts.aux1;
+                tu.resize(rxa * nab * B);
+                tc.resize(rx * nc);
+                call_dgemm("N", "N", rxa, nab * B, rxx, 1.0, K_arbs_arbi_.data(), rxa, da_bs, rxx,
+                           0.0, tu.data(), rxa);
+                for (size_t b = 0; b < B; ++b) {
+                  const double* tu_b = tu.data() + b * (rxa * nab);
+                  double* ybi_b = yr_bi + b * arbi_sz;
+                  for (size_t jb = 0; jb < nb_l; ++jb) {
+                    for (size_t ja = 0; ja < na_l; ++ja) {
+                      call_dgemm("N", "T", rx, nc, na, 1.0, tu_b + rxa * (ja + na_l * jb), rx,
+                                 F_cx_.data(), nc, 0.0, tc.data(), rx);
+                      for (size_t i2 = 0; i2 < nc; ++i2) {
+                        const double* sp = tc.data() + rx * i2;
+                        double* dp = ybi_b + rx * (ja + na_l * (i2 + nc * jb));
+                        for (size_t mu = 0; mu < rx; ++mu) dp[mu] += sp[mu];
+                      }
+                    }
+                  }
+                }
+              };
+              fwd_batch(dx_arbs01.data(), yr_arbi01.data(), n1, n3);
+              if (offdiag) fwd_batch(dx_arbs10.data(), yr_arbi10.data(), n3, n1);
+
+              auto build_S2_batch = [&](const double* da_bi, size_t na_l, size_t nb_l, std::vector<double>& S2_out) {
+                const size_t nab = na_l * nb_l;
+                S2_out.resize(rxa * nab * B);
+                auto& tmp_c = ts.aux0;
+                tmp_c.resize(rx * nc);
+                for (size_t b = 0; b < B; ++b) {
+                  const double* dbi_b = da_bi + b * arbi_sz;
+                  double* s2_b = S2_out.data() + b * (rxa * nab);
+                  for (size_t jb = 0; jb < nb_l; ++jb) {
+                    for (size_t ja = 0; ja < na_l; ++ja) {
+                      for (size_t i2 = 0; i2 < nc; ++i2)
+                        std::copy_n(dbi_b + rx * (ja + na_l * (i2 + nc * jb)), rx, tmp_c.data() + rx * i2);
+                      call_dgemm("N", "N", rx, na, nc, 1.0, tmp_c.data(), rx, F_cx_.data(), nc,
+                                 0.0, s2_b + rxa * (ja + na_l * jb), rx);
+                    }
+                  }
+                }
+              };
+              auto& s2_01 = ts.aux1;
+              auto& s2_10 = ts.aux2;
+              auto& tmp_sw = ts.aux3;
+              build_S2_batch(dx_arbi01.data(), n1, n3, s2_01);
+              if (offdiag) build_S2_batch(dx_arbi10.data(), n3, n1, s2_10);
+              call_dgemm("T", "N", rxx, n13B, rxa, 0.5, K_arbs_arbi_.data(), rxa, s2_01.data(), rxa,
+                         1.0, yr_arbs01.data(), rxx);
+              tmp_sw.resize(rxx * n13B);
+              const double* s2_partner = offdiag ? s2_10.data() : s2_01.data();
+              call_dgemm("T", "N", rxx, n13B, rxa, 0.5, K_arbs_arbi_sw_.data(), rxa, s2_partner, rxa,
+                         0.0, tmp_sw.data(), rxx);
+              for (size_t b = 0; b < B; ++b) {
+                const double* sw_b = tmp_sw.data() + b * arbs_sz;
+                double* ybs_b = yr_arbs01.data() + b * arbs_sz;
+                for (size_t j3 = 0; j3 < n3; ++j3)
+                  for (size_t j1 = 0; j1 < n1; ++j1) {
+                    const double* sp = sw_b + rxx * (j3 + n3 * j1);
+                    double* dp = ybs_b + rxx * (j1 + n1 * j3);
+                    for (size_t nu = 0; nu < rxx; ++nu) dp[nu] += sp[nu];
+                  }
+              }
+              if (offdiag) {
+                call_dgemm("T", "N", rxx, n13B, rxa, 0.5, K_arbs_arbi_.data(), rxa, s2_10.data(), rxa,
+                           1.0, yr_arbs10.data(), rxx);
+                call_dgemm("T", "N", rxx, n13B, rxa, 0.5, K_arbs_arbi_sw_.data(), rxa, s2_01.data(), rxa,
+                           0.0, tmp_sw.data(), rxx);
+                for (size_t b = 0; b < B; ++b) {
+                  const double* sw_b = tmp_sw.data() + b * arbs_sz;
+                  double* ybs_b = yr_arbs10.data() + b * arbs_sz;
+                  for (size_t j1 = 0; j1 < n1; ++j1)
+                    for (size_t j3 = 0; j3 < n3; ++j3) {
+                      const double* sp = sw_b + rxx * (j1 + n1 * j3);
+                      double* dp = ybs_b + rxx * (j3 + n3 * j1);
+                      for (size_t nu = 0; nu < rxx; ++nu) dp[nu] += sp[nu];
+                    }
+                }
+              }
+            }
+          }
+
+          // 2.4 Group 6 (arbs <-> arst) across all B vectors
+          if (rxx > 0 && rxxh > 0) {
+            auto arst_to_arbs_b = [&](size_t vb_a, size_t oa, size_t na_l,
+                                      size_t vb_b, size_t ob, size_t nb_l, double* yr_ab_all) {
+              auto& tmp = ts.aux0;
+              tmp.resize(rxx * nb_l);
+              for (size_t b = 0; b < B; ++b) {
+                double* yr_ab = yr_ab_all + b * arbs_sz;
+                const double* t1_base = T_arst_arbs_1_v[vb_a].data() + b * (rxx * na * na_l);
+                const double* t2_base = T_arst_arbs_2_v[vb_b].data() + b * (rxx * na * nb_l);
+                for (size_t ja = 0; ja < na_l; ++ja) {
+                  call_dgemm("N", "N", rxx, nb_l, na, 1.0, t1_base + rxx * na * ja, rxx,
+                             F_xa_.data() + na * ob, na, 0.0, tmp.data(), rxx);
+                  for (size_t jb = 0; jb < nb_l; ++jb) {
+                    const double* sp = tmp.data() + rxx * jb;
+                    double* dp = yr_ab + rxx * (ja + na_l * jb);
+                    for (size_t nu = 0; nu < rxx; ++nu) dp[nu] += sp[nu];
+                  }
+                }
+                for (size_t jb = 0; jb < nb_l; ++jb) {
+                  call_dgemm("N", "N", rxx, na_l, na, 1.0, t2_base + rxx * na * jb, rxx,
+                             F_xa_.data() + na * oa, na, 1.0, yr_ab + rxx * na_l * jb, rxx);
+                }
+              }
+            };
+            arst_to_arbs_b(vb1, o1, n1, vb3, o3, n3, yr_arbs01.data());
+            if (offdiag) arst_to_arbs_b(vb3, o3, n3, vb1, o1, n1, yr_arbs10.data());
+
+            auto arbs_to_tf_b = [&](size_t vb_a, size_t na_l, size_t ob, size_t nb_l, const double* da_ab_all) {
+              auto& tmp = ts.aux0;
+              tmp.resize(rxx * na_l * na * B);
+              for (size_t b = 0; b < B; ++b) {
+                call_dgemm("N", "T", rxx * na_l, na, nb_l, 2.0 * s05, da_ab_all + b * arbs_sz, rxx * na_l,
+                           F_xa_.data() + na * ob, na, 0.0, tmp.data() + b * (rxx * na_l * na), rxx * na_l);
+              }
+              std::lock_guard<std::mutex> lk(vb_locks[vb_a]);
+              for (size_t b = 0; b < B; ++b) {
+                const double* tb = tmp.data() + b * (rxx * na_l * na);
+                double* dst_base = T_arbs_f_v[vb_a].data() + b * (rxx * na * na_l);
+                for (size_t ja = 0; ja < na_l; ++ja)
+                  for (size_t k2 = 0; k2 < na; ++k2) {
+                    const double* sp = tb + rxx * (ja + na_l * k2);
+                    double* dp = dst_base + rxx * (k2 + na * ja);
+                    for (size_t nu = 0; nu < rxx; ++nu) dp[nu] += sp[nu];
+                  }
+              }
+            };
+            arbs_to_tf_b(vb1, n1, o3, n3, dx_arbs01.data());
+            if (offdiag) arbs_to_tf_b(vb3, n3, o1, n1, dx_arbs10.data());
+          }
+
+          // Scatter FINISHED y_arbs for all B vectors!
+          for (size_t b = 0; b < B; ++b) {
+            scatter_y_tile_3d(DenominatorView::SEC_ARBS, vb1, vb3, n1, n3, ev1, ev3, 1.0, 1.0, e0_,
+                              x_arbs[b], yr_arbs01.data() + b * arbs_sz, y_arbs[b]);
+            if (offdiag) {
+              scatter_y_tile_3d(DenominatorView::SEC_ARBS, vb3, vb1, n3, n1, ev3, ev1, 1.0, 1.0, e0_,
+                                x_arbs[b], yr_arbs10.data() + b * arbs_sz, y_arbs[b]);
+            }
+          }
+
+          // 2.5 Group 4 (airs <-> arbi) across all B vectors
+          if (rx > 0 && rxh > 0) {
+            auto airs_to_arbi_b = [&](size_t vb_a, size_t oa, size_t na_l,
+                                      size_t vb_b, size_t ob, size_t nb_l, double* yr_ab_all) {
+              auto& tmp_b = ts.aux0;
+              tmp_b.resize(rx * nb_l);
+              for (size_t b = 0; b < B; ++b) {
+                double* yr_ab = yr_ab_all + b * arbi_sz;
+                const double* t_va = T_airs_arbi_v[vb_a].data() + b * ((2 * rxa) * nc * na_l);
+                const double* t_vb = T_airs_arbi_v[vb_b].data() + b * ((2 * rxa) * nc * nb_l);
+                for (size_t ja = 0; ja < na_l; ++ja) {
+                  for (size_t i2 = 0; i2 < nc; ++i2) {
+                    const double* tb_ptr = t_va + rxa + (2 * rxa) * (i2 + nc * ja);
+                    call_dgemm("N", "N", rx, nb_l, na, 1.0, tb_ptr, rx,
+                               F_xa_.data() + na * ob, na, 0.0, tmp_b.data(), rx);
+                    for (size_t jb = 0; jb < nb_l; ++jb) {
+                      const double* sp = tmp_b.data() + rx * jb;
+                      double* dp = yr_ab + rx * (ja + na_l * (i2 + nc * jb));
+                      for (size_t mu = 0; mu < rx; ++mu) dp[mu] += sp[mu];
+                    }
+                  }
+                }
+                for (size_t jb = 0; jb < nb_l; ++jb) {
+                  for (size_t i2 = 0; i2 < nc; ++i2) {
+                    const double* ta_ptr = t_vb + (2 * rxa) * (i2 + nc * jb);
+                    call_dgemm("N", "N", rx, na_l, na, 1.0, ta_ptr, rx,
+                               F_xa_.data() + na * oa, na, 1.0, yr_ab + rx * na_l * (i2 + nc * jb), rx);
+                  }
+                }
+              }
+            };
+            airs_to_arbi_b(vb1, o1, n1, vb3, o3, n3, yr_arbi01.data());
+            if (offdiag) airs_to_arbi_b(vb3, o3, n3, vb1, o1, n1, yr_arbi10.data());
+
+            auto arbi_to_airs_b = [&](size_t vb_a, size_t oa, size_t na_l,
+                                      size_t vb_b, size_t ob, size_t nb_l, const double* da_ab_all) {
+              {
+                auto& sb_loc = ts.aux0;
+                sb_loc.resize(rx * na_l * nc * na * B);
+                for (size_t b = 0; b < B; ++b) {
+                  call_dgemm("N", "T", rx * na_l * nc, na, nb_l, 1.0, da_ab_all + b * arbi_sz, rx * na_l * nc,
+                             F_xa_.data() + na * ob, na, 0.0, sb_loc.data() + b * (rx * na_l * nc * na), rx * na_l * nc);
+                }
+                std::lock_guard<std::mutex> lk(vb_locks[vb_a]);
+                for (size_t b = 0; b < B; ++b) {
+                  const double* sbb = sb_loc.data() + b * (rx * na_l * nc * na);
+                  double* dst_vb = S_arbi_airs_v[vb_a].data() + b * ((2 * rxa) * nc * na_l);
+                  for (size_t ja = 0; ja < na_l; ++ja)
+                    for (size_t i2 = 0; i2 < nc; ++i2) {
+                      double* dst = dst_vb + rxa + (2 * rxa) * (i2 + nc * ja);
+                      for (size_t u = 0; u < na; ++u) {
+                        const double* sp = sbb + rx * (ja + na_l * (i2 + nc * u));
+                        double* dp = dst + rx * u;
+                        for (size_t mu = 0; mu < rx; ++mu) dp[mu] += sp[mu];
+                      }
+                    }
+                }
+              }
+              {
+                auto& sa_loc = ts.aux1;
+                sa_loc.resize(rxa * nc * nb_l * B);
+                for (size_t b = 0; b < B; ++b) {
+                  const double* dab = da_ab_all + b * arbi_sz;
+                  double* sab = sa_loc.data() + b * (rxa * nc * nb_l);
+                  for (size_t jb = 0; jb < nb_l; ++jb) {
+                    for (size_t i2 = 0; i2 < nc; ++i2) {
+                      const double* src = dab + rx * na_l * (i2 + nc * jb);
+                      call_dgemm("N", "T", rx, na, na_l, 1.0, src, rx,
+                                 F_xa_.data() + na * oa, na, 0.0, sab + rxa * (i2 + nc * jb), rx);
+                    }
+                  }
+                }
+                std::lock_guard<std::mutex> lk(vb_locks[vb_b]);
+                for (size_t b = 0; b < B; ++b) {
+                  const double* sab = sa_loc.data() + b * (rxa * nc * nb_l);
+                  double* dst_vb = S_arbi_airs_v[vb_b].data() + b * ((2 * rxa) * nc * nb_l);
+                  for (size_t jb = 0; jb < nb_l; ++jb)
+                    for (size_t i2 = 0; i2 < nc; ++i2) {
+                      double* dst = dst_vb + (2 * rxa) * (i2 + nc * jb);
+                      const double* sp = sab + rxa * (i2 + nc * jb);
+                      for (size_t k = 0; k < rxa; ++k) dst[k] += sp[k];
+                    }
+                }
+              }
+            };
+            arbi_to_airs_b(vb1, o1, n1, vb3, o3, n3, dx_arbi01.data());
+            if (offdiag) arbi_to_airs_b(vb3, o3, n3, vb1, o1, n1, dx_arbi10.data());
+          }
+
+          // 2.6 Group 6 (arst <-> arbi) across all B vectors
+          if (rx > 0 && rxxh > 0) {
+            auto arst_arbi_b = [&](size_t vb_a, size_t oa, size_t na_l,
+                                   size_t vb_b, size_t ob, size_t nb_l,
+                                   const double* da_ab_all, double* yr_ab_all) {
+              auto& ta = ts.aux0;
+              auto& tb = ts.aux1;
+              ta.assign(rx * na_l * B, 0.0);
+              tb.assign(rx * nb_l * B, 0.0);
+              for (size_t b = 0; b < B; ++b) {
+                const double* da_ab = da_ab_all + b * arbi_sz;
+                double* yr_ab = yr_ab_all + b * arbi_sz;
+                const double* qa_v = q_arbi_v[vb_a].data() + b * (rx * na_l);
+                const double* qb_v = q_arbi_v[vb_b].data() + b * (rx * nb_l);
+                for (size_t jb = 0; jb < nb_l; ++jb) {
+                  const double* qb = qb_v + rx * jb;
+                  for (size_t i2 = 0; i2 < nc; ++i2) {
+                    const double f2b = 2.0 * F_ca_[i2 + nc * (ob + jb)];
+                    for (size_t ja = 0; ja < na_l; ++ja) {
+                      const double f1a = F_ca_[i2 + nc * (oa + ja)];
+                      const double* qa = qa_v + rx * ja;
+                      double* dp = yr_ab + rx * (ja + na_l * (i2 + nc * jb));
+                      for (size_t mu = 0; mu < rx; ++mu)
+                        dp[mu] += f2b * qa[mu] - f1a * qb[mu];
+                    }
+                  }
+                }
+                call_dgemm("N", "N", rx * na_l, 1, nc * nb_l, 2.0, da_ab, rx * na_l,
+                           F_ca_.data() + nc * ob, nc * nb_l, 0.0, ta.data() + b * (rx * na_l), rx * na_l);
+                double* tb_b = tb.data() + b * (rx * nb_l);
+                for (size_t jb = 0; jb < nb_l; ++jb) {
+                  double* tbp = tb_b + rx * jb;
+                  for (size_t i2 = 0; i2 < nc; ++i2)
+                    for (size_t ja = 0; ja < na_l; ++ja) {
+                      const double f1a = F_ca_[i2 + nc * (oa + ja)];
+                      const double* sp = da_ab + rx * (ja + na_l * (i2 + nc * jb));
+                      for (size_t mu = 0; mu < rx; ++mu) tbp[mu] -= f1a * sp[mu];
+                    }
+                }
+              }
+              {
+                std::lock_guard<std::mutex> lk(vb_locks[vb_a]);
+                double* dst = t_arbi_ca_v[vb_a].data();
+                const size_t tot = ta.size();
+                for (size_t k = 0; k < tot; ++k) dst[k] += ta[k];
+              }
+              {
+                std::lock_guard<std::mutex> lk(vb_locks[vb_b]);
+                double* dst = t_arbi_ca_v[vb_b].data();
+                const size_t tot = tb.size();
+                for (size_t k = 0; k < tot; ++k) dst[k] += tb[k];
+              }
+            };
+            arst_arbi_b(vb1, o1, n1, vb3, o3, n3, dx_arbi01.data(), yr_arbi01.data());
+            if (offdiag) arst_arbi_b(vb3, o3, n3, vb1, o1, n1, dx_arbi10.data(), yr_arbi10.data());
+          }
+
+          // 2.7 Scatter FINISHED y_arbi (G_arbi^{-1} + diag) for all B vectors!
+          for (size_t b = 0; b < B; ++b) {
+            scatter_y_arbi_vpair(vb1, vb3, x_arbi[b], y_arbi[b],
+                                 yr_arbi01.data() + b * arbi_sz,
+                                 offdiag ? (yr_arbi10.data() + b * arbi_sz) : (yr_arbi01.data() + b * arbi_sz),
+                                 /*add_diag=*/true);
+          }
+        });
+      }
+      // Implicit barrier: Stage 2 complete!
+
+      // =====================================================================
+      // STAGE 3: Finish airj (ALL 4 edges + G_airj^{-1}) & feed risj, airs, rist!
+      // =====================================================================
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t vb1 = 0; vb1 < nvblk; ++vb1) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
+          const size_t n1 = ax_v_.sz[vb1], o1 = ax_v_.off[vb1];
+          const double* ev1 = eig_v_.data() + o1;
+          if (rh == 0) {
+            const auto& slices = interm_slices_[DenominatorView::SEC_AIRJ];
+            const auto& tm = tmap_[DenominatorView::SEC_AIRJ];
+            for (size_t b = 0; b < B; ++b)
+              for (size_t cb2 = 0; cb2 < ncblk; ++cb2)
+                for (size_t cb0 = 0; cb0 < ncblk; ++cb0)
+                  for (size_t is = 0; is < slices.size(); ++is)
+                    std::fill_n(y_airj[b] + tm.off4(slices[is].b0, cb0, vb1, cb2),
+                                slices[is].n0 * ax_c_.sz[cb0] * n1 * ax_c_.sz[cb2], 0.0);
+            return;
+          }
+          const size_t aj_sz = rh * nc * n1 * nc;
+
+          // 3a & 3b: risj <-> airj
+          if (rhh > 0) {
+            tbuf0.resize(rh * n1);
+            tbuf1.resize(rh * nc * na * B);
+            for (size_t cb2 = 0; cb2 < ncblk; ++cb2) {
+              const size_t n2c = ax_c_.sz[cb2], o2c = ax_c_.off[cb2];
+              for (size_t b = 0; b < B; ++b) {
+                const double* t_cb = T_risj_airj_c[cb2].data() + b * (rha * nc * n2c);
+                double* yr_aj = yr_airj_v[vb1].data() + b * aj_sz;
+                for (size_t j2 = 0; j2 < n2c; ++j2) {
+                  const size_t i2 = o2c + j2;
+                  for (size_t i0 = 0; i0 < nc; ++i0) {
+                    call_dgemm("N", "N", rh, n1, na, 1.0, t_cb + rha * (i0 + nc * j2), rh,
+                               F_xa_.data() + na * o1, na, 0.0, tbuf0.data(), rh);
+                    for (size_t j1 = 0; j1 < n1; ++j1) {
+                      const double* sp = tbuf0.data() + rh * j1;
+                      double* dp = yr_aj + rh * (i0 + nc * (j1 + n1 * i2));
+                      for (size_t mu = 0; mu < rh; ++mu) dp[mu] += sp[mu];
+                    }
+                  }
+                }
+              }
+              // 3b: airj -> S3_risj_c[cb2] (BLAS DGEMM per i2, ONE lock per cb2 across all B!)
+              tbuf2.assign(rha * nc * n2c * B, 0.0);
+              for (size_t b = 0; b < B; ++b) {
+                const double* dx_aj = dx_airj_v[vb1].data() + b * aj_sz;
+                double* s3_b = tbuf2.data() + b * (rha * nc * n2c);
+                for (size_t j2 = 0; j2 < n2c; ++j2) {
+                  const size_t i2 = o2c + j2;
+                  const double* dx_i2 = dx_aj + rh * nc * n1 * i2;
+                  call_dgemm("N", "T", rh * nc, na, n1, 1.0, dx_i2, rh * nc,
+                             F_xa_.data() + na * o1, na, 0.0, tbuf1.data(), rh * nc);
+                  for (size_t i0 = 0; i0 < nc; ++i0) {
+                    double* dst = s3_b + rha * (i0 + nc * j2);
+                    for (size_t u = 0; u < na; ++u) {
+                      const double* sp = tbuf1.data() + rh * (i0 + nc * u);
+                      double* dp = dst + rh * u;
+                      for (size_t mu = 0; mu < rh; ++mu) dp[mu] += sp[mu];
+                    }
+                  }
+                }
+              }
+              std::lock_guard<std::mutex> lk(cb_locks[cb2]);
+              double* dst = S3_risj_c[cb2].data();
+              const size_t tot = tbuf2.size();
+              for (size_t k = 0; k < tot; ++k) dst[k] += tbuf2[k];
+            }
+          }
+
+          // 5a & 5b: airs <-> airj
+          if (rxh > 0) {
+            tbuf0.resize(rh * nc);
+            tbuf1.resize(rh * nc);
+            for (size_t b = 0; b < B; ++b) {
+              const double* dx_aj = dx_airj_v[vb1].data() + b * aj_sz;
+              double* yr_aj = yr_airj_v[vb1].data() + b * aj_sz;
+              const double* t_vb = T_airs_airj_v[vb1].data() + b * ((2 * rha) * nc * n1);
+              double* s_vb = S_airj_airs_v[vb1].data() + b * ((2 * rha) * nc * n1);
+              for (size_t j1 = 0; j1 < n1; ++j1) {
+                for (size_t i0 = 0; i0 < nc; ++i0) {
+                  const double* ta_ptr = t_vb + (2 * rha) * (i0 + nc * j1);
+                  const double* tb_ptr = ta_ptr + rha;
+                  call_dgemm("N", "T", rh, nc, na, 1.0, ta_ptr, rh, F_cx_.data(), nc, 0.0, tbuf0.data(), rh);
+                  for (size_t i2 = 0; i2 < nc; ++i2) {
+                    const double* sp = tbuf0.data() + rh * i2;
+                    double* dp = yr_aj + rh * (i0 + nc * (j1 + n1 * i2));
+                    for (size_t mu = 0; mu < rh; ++mu) dp[mu] += sp[mu];
+                  }
+                  call_dgemm("N", "T", rh, nc, na, 1.0, tb_ptr, rh, F_cx_.data(), nc,
+                             1.0, yr_aj + rh * nc * (j1 + n1 * i0), rh);
+                }
+                for (size_t i0 = 0; i0 < nc; ++i0) {
+                  double* sa_dst = s_vb + (2 * rha) * (i0 + nc * j1);
+                  double* sb_dst = sa_dst + rha;
+                  for (size_t i2 = 0; i2 < nc; ++i2)
+                    std::copy_n(dx_aj + rh * (i0 + nc * (j1 + n1 * i2)), rh, tbuf1.data() + rh * i2);
+                  call_dgemm("N", "N", rh, na, nc, 1.0, tbuf1.data(), rh, F_cx_.data(), nc, 0.0, sa_dst, rh);
+                  const double* dx_col = dx_aj + rh * nc * (j1 + n1 * i0);
+                  call_dgemm("N", "N", rh, na, nc, 1.0, dx_col, rh, F_cx_.data(), nc, 0.0, sb_dst, rh);
+                }
+              }
+            }
+          }
+
+          // 7b-iii & 7a-iii: rist <-> airj (gather q_airj per b, accumulate t_airj_ca_c[cb2]!)
+          if (rxhh > 0) {
+            tbuf0.resize(rh * nc);
+            for (size_t cb2 = 0; cb2 < ncblk; ++cb2) {
+              const size_t n2c = ax_c_.sz[cb2], o2c = ax_c_.off[cb2];
+              tbuf1.assign(rh * n2c * B, 0.0);
+              for (size_t b = 0; b < B; ++b) {
+                // Gather full q_airj(rh x nc) for vector b into tbuf0
+                for (size_t cbi = 0; cbi < ncblk; ++cbi) {
+                  const size_t nic = ax_c_.sz[cbi], oic = ax_c_.off[cbi];
+                  std::copy_n(q_airj_c[cbi].data() + b * (rh * nic), rh * nic, tbuf0.data() + rh * oic);
+                }
+                const double* dx_aj = dx_airj_v[vb1].data() + b * aj_sz;
+                double* yr_aj = yr_airj_v[vb1].data() + b * aj_sz;
+                double* t2_b = tbuf1.data() + b * (rh * n2c);
+                for (size_t j2 = 0; j2 < n2c; ++j2) {
+                  const size_t i2 = o2c + j2;
+                  const double* q2 = tbuf0.data() + rh * i2;
+                  double* t2 = t2_b + rh * j2;
+                  for (size_t j1 = 0; j1 < n1; ++j1) {
+                    const size_t ga1 = o1 + j1;
+                    for (size_t i0 = 0; i0 < nc; ++i0) {
+                      const double f0 = F_ca_[i0 + nc * ga1];
+                      const double f2 = F_ca_[i2 + nc * ga1];
+                      const double* q0 = tbuf0.data() + rh * i0;
+                      double* dp = yr_aj + rh * (i0 + nc * (j1 + n1 * i2));
+                      const double* sp0 = dx_aj + rh * (i0 + nc * (j1 + n1 * i2));
+                      const double* sp1 = dx_aj + rh * (i2 + nc * (j1 + n1 * i0));
+                      for (size_t mu = 0; mu < rh; ++mu) {
+                        dp[mu] += 2.0 * f0 * q2[mu] - f2 * q0[mu];
+                        t2[mu] += f0 * (2.0 * sp0[mu] - sp1[mu]);
+                      }
+                    }
+                  }
+                }
+              }
+              std::lock_guard<std::mutex> lk(cb_locks[cb2]);
+              double* dst = t_airj_ca_c[cb2].data();
+              const size_t tot = tbuf1.size();
+              for (size_t k = 0; k < tot; ++k) dst[k] += tbuf1[k];
+            }
+          }
+
+          // Scatter FINISHED y_airj (G_airj^{-1} + diag) for all B vectors!
+          constexpr double c23 = 2.0 / 3.0;
+          constexpr double c13 = 1.0 / 3.0;
+          const auto& slices = interm_slices_[DenominatorView::SEC_AIRJ];
+          const auto& tm = tmap_[DenominatorView::SEC_AIRJ];
+          const double* phir = phi_ret_[DenominatorView::SEC_AIRJ].data();
+          for (size_t b = 0; b < B; ++b) {
+            const double* yr_aj = yr_airj_v[vb1].data() + b * aj_sz;
+            for (size_t cb2 = 0; cb2 < ncblk; ++cb2) {
+              const size_t n2c = ax_c_.sz[cb2], o2c = ax_c_.off[cb2];
+              for (size_t cb0 = 0; cb0 < ncblk; ++cb0) {
+                const size_t n0c = ax_c_.sz[cb0], o0c = ax_c_.off[cb0];
+                for (size_t is = 0; is < slices.size(); ++is) {
+                  const IntermBlockSlice& sl = slices[is];
+                  const size_t off = tm.off4(sl.b0, cb0, vb1, cb2);
+                  const double* xblk = x_airj[b] + off;
+                  double* yblk = y_airj[b] + off;
+                  const size_t n0 = sl.n0;
+                  if (!sl.has_any_ret) {
+                    std::fill_n(yblk, n0 * n0c * n1 * n2c, 0.0);
+                    continue;
+                  }
+                  for (size_t j2 = 0; j2 < n2c; ++j2) {
+                    const double e2 = -eig_c_[o2c + j2] - e0_;
+                    const size_t ic2 = o2c + j2;
+                    for (size_t j1 = 0; j1 < n1; ++j1) {
+                      const double e21 = e2 + ev1[j1];
+                      for (size_t j0c = 0; j0c < n0c; ++j0c) {
+                        const double eo = e21 - eig_c_[o0c + j0c];
+                        const size_t ic0 = o0c + j0c;
+                        const size_t blk_col = j0c + n0c * (j1 + n1 * j2);
+                        const double* xcol = xblk + n0 * blk_col;
+                        double* ycol = yblk + n0 * blk_col;
+                        const double* p0 = yr_aj + rh * (ic0 + nc * (j1 + n1 * ic2));
+                        const double* p1 = yr_aj + rh * (ic2 + nc * (j1 + n1 * ic0));
+                        for (size_t j0 = 0; j0 < n0; ++j0) {
+                          const size_t rr = sl.local_to_ret[j0];
+                          if (rr != kNullIdx) {
+                            const double d = eo + phir[rr];
+                            ycol[j0] = (d * d + shift2_) * xcol[j0] + c23 * p0[rr] + c13 * p1[rr];
+                          } else {
+                            ycol[j0] = 0.0;
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        });
+      }
+
+      // Compute Y3_a_c and Y3_b_c via B-widened BLAS-3 DGEMMs in parallel over cb!
+      if (rh > 0 && rhh > 0) {
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (size_t cb = 0; cb < ncblk; ++cb) {
+          if (exc.has_exception()) continue;
+          exc.run([&]() {
+            const size_t cols = nc * ax_c_.sz[cb] * B;
+            call_dgemm("T", "N", rhh, cols, rha, 0.5, K_risj_airj_.data(), rha,
+                       S3_risj_c[cb].data(), rha, 0.0, Y3_a_c[cb].data(), rhh);
+            call_dgemm("T", "N", rhh, cols, rha, 0.5, K_risj_airj_sw_.data(), rha,
+                       S3_risj_c[cb].data(), rha, 0.0, Y3_b_c[cb].data(), rhh);
+          });
+        }
+      }
+
+      // =====================================================================
+      // STAGE 4: FINALIZE arst, airs, rist, risj via B-widened BLAS-3 DGEMMs!
+      // =====================================================================
+#ifdef _OPENMP
+      #pragma omp for schedule(static) nowait
+#endif
+      for (size_t vb = 0; vb < nvblk; ++vb) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
+          const size_t n1 = ax_v_.sz[vb], o1 = ax_v_.off[vb];
+          const size_t n1B = n1 * B;
+          if (rxxh > 0) {
+            if (rxx > 0) {
+              call_dgemm("T", "N", nsq, na * n1B, rxx, 1.0, Y_xx_.data(), rxx,
+                         T_arbs_f_v[vb].data(), rxx, 1.0, U_arst_v[vb].data(), nsq);
+            }
+            double* y_a = yr_arst_v[vb].data();
+            call_dgemm("N", "N", rxxh, n1B, a3, 1.0, Z_xxh_.data(), rxxh,
+                       U_arst_v[vb].data(), a3, 0.0, y_a, rxxh);
+            call_dgemm("N", "N", rxxh, n1B, na, 1.0, W_tr_xxh_.data(), rxxh,
+                       v_tr_arst_v[vb].data(), na, 1.0, y_a, rxxh);
+            if (rx > 0) {
+              call_dgemm("N", "N", rxxh, n1B, rx, 1.0, W_arbi_arst_.data(), rxxh,
+                         t_arbi_ca_v[vb].data(), rx, 1.0, y_a, rxxh);
+            }
+          }
+          for (size_t b = 0; b < B; ++b) {
+            scatter_y_tile_2d(DenominatorView::SEC_ARST, vb, n1, eig_v_.data() + o1, 1.0, e0_,
+                              x_arst[b], yr_arst_v[vb].data() + b * (rxxh * n1), y_arst[b]);
+          }
+
+          if (rxh > 0) {
+            const size_t ncols = nc * n1B;
+            double* ya = yr_airs_v[vb].data();
+            const double* sc = s_ca_v[vb].data();
+            for (size_t col = 0; col < ncols; ++col) {
+              const double sv = sc[col];
+              double* dp = ya + rxh * col;
+              for (size_t nu = 0; nu < rxh; ++nu) dp[nu] += v_airs_aibj_[nu] * sv;
+            }
+            if (rx > 0) {
+              call_dgemm("T", "N", rxh, ncols, 2 * rxa, 1.0, K_airs_arbi_.data(), 2 * rxa,
+                         S_arbi_airs_v[vb].data(), 2 * rxa, 1.0, ya, rxh);
+            }
+            if (rh > 0) {
+              call_dgemm("T", "N", rxh, ncols, 2 * rha, 1.0, K_airs_airj_.data(), 2 * rha,
+                         S_airj_airs_v[vb].data(), 2 * rha, 1.0, ya, rxh);
+            }
+          }
+          for (size_t b = 0; b < B; ++b) {
+            const double* ya_b = yr_airs_v[vb].data() + b * (rxh * nc * n1);
+            for (size_t cb0 = 0; cb0 < ncblk; ++cb0) {
+              const size_t n0c = ax_c_.sz[cb0], o0c = ax_c_.off[cb0];
+              tbuf0.resize(rxh * n0c * n1);
+              if (rxh > 0) {
+                for (size_t j1 = 0; j1 < n1; ++j1)
+                  for (size_t j0 = 0; j0 < n0c; ++j0)
+                    std::copy_n(ya_b + rxh * ((o0c + j0) + nc * j1), rxh,
+                                tbuf0.data() + rxh * (j0 + n0c * j1));
+              }
+              scatter_y_tile_3d(DenominatorView::SEC_AIRS, cb0, vb, n0c, n1,
+                                eig_c_.data() + o0c, eig_v_.data() + o1, -1.0, 1.0, e0_,
+                                x_airs[b], tbuf0.data(), y_airs[b]);
+            }
+          }
+        });
+      }
+
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t cb = 0; cb < ncblk; ++cb) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
+          const size_t n2c = ax_c_.sz[cb], o2c = ax_c_.off[cb];
+          const size_t n2cB = n2c * B;
+          if (rxhh > 0) {
+            double* yr = yr_rist_c[cb].data();
+            call_dgemm("N", "N", rxhh, n2cB, a3, 1.0, Z_xhh_.data(), rxhh,
+                       U_rist_c[cb].data(), a3, 0.0, yr, rxhh);
+            call_dgemm("N", "N", rxhh, n2cB, na, 1.0, W_tr_xhh_risj_.data(), rxhh,
+                       v_tr_rist_c[cb].data(), na, 1.0, yr, rxhh);
+            if (rh > 0) {
+              call_dgemm("N", "N", rxhh, n2cB, rh, 1.0, W_airj_rist_.data(), rxhh,
+                         t_airj_ca_c[cb].data(), rh, 1.0, yr, rxhh);
+            }
+          }
+          for (size_t b = 0; b < B; ++b) {
+            scatter_y_tile_2d(DenominatorView::SEC_RIST, cb, n2c, eig_c_.data() + o2c, -1.0, e0_,
+                              x_rist[b], yr_rist_c[cb].data() + b * (rxhh * n2c), y_rist[b]);
+            const double* yr_b = yr_risj_c[cb].data() + b * (rhh * nc * n2c);
+            const double* ya_b = (rh > 0) ? (Y3_a_c[cb].data() + b * (rhh * nc * n2c)) : nullptr;
+            for (size_t cb0 = 0; cb0 < ncblk; ++cb0) {
+              const size_t n0c = ax_c_.sz[cb0], o0c = ax_c_.off[cb0];
+              const double* yb_b = (rh > 0) ? (Y3_b_c[cb0].data() + b * (rhh * nc * n0c)) : nullptr;
+              tbuf0.resize(rhh * n0c * n2c);
+              if (rhh > 0) {
+                for (size_t j2 = 0; j2 < n2c; ++j2) {
+                  const size_t i2 = o2c + j2;
+                  for (size_t j0 = 0; j0 < n0c; ++j0) {
+                    const size_t i0 = o0c + j0;
+                    const double* yr_p = yr_b + rhh * (i0 + nc * j2);
+                    double* dst = tbuf0.data() + rhh * (j0 + n0c * j2);
+                    if (rh > 0) {
+                      const double* ya_p = ya_b + rhh * (i0 + nc * j2);
+                      const double* yb_p = yb_b + rhh * (i2 + nc * j0);
+                      for (size_t nu = 0; nu < rhh; ++nu) dst[nu] = yr_p[nu] + ya_p[nu] + yb_p[nu];
+                    } else {
+                      std::copy_n(yr_p, rhh, dst);
+                    }
+                  }
+                }
+              }
+              scatter_y_tile_3d(DenominatorView::SEC_RISJ, cb0, cb, n0c, n2c,
+                                eig_c_.data() + o0c, eig_c_.data() + o2c, -1.0, -1.0, e0_,
+                                x_risj[b], tbuf0.data(), y_risj[b]);
+            }
+          }
+        });
+      }
+    }
+    exc.rethrow_if_any();
+  }
+
+ public:
+  // Wave 6 Multi-RHS pure-orthogonal operator evaluation:
+  //   y_mts[k] = M (inv_norms[k] * x_mts[k])  for k = 0 .. K-1
+  //   (streams all coupling matrices ONCE per chunk of <= 4 RHS in BLAS-3 DGEMMs!).
+  void eval_residual_multi_rhs(const std::vector<MultiTensor_<double>*>& x_mts,
+                               const std::vector<MultiTensor_<double>*>& y_mts,
+                               const bool schur_mode,
+                               const std::vector<double>& inv_norms = std::vector<double>()) const {
+    if (!ready_) throw std::runtime_error("OrthogonalResidualContext::eval_residual_multi_rhs not initialized");
+    if (x_mts.size() != y_mts.size())
+      throw std::invalid_argument("OrthogonalResidualContext::eval_residual_multi_rhs size mismatch");
+    const size_t K = x_mts.size();
+    if (K == 0) return;
+    if (K == 1) {
+      const double inv0 = inv_norms.empty() ? 1.0 : inv_norms[0];
+      apply(*x_mts[0], *y_mts[0], schur_mode, inv0);
+      return;
+    }
+    constexpr size_t kMaxChunk = 4;
+    for (size_t beg = 0; beg < K; beg += kMaxChunk) {
+      const size_t B = std::min<size_t>(kMaxChunk, K - beg);
+      if (B == 1) {
+        const double inv0 = inv_norms.empty() ? 1.0 : inv_norms[beg];
+        apply(*x_mts[beg], *y_mts[beg], schur_mode, inv0);
+      } else {
+        eval_residual_multi_rhs_chunk(x_mts, y_mts, schur_mode, inv_norms, beg, B);
+      }
+    }
   }
 
   // Exact <x | G * D | y> inner product (for orth_residual="check" adjoint identity <y|GD|Mx> == <My|GD|x>).

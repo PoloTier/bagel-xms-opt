@@ -180,6 +180,26 @@ void Smith::compute_gradient(const int istate, const int jstate, shared_ptr<cons
 }
 
 
+void Smith::precompute_lambda_batch(const std::vector<std::pair<int, int>>& targets) {
+#ifdef COMPILE_SMITH
+  smith_opt::ScopedSmithOptGuard opt_guard(opt_cfg_);
+  if (auto algop = dynamic_pointer_cast<CASPT2::CASPT2>(algo_))
+    algop->precompute_lambda_batch(targets);
+#else
+  (void)targets;
+#endif
+}
+
+
+void Smith::clear_lambda_batch_cache() {
+#ifdef COMPILE_SMITH
+  smith_opt::ScopedSmithOptGuard opt_guard(opt_cfg_);
+  if (auto algop = dynamic_pointer_cast<CASPT2::CASPT2>(algo_))
+    algop->clear_lambda_batch_cache();
+#endif
+}
+
+
 RelSmith::RelSmith(const shared_ptr<const PTree> idata, shared_ptr<const Geometry> g, shared_ptr<const Reference> r) : Method(idata, g, r) {
 #ifdef COMPILE_SMITH
   // print a header

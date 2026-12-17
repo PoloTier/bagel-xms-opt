@@ -33,6 +33,8 @@
 #include <stddef.h>
 #include <map>
 #include <memory>
+#include <utility>
+#include <vector>
 #include <src/wfn/method.h>
 #include <src/wfn/reference.h>
 #include <src/smith/tensor.h>
@@ -80,6 +82,9 @@ class Smith : public Method {
     void compute() override;
     // Gradient module to be separated
     void compute_gradient(const int istate, const int jstate, std::shared_ptr<const NacmType> nacmtype = std::make_shared<const NacmType>("interstate"), const bool nocider = false);
+    // Wave 6: multi-RHS batched PT2_Lambda precomputation & cache management
+    void precompute_lambda_batch(const std::vector<std::pair<int, int>>& targets);
+    void clear_lambda_batch_cache();
 
     // Returns the rotated XMS-CASPT2 reference.
     std::shared_ptr<const Reference> conv_to_ref() const override {

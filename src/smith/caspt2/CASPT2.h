@@ -29,6 +29,8 @@
 #include <iostream>
 #include <tuple>
 #include <iomanip>
+#include <utility>
+#include <vector>
 #include <src/smith/spinfreebase.h>
 #include <src/smith/futuretensor.h>
 #include <src/smith/orthogonal.h>
@@ -47,6 +49,7 @@ namespace MSCASPT2 { class MSCASPT2; }
 namespace CASPT2{
 
 class ResidualGammaCache;
+struct LambdaBatchCache;
 
 class CASPT2 : public SpinFreeMethod<double> {
   friend class SPCASPT2::SPCASPT2;
@@ -89,6 +92,7 @@ class CASPT2 : public SpinFreeMethod<double> {
     // in orthogonal basis
     std::shared_ptr<Orthogonal_Basis> l_orthogonal_;
     std::shared_ptr<Orthogonal_Basis> t_orthogonal_;
+    std::shared_ptr<LambdaBatchCache> lambda_batch_cache_;
 
     std::shared_ptr<const Matrix> den1_;
     std::shared_ptr<const Matrix> den2_;
@@ -174,6 +178,8 @@ class CASPT2 : public SpinFreeMethod<double> {
     void solve();
     void solve_gradient(const int targetJ, const int targetI, std::shared_ptr<const NacmType> nacmtype = std::make_shared<const NacmType>(), const bool nocider = false);
     void solve_dm(const int istate, const int jstate);
+    void precompute_lambda_batch(const std::vector<std::pair<int, int>>& targets);
+    void clear_lambda_batch_cache();
 
     std::shared_ptr<const Matrix> msrot() const { return xmsmat_ ? std::make_shared<Matrix>(*xmsmat_ * *heff_) : heff_; }
     std::shared_ptr<const Matrix> rdm11() const { return den1_; }
