@@ -136,6 +136,30 @@ class CASPT2Grad : public Method {
     std::tuple<std::shared_ptr<Matrix>,std::shared_ptr<const DFFullDist>>
       compute_Y(std::shared_ptr<const DFHalfDist> half, std::shared_ptr<const DFHalfDist> halfj, std::shared_ptr<const DFHalfDist> halfjj, const bool nacme);
 
+    struct YBatchInput {
+      bool nacme;
+      std::shared_ptr<const Matrix> d1;
+      std::shared_ptr<const Matrix> d11;
+      std::shared_ptr<const Tensor> d2;
+      std::shared_ptr<const RDM<1>> d10ms;
+      std::shared_ptr<const RDM<2>> d20ms;
+      YBatchInput() : nacme(false) {}
+    };
+    struct YBatchOutput {
+      std::shared_ptr<Matrix> yrs;
+      std::shared_ptr<const DFFullDist> fulld1;
+      std::shared_ptr<const DFHalfDist> dfback_d1;
+      YBatchOutput() {}
+    };
+
+    // Multi-target batched Yrs streaming df, halfj, halfjj, and full ONCE across all targets.
+    std::vector<YBatchOutput> compute_Y_batch(
+        std::shared_ptr<const DFHalfDist> half,
+        std::shared_ptr<const DFHalfDist> halfj,
+        std::shared_ptr<const DFHalfDist> halfjj,
+        const std::vector<YBatchInput>& targets,
+        const bool check_parity = false);
+
     // lazily build and cache the reference-orbital DF half-transforms (reused across gradient targets)
     std::tuple<std::shared_ptr<const DFHalfDist>, std::shared_ptr<const DFHalfDist>, std::shared_ptr<const DFHalfDist>> half_transforms();
 

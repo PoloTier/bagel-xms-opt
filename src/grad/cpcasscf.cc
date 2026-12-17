@@ -1059,6 +1059,450 @@ shared_ptr<native_csf::Vector> solve_native_fgmres(
   return solution;
 }
 
+// Backward-stable small dense least squares min_Y ||G - H Y||_F via Householder QR
+// (with exact truncated SVD fallback if R is near-singular).
+// Inputs: H (m x k, col-major, ldH), G (m x p, col-major, ldG), m >= k >= 1, p >= 1.
+// Outputs: Y (k x p, col-major, ldY = k), Q_res = G - H Y (m x p, col-major, ldQ = m).
+void solve_block_lsq(const int m, const int k, const int p,
+                     const double* H, const int ldH,
+                     const double* G, const int ldG,
+                     vector<double>& Y, vector<double>& Q_res) {
+  const size_t mu = static_cast<size_t>(m);
+  const size_t ku = static_cast<size_t>(k);
+  const size_t pu = static_cast<size_t>(p);
+  Y.assign(ku * pu, 0.0);
+  Q_res.assign(mu * pu, 0.0);
+  for (size_t c = 0; c < pu; ++c)
+    std::copy_n(G + c * static_cast<size_t>(ldG), mu, Q_res.data() + c * mu);
+  if (m <= 0 || k <= 0 || p <= 0) return;
+
+  vector<double> R(mu * ku, 0.0);
+  for (size_t c = 0; c < ku; ++c)
+    std::copy_n(H + c * static_cast<size_t>(ldH), mu, R.data() + c * mu);
+  vector<double> QtG = Q_res;
+
+  vector<double> v(mu, 0.0);
+  for (int j = 0; j < k; ++j) {
+    const int len = m - j;
+    if (len <= 0) break;
+    double* rj = R.data() + static_cast<size_t>(j) * mu + static_cast<size_t>(j);
+    const double nrm = std::sqrt(std::max(0.0, ddot_(len, rj, 1, rj, 1)));
+    if (!(nrm > 1.0e-300)) continue;
+    const double sgn = (rj[0] >= 0.0) ? 1.0 : -1.0;
+    const double u0 = rj[0] + sgn * nrm;
+    v[0] = 1.0;
+    double v2 = 1.0;
+    for (int i = 1; i < len; ++i) {
+      const double vi = rj[i] / u0;
+      v[static_cast<size_t>(i)] = vi;
+      v2 += vi * vi;
+    }
+    const double beta = 2.0 / v2;
+    rj[0] = -sgn * nrm;
+    for (int i = 1; i < len; ++i) rj[i] = 0.0;
+
+    for (int c = j + 1; c < k; ++c) {
+      double* rc = R.data() + static_cast<size_t>(c) * mu + static_cast<size_t>(j);
+      const double dot = ddot_(len, v.data(), 1, rc, 1);
+      if (dot != 0.0) daxpy_(len, -beta * dot, v.data(), 1, rc, 1);
+    }
+    for (int c = 0; c < p; ++c) {
+      double* gc = QtG.data() + static_cast<size_t>(c) * mu + static_cast<size_t>(j);
+      const double dot = ddot_(len, v.data(), 1, gc, 1);
+      if (dot != 0.0) daxpy_(len, -beta * dot, v.data(), 1, gc, 1);
+    }
+  }
+
+  double max_diag = 0.0, min_diag = std::numeric_limits<double>::infinity();
+  for (int i = 0; i < k; ++i) {
+    const double d = std::fabs(R[static_cast<size_t>(i) + static_cast<size_t>(i) * mu]);
+    max_diag = std::max(max_diag, d);
+    min_diag = std::min(min_diag, d);
+  }
+
+  bool used_svd = false;
+  if (max_diag > 1.0e-30 && min_diag > 1.0e-12 * max_diag) {
+    for (int c = 0; c < p; ++c) {
+      double* yc = Y.data() + static_cast<size_t>(c) * ku;
+      const double* gc = QtG.data() + static_cast<size_t>(c) * mu;
+      for (int i = k - 1; i >= 0; --i) {
+        double rhs = gc[i];
+        for (int j = i + 1; j < k; ++j)
+          rhs -= R[static_cast<size_t>(i) + static_cast<size_t>(j) * mu] * yc[j];
+        const double diag = R[static_cast<size_t>(i) + static_cast<size_t>(i) * mu];
+        yc[i] = (std::fabs(diag) > 1.0e-300) ? (rhs / diag) : 0.0;
+      }
+    }
+  } else if (max_diag > 1.0e-30) {
+    // Rank-deficient / near-singular fallback via exact SVD of H (m x k)
+    vector<double> A_svd(mu * ku, 0.0);
+    for (size_t c = 0; c < ku; ++c)
+      std::copy_n(H + c * static_cast<size_t>(ldH), mu, A_svd.data() + c * mu);
+    vector<double> S_svd(ku, 0.0);
+    vector<double> U_svd(mu * ku, 0.0);
+    vector<double> VT_svd(ku * ku, 0.0);
+    int info = 0;
+    double work_q = 0.0;
+    dgesvd_("S", "S", m, k, A_svd.data(), m, S_svd.data(), U_svd.data(), m, VT_svd.data(), k, &work_q, -1, info);
+    const int lwork = std::max<int>(1, static_cast<int>(work_q) + 16);
+    vector<double> work_svd(static_cast<size_t>(lwork), 0.0);
+    dgesvd_("S", "S", m, k, A_svd.data(), m, S_svd.data(), U_svd.data(), m, VT_svd.data(), k, work_svd.data(), lwork, info);
+    if (info == 0 && S_svd[0] > 1.0e-30) {
+      used_svd = true;
+      vector<double> UtG(ku * pu, 0.0);
+      dgemm_("T", "N", k, p, m, 1.0, U_svd.data(), m, Q_res.data(), m, 0.0, UtG.data(), k);
+      const double cutoff = 1.0e-13 * S_svd[0];
+      for (int c = 0; c < p; ++c) {
+        double* col = UtG.data() + static_cast<size_t>(c) * ku;
+        for (int i = 0; i < k; ++i)
+          col[i] = (S_svd[static_cast<size_t>(i)] > cutoff) ? (col[i] / S_svd[static_cast<size_t>(i)]) : 0.0;
+      }
+      dgemm_("T", "N", k, p, k, 1.0, VT_svd.data(), k, UtG.data(), k, 0.0, Y.data(), k);
+    }
+  }
+  (void)used_svd;
+
+  // Exact residual Q_res = G - H * Y in the orthonormal V basis
+  dgemm_("N", "N", m, p, k, -1.0, H, ldH, Y.data(), k, 1.0, Q_res.data(), m);
+}
+
+struct BlockFgmresResult {
+  vector<vector<double>> sol_flat;
+  vector<vector<double>> exact_img_flat;
+  vector<double> orb_rms;
+  vector<double> ci_rms;
+  vector<int> steps;
+  vector<int> cycles;
+  vector<double> audit_seconds;
+  vector<bool> converged;
+  size_t total_mv;
+  BlockFgmresResult() : total_mv(0) {}
+};
+
+// Right-preconditioned multi-RHS Block-FGMRES with column equilibration, dynamic rank-revealing
+// deflation, per-target stopping/retirement, and exact batched FP64 residual verification.
+template<class ApplyBatch, class PrecondOne, class CleanSol>
+BlockFgmresResult solve_block_fgmres_flat(
+    const size_t n_dim, const size_t orb_size, const size_t ci_size,
+    const double c_orb, const double c_ci,
+    const vector<vector<double>>& sources_flat,
+    const vector<vector<double>>& init_x_flat,
+    const vector<vector<double>>& init_defect_flat,
+    const vector<double>& tols,
+    const vector<int>& max_steps_per_target,
+    const bool log_native_cycles,
+    ApplyBatch apply_batch,
+    PrecondOne precond_one,
+    CleanSol clean_sol) {
+  using Clock = chrono::steady_clock;
+  const size_t K = sources_flat.size();
+  BlockFgmresResult out;
+  out.sol_flat = init_x_flat;
+  out.exact_img_flat.resize(K);
+  out.orb_rms.assign(K, 0.0);
+  out.ci_rms.assign(K, 0.0);
+  out.steps.assign(K, 0);
+  out.cycles.assign(K, 0);
+  out.audit_seconds.assign(K, 0.0);
+  out.converged.assign(K, false);
+  if (K == 0 || n_dim == 0) return out;
+
+  const int i_n = static_cast<int>(n_dim);
+  const int i_orb = static_cast<int>(orb_size);
+  const int i_ci = static_cast<int>(ci_size);
+  const double c_bound = std::hypot(c_orb, c_ci);
+
+  auto measure_flat = [&](const double* r, double& o_rms, double& c_rms) {
+    const double o_n2 = ddot_(i_orb, r, 1, r, 1);
+    const double c_n2 = (ci_size > 0) ? ddot_(i_ci, r + orb_size, 1, r + orb_size, 1) : 0.0;
+    o_rms = std::sqrt(std::max(0.0, o_n2)) * c_orb;
+    c_rms = std::sqrt(std::max(0.0, c_n2)) * c_ci;
+    if (!std::isfinite(o_rms + c_rms)) throw runtime_error("nonfinite Block-FGMRES Z-CASSCF residual");
+    return o_rms + c_rms;
+  };
+
+  vector<vector<double>> defects = init_defect_flat;
+  vector<double> cur_rms(K, 0.0);
+  vector<bool> audited(K, false);
+  vector<size_t> active;
+  for (size_t k = 0; k < K; ++k) {
+    cur_rms[k] = measure_flat(defects[k].data(), out.orb_rms[k], out.ci_rms[k]);
+    if (cur_rms[k] < tols[k]) {
+      out.converged[k] = true;
+      const double x_nrm = std::sqrt(std::max(0.0, ddot_(i_n, out.sol_flat[k].data(), 1, out.sol_flat[k].data(), 1)));
+      if (x_nrm == 0.0) {
+        out.exact_img_flat[k].assign(n_dim, 0.0);
+        audited[k] = true;
+      }
+    } else {
+      active.push_back(k);
+    }
+  }
+
+  const size_t pair_bytes = std::max<size_t>(1, 2 * n_dim * sizeof(double));
+  const size_t mem_cols = std::max<size_t>(std::min<size_t>(96, std::max<size_t>(2 * K, 16)),
+                                           (384ULL * 1024ULL * 1024ULL) / pair_bytes);
+  const size_t max_cols = std::min<size_t>(96, mem_cols);
+
+  vector<double> V_mat, Z_mat, H_mat, W_flat, H_tmp, dH_tmp, H_small, G_small, Y_small, Q_res, r_est(n_dim);
+  vector<vector<double>> w_blk_vecs, img_active_vecs;
+
+  while (!active.empty()) {
+    // Filter out targets that have exhausted their step budget
+    vector<size_t> next_active;
+    int min_avail = std::numeric_limits<int>::max();
+    for (size_t k : active) {
+      const int rem = max_steps_per_target[k] - out.steps[k] - out.cycles[k];
+      if (rem >= 2) {
+        next_active.push_back(k);
+        min_avail = std::min(min_avail, rem);
+      }
+    }
+    active.swap(next_active);
+    if (active.empty()) break;
+
+    const size_t p0 = active.size();
+    const int i_p0 = static_cast<int>(p0);
+    const size_t max_block_steps = std::max<size_t>(
+        1, std::min<size_t>(static_cast<size_t>(min_avail), std::max<size_t>(1, max_cols / p0)));
+    const size_t max_z_cols = std::min<size_t>(max_cols, max_block_steps * p0);
+    const size_t ldH = max_z_cols + p0 + 1;
+
+    vector<double> start_rms(p0, 0.0);
+    for (size_t l = 0; l < p0; ++l) {
+      const size_t k = active[l];
+      start_rms[l] = cur_rms[k];
+      ++out.cycles[k];
+    }
+
+    V_mat.resize(n_dim * ldH);
+    Z_mat.resize(n_dim * max_z_cols);
+    H_mat.assign(ldH * max_z_cols, 0.0);
+
+    // Step 0: column-equilibrated 2-pass CGS2 QR of [-defect[active[0..p0-1]]]
+    vector<double> scales(p0, 0.0);
+    vector<double> G_init(p0 * p0, 0.0); // row-stride p0, only first r0 rows used
+    size_t r0 = 0;
+    vector<double> u_buf(n_dim), c_tmp(p0);
+    for (size_t l = 0; l < p0; ++l) {
+      const size_t k = active[l];
+      const double* def_k = defects[k].data();
+      const double sc = std::sqrt(std::max(0.0, ddot_(i_n, def_k, 1, def_k, 1)));
+      scales[l] = sc;
+      if (!(sc > 1.0e-30) || !std::isfinite(sc)) continue;
+      const double inv_sc = -1.0 / sc;
+      for (size_t idx = 0; idx < n_dim; ++idx) u_buf[idx] = inv_sc * def_k[idx];
+      if (r0 > 0) {
+        const int i_r0 = static_cast<int>(r0);
+        for (int pass = 0; pass < 2; ++pass) {
+          dgemv_("T", i_n, i_r0, 1.0, V_mat.data(), i_n, u_buf.data(), 1, 0.0, c_tmp.data(), 1);
+          dgemv_("N", i_n, i_r0, -1.0, V_mat.data(), i_n, c_tmp.data(), 1, 1.0, u_buf.data(), 1);
+          for (size_t i = 0; i < r0; ++i) G_init[i + l * p0] += c_tmp[i];
+        }
+      }
+      const double rn = std::sqrt(std::max(0.0, ddot_(i_n, u_buf.data(), 1, u_buf.data(), 1)));
+      if (rn > 1.0e-13 && std::isfinite(rn)) {
+        double* vcol = V_mat.data() + r0 * n_dim;
+        std::copy_n(u_buf.data(), n_dim, vcol);
+        dscal_(i_n, 1.0 / rn, vcol, 1);
+        G_init[r0 + l * p0] = rn;
+        ++r0;
+      }
+    }
+    if (r0 == 0) break;
+    for (size_t l = 0; l < p0; ++l) {
+      for (size_t i = 0; i < r0; ++i) G_init[i + l * p0] *= scales[l];
+    }
+
+    size_t v_start = 0, v_end = r0, nv = r0, nz = 0;
+    int local_block_steps = 0;
+    vector<double> inner_rms = start_rms;
+    bool have_lsq = false;
+
+    while (v_start < v_end && nz < max_z_cols) {
+      const size_t b_want = std::min<size_t>(v_end - v_start, max_z_cols - nz);
+      vector<const double*> z_ptrs;
+      z_ptrs.reserve(b_want);
+      for (size_t c = 0; c < b_want; ++c) {
+        double* z_dst = Z_mat.data() + (nz + z_ptrs.size()) * n_dim;
+        std::copy_n(V_mat.data() + (v_start + c) * n_dim, n_dim, z_dst);
+        precond_one(z_dst);
+        const double zn = std::sqrt(std::max(0.0, ddot_(i_n, z_dst, 1, z_dst, 1)));
+        if (zn > 1.0e-30 && std::isfinite(zn)) {
+          dscal_(i_n, 1.0 / zn, z_dst, 1);
+          z_ptrs.push_back(z_dst);
+        }
+      }
+      const size_t b_kept = z_ptrs.size();
+      if (b_kept == 0) break;
+
+      apply_batch(z_ptrs, w_blk_vecs);
+      out.total_mv += b_kept;
+      ++local_block_steps;
+      for (size_t k : active) ++out.steps[k];
+
+      W_flat.resize(n_dim * b_kept);
+      vector<double> w_orig(b_kept, 0.0);
+      for (size_t c = 0; c < b_kept; ++c) {
+        double* wcol = W_flat.data() + c * n_dim;
+        std::copy_n(w_blk_vecs[c].data(), n_dim, wcol);
+        w_orig[c] = std::sqrt(std::max(0.0, ddot_(i_n, wcol, 1, wcol, 1)));
+      }
+
+      // 2-pass BLAS-3 CGS2 orthogonalization of W_flat against V[:, 0:nv]
+      const int i_nv = static_cast<int>(nv);
+      const int i_bk = static_cast<int>(b_kept);
+      H_tmp.assign(nv * b_kept, 0.0);
+      dH_tmp.assign(nv * b_kept, 0.0);
+      dgemm_("T", "N", i_nv, i_bk, i_n, 1.0, V_mat.data(), i_n, W_flat.data(), i_n, 0.0, H_tmp.data(), i_nv);
+      dgemm_("N", "N", i_n, i_bk, i_nv, -1.0, V_mat.data(), i_n, H_tmp.data(), i_nv, 1.0, W_flat.data(), i_n);
+      dgemm_("T", "N", i_nv, i_bk, i_n, 1.0, V_mat.data(), i_n, W_flat.data(), i_n, 0.0, dH_tmp.data(), i_nv);
+      dgemm_("N", "N", i_n, i_bk, i_nv, -1.0, V_mat.data(), i_n, dH_tmp.data(), i_nv, 1.0, W_flat.data(), i_n);
+      for (size_t c = 0; c < b_kept; ++c) {
+        double* hdst = H_mat.data() + (nz + c) * ldH;
+        const double* h1 = H_tmp.data() + c * nv;
+        const double* h2 = dH_tmp.data() + c * nv;
+        for (size_t i = 0; i < nv; ++i) hdst[i] = h1[i] + h2[i];
+      }
+
+      // In-block 2-pass CGS2 QR with rank-revealing deflation
+      size_t r_new = 0;
+      vector<double> c_in(b_kept, 0.0);
+      for (size_t c = 0; c < b_kept; ++c) {
+        double* wcol = W_flat.data() + c * n_dim;
+        double* hdst = H_mat.data() + (nz + c) * ldH + nv;
+        if (r_new > 0) {
+          const int i_rn = static_cast<int>(r_new);
+          const double* V_new = V_mat.data() + nv * n_dim;
+          for (int pass = 0; pass < 2; ++pass) {
+            dgemv_("T", i_n, i_rn, 1.0, V_new, i_n, wcol, 1, 0.0, c_in.data(), 1);
+            dgemv_("N", i_n, i_rn, -1.0, V_new, i_n, c_in.data(), 1, 1.0, wcol, 1);
+            for (size_t i = 0; i < r_new; ++i) hdst[i] += c_in[i];
+          }
+        }
+        const double hn = std::sqrt(std::max(0.0, ddot_(i_n, wcol, 1, wcol, 1)));
+        if (hn > 1.0e-13 * std::max(1.0, w_orig[c]) && std::isfinite(hn)) {
+          double* vdst = V_mat.data() + (nv + r_new) * n_dim;
+          std::copy_n(wcol, n_dim, vdst);
+          dscal_(i_n, 1.0 / hn, vdst, 1);
+          hdst[r_new] = hn;
+          ++r_new;
+        }
+      }
+
+      v_start = v_end;
+      nv += r_new;
+      v_end = nv;
+      nz += b_kept;
+
+      // Exact small least-squares solve min_Y ||G_small - H_small Y||_F
+      H_small.assign(nv * nz, 0.0);
+      for (size_t c = 0; c < nz; ++c)
+        std::copy_n(H_mat.data() + c * ldH, nv, H_small.data() + c * nv);
+      G_small.assign(nv * p0, 0.0);
+      for (size_t l = 0; l < p0; ++l)
+        std::copy_n(G_init.data() + l * p0, r0, G_small.data() + l * nv);
+
+      solve_block_lsq(static_cast<int>(nv), static_cast<int>(nz), i_p0,
+                      H_small.data(), static_cast<int>(nv),
+                      G_small.data(), static_cast<int>(nv),
+                      Y_small, Q_res);
+      have_lsq = true;
+
+      size_t n_conv = 0;
+      double max_unconv_ratio = 0.0;
+      const int i_nv_now = static_cast<int>(nv);
+      for (size_t l = 0; l < p0; ++l) {
+        const size_t k = active[l];
+        const double* ql = Q_res.data() + l * nv;
+        const double q_nrm = std::sqrt(std::max(0.0, ddot_(i_nv_now, ql, 1, ql, 1)));
+        inner_rms[l] = c_bound * q_nrm;
+        if (r_new == 0 || inner_rms[l] < 2.5 * tols[k]) {
+          dgemv_("N", i_n, i_nv_now, 1.0, V_mat.data(), i_n, ql, 1, 0.0, r_est.data(), 1);
+          double eo = 0.0, ec = 0.0;
+          inner_rms[l] = measure_flat(r_est.data(), eo, ec);
+        }
+        if (inner_rms[l] < 0.85 * tols[k]) {
+          ++n_conv;
+        } else {
+          max_unconv_ratio = std::max(max_unconv_ratio, inner_rms[l] / std::max(1.0e-30, tols[k]));
+        }
+      }
+      if (r_new == 0 || n_conv == p0) break;
+      if (n_conv > 0 && n_conv < p0 && local_block_steps >= 4 && max_unconv_ratio > 50.0) break;
+    }
+
+    if (!have_lsq || nz == 0) break;
+
+    // Reconstruct delta_X = Z_mat(:, 0:nz) * Y_small in one BLAS-3 DGEMM
+    vector<double> dX(n_dim * p0, 0.0);
+    dgemm_("N", "N", i_n, i_p0, static_cast<int>(nz), 1.0, Z_mat.data(), i_n,
+           Y_small.data(), static_cast<int>(nz), 0.0, dX.data(), i_n);
+
+    vector<const double*> sol_ptrs_active(p0, nullptr);
+    for (size_t l = 0; l < p0; ++l) {
+      const size_t k = active[l];
+      daxpy_(i_n, 1.0, dX.data() + l * n_dim, 1, out.sol_flat[k].data(), 1);
+      clean_sol(out.sol_flat[k].data());
+      sol_ptrs_active[l] = out.sol_flat[k].data();
+    }
+
+    // Exact batched FP64 residual audit
+    const auto aud_t0 = Clock::now();
+    apply_batch(sol_ptrs_active, img_active_vecs);
+    const double aud_dt = chrono::duration<double>(Clock::now() - aud_t0).count();
+    const double aud_share = aud_dt / static_cast<double>(p0);
+
+    vector<size_t> still_active;
+    for (size_t l = 0; l < p0; ++l) {
+      const size_t k = active[l];
+      out.audit_seconds[k] += aud_share;
+      out.exact_img_flat[k] = std::move(img_active_vecs[l]);
+      audited[k] = true;
+      for (size_t idx = 0; idx < n_dim; ++idx)
+        defects[k][idx] = out.exact_img_flat[k][idx] + sources_flat[k][idx];
+      cur_rms[k] = measure_flat(defects[k].data(), out.orb_rms[k], out.ci_rms[k]);
+      if (log_native_cycles && mpi__->rank() == 0) {
+        std::printf("Z_NATIVE_CYCLE target=%zu cycle=%d inner_steps=%d start_rms=%.16e inner_rms=%.16e true_orbital=%.16e true_ci=%.16e\n",
+                    k, out.cycles[k], local_block_steps, start_rms[l], inner_rms[l], out.orb_rms[k], out.ci_rms[k]);
+        std::fflush(stdout);
+      }
+      if (cur_rms[k] < tols[k]) {
+        out.converged[k] = true;
+      } else {
+        still_active.push_back(k);
+      }
+    }
+    active.swap(still_active);
+  }
+
+  // Independently audit any warm-started target that entered pre-converged
+  vector<size_t> need_aud;
+  vector<const double*> aud_ptrs;
+  for (size_t k = 0; k < K; ++k) {
+    if (!audited[k]) {
+      need_aud.push_back(k);
+      aud_ptrs.push_back(out.sol_flat[k].data());
+    }
+  }
+  if (!need_aud.empty()) {
+    const auto aud_t0 = Clock::now();
+    apply_batch(aud_ptrs, img_active_vecs);
+    const double aud_share = chrono::duration<double>(Clock::now() - aud_t0).count() / static_cast<double>(need_aud.size());
+    for (size_t l = 0; l < need_aud.size(); ++l) {
+      const size_t k = need_aud[l];
+      out.audit_seconds[k] += aud_share;
+      out.exact_img_flat[k] = std::move(img_active_vecs[l]);
+      for (size_t idx = 0; idx < n_dim; ++idx)
+        defects[k][idx] = out.exact_img_flat[k][idx] + sources_flat[k][idx];
+      cur_rms[k] = measure_flat(defects[k].data(), out.orb_rms[k], out.ci_rms[k]);
+      out.converged[k] = (cur_rms[k] < tols[k]);
+    }
+  }
+
+  return out;
+}
+
 struct NativeZRefCache {
   shared_ptr<const csf_rdm4::Table> table;
   shared_ptr<const csf_sigma::Operator> op;
@@ -1430,6 +1874,13 @@ struct bagel::ZOrbitalWork {
   vector<double> amat_tmp_cn;
   vector<double> halfd_work;
 
+  // Reusable batch scratch buffers (sized on demand by complete_orbital_sigma_batch)
+  vector<double> P_slab_batch;
+  vector<double> fullz_buf_batch;
+  vector<double> fz_aa_batch;
+  vector<double> fz_tr_batch;
+  vector<double> fz_ca_batch;
+
   void prepare(const ZOrbitalCache& zc) {
     if (!zc.ready) return;
     P_slab.resize(zc.naux * zc.tmp01_bm * zc.nocca);
@@ -1566,6 +2017,348 @@ class bagel::NativeZAction {
   bool fused_pending_ = false;
   const size_t tile_ = csf_sigma_tile();
 
+  struct LaneMeta {
+    int b;
+    int s;
+    LaneMeta() : b(0), s(0) {}
+    LaneMeta(int bb, int ss) : b(bb), s(ss) {}
+  };
+  vector<size_t> pair_p_;
+  vector<size_t> pair_q_;
+  vector<double> c_pack_scratch_;
+  vector<vector<double>> fused_w_batches_;
+  vector<vector<double>> fused_sig_batches_;
+  vector<vector<LaneMeta>> fused_meta_batches_;
+  bool fused_batch_pending_ = false;
+  bool force_unfused_ = false;
+
+  template <int L>
+  void trial_lane_impl_(const vector<const Matrix*>& zs, const LaneMeta* meta,
+                        const MOFile* h, vector<double>& gram_all_targets,
+                        double* w_batch, double* sig_pack) {
+    const auto& exc_csr = table_->excitations();
+    const uint64_t* exc_off = exc_csr.offsets.data();
+    const uint32_t* exc_col = exc_csr.columns.data();
+    const double* exc_val = exc_csr.values.data();
+    const size_t n_u = static_cast<size_t>(n_);
+    const size_t rows_u = static_cast<size_t>(rows_);
+    const size_t p_u = n_u * n_u;
+    const size_t q_u = n_u * (n_u + 1) / 2;
+    const size_t gsz = p_u * (q_u + 1);
+    const size_t B = zs.size();
+    const int p_i = static_cast<int>(p_u);
+    const int q_i = static_cast<int>(q_u);
+    const int rows_i = rows_;
+    const double* h1_ptr = h ? h->mo1e_ptr() : nullptr;
+    const double* h2_ptr = h ? h->mo2e_ptr() : nullptr;
+
+    c_pack_scratch_.resize(rows_u * static_cast<size_t>(L));
+    double* c_pack = c_pack_scratch_.data();
+    const double* z_cols[L];
+    for (int l = 0; l < L; ++l)
+      z_cols[l] = zs[static_cast<size_t>(meta[l].b)]->element_ptr(0, meta[l].s);
+
+    const int wt = std::max(1, ::bagel::thread_budget::worker_threads());
+    bool in_par = false;
+#ifdef _OPENMP
+    in_par = (omp_in_parallel() != 0);
+#endif
+    const bool do_omp = (wt > 1) && !in_par && (rows_u * q_u * static_cast<size_t>(L) >= 8192);
+    const size_t nth_eff = do_omp ? static_cast<size_t>(wt) : 1;
+
+    const size_t per_row_bytes =
+        (static_cast<size_t>(L) * p_u + (h ? 2 * static_cast<size_t>(L) * q_u : 0)) * sizeof(double);
+    const size_t tile_cap = (256ULL * 1024ULL) / std::max<size_t>(1, per_row_bytes);
+    const size_t target_tiles = std::max<size_t>(1, nth_eff * 4);
+    const size_t balance_r = std::max<size_t>(16, (rows_u + target_tiles - 1) / target_tiles);
+    const size_t tile_r = std::max<size_t>(
+        16, std::min<size_t>(std::min<size_t>(balance_r, std::max<size_t>(16, tile_cap)), 128));
+    const size_t n_tiles = (rows_u + tile_r - 1) / tile_r;
+
+    vector<double> gram_threads(nth_eff * B * gsz, 0.0);
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
+
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(wt) if (do_omp)
+#endif
+    {
+      LocalMKLGuard mkl_guard(true);
+#ifdef _OPENMP
+      const size_t tid = do_omp ? static_cast<size_t>(omp_get_thread_num()) : 0;
+#else
+      const size_t tid = 0;
+#endif
+      double* gram_tid = gram_threads.data() + tid * B * gsz;
+      vector<double> ord_tile, b_tile, w_tile;
+      exc.run([&]() {
+        ord_tile.resize(static_cast<size_t>(L) * tile_r * p_u);
+        if (h) {
+          b_tile.resize(tile_r * static_cast<size_t>(L) * q_u);
+          w_tile.resize(tile_r * static_cast<size_t>(L) * q_u);
+        }
+      });
+
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t r = 0; r < rows_u; ++r) {
+        double* cp = c_pack + r * static_cast<size_t>(L);
+        for (int l = 0; l < L; ++l) cp[l] = z_cols[l][r];
+      }
+
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t tidx = 0; tidx < n_tiles; ++tidx) {
+        if (exc.has_exception() || ord_tile.empty()) continue;
+        const size_t r0 = tidx * tile_r;
+        const size_t r1 = std::min<size_t>(r0 + tile_r, rows_u);
+        const size_t len = r1 - r0;
+        const int len_i = static_cast<int>(len);
+        const size_t m_len = len * static_cast<size_t>(L);
+        if (h) std::fill_n(sig_pack + r0 * static_cast<size_t>(L), m_len, 0.0);
+
+        for (size_t a = 0; a < q_u; ++a) {
+          const size_t po = pair_p_[a];
+          const size_t qo = pair_q_[a];
+          const size_t pq = po + n_u * qo;
+          const size_t base_pq = pq * rows_u;
+          const double h1a = h ? h1_ptr[a] : 0.0;
+          double* ba = h ? (b_tile.data() + a * m_len) : nullptr;
+          if (po == qo) {
+            for (size_t dr = 0; dr < len; ++dr) {
+              double acc[L];
+              for (int l = 0; l < L; ++l) acc[l] = 0.0;
+              const uint64_t k0 = exc_off[base_pq + r0 + dr];
+              const uint64_t k1 = exc_off[base_pq + r0 + dr + 1];
+              for (uint64_t k = k0; k < k1; ++k) {
+                const double v = exc_val[k];
+                const double* cp = c_pack + static_cast<size_t>(exc_col[k]) * static_cast<size_t>(L);
+                for (int l = 0; l < L; ++l) acc[l] += v * cp[l];
+              }
+              for (int l = 0; l < L; ++l)
+                ord_tile[(static_cast<size_t>(l) * p_u + pq) * len + dr] = acc[l];
+              if (h) {
+                double* bd = ba + dr * static_cast<size_t>(L);
+                double* sp = sig_pack + (r0 + dr) * static_cast<size_t>(L);
+                for (int l = 0; l < L; ++l) {
+                  bd[l] = acc[l];
+                  sp[l] += h1a * acc[l];
+                }
+              }
+            }
+          } else {
+            const size_t qp = qo + n_u * po;
+            const size_t base_qp = qp * rows_u;
+            for (size_t dr = 0; dr < len; ++dr) {
+              double acc1[L], acc2[L];
+              for (int l = 0; l < L; ++l) { acc1[l] = 0.0; acc2[l] = 0.0; }
+              const uint64_t k0 = exc_off[base_pq + r0 + dr];
+              const uint64_t k1 = exc_off[base_pq + r0 + dr + 1];
+              for (uint64_t k = k0; k < k1; ++k) {
+                const double v = exc_val[k];
+                const double* cp = c_pack + static_cast<size_t>(exc_col[k]) * static_cast<size_t>(L);
+                for (int l = 0; l < L; ++l) acc1[l] += v * cp[l];
+              }
+              const uint64_t m0 = exc_off[base_qp + r0 + dr];
+              const uint64_t m1 = exc_off[base_qp + r0 + dr + 1];
+              for (uint64_t k = m0; k < m1; ++k) {
+                const double v = exc_val[k];
+                const double* cp = c_pack + static_cast<size_t>(exc_col[k]) * static_cast<size_t>(L);
+                for (int l = 0; l < L; ++l) acc2[l] += v * cp[l];
+              }
+              for (int l = 0; l < L; ++l) {
+                ord_tile[(static_cast<size_t>(l) * p_u + pq) * len + dr] = acc1[l];
+                ord_tile[(static_cast<size_t>(l) * p_u + qp) * len + dr] = acc2[l];
+              }
+              if (h) {
+                double* bd = ba + dr * static_cast<size_t>(L);
+                double* sp = sig_pack + (r0 + dr) * static_cast<size_t>(L);
+                for (int l = 0; l < L; ++l) {
+                  const double sv = acc1[l] + acc2[l];
+                  bd[l] = sv;
+                  sp[l] += h1a * sv;
+                }
+              }
+            }
+          }
+        }
+
+        for (int l = 0; l < L; ++l) {
+          const size_t b = static_cast<size_t>(meta[l].b);
+          const size_t s = static_cast<size_t>(meta[l].s);
+          const double w = weights_[s];
+          const double* ord_l = ord_tile.data() + static_cast<size_t>(l) * p_u * len;
+          double* g_dst = gram_tid + b * gsz;
+          dgemm_("T", "N", p_i, q_i, len_i, w, ord_l, len_i,
+                 ref_cache_->pairs[s].data() + r0, rows_i, 1.0, g_dst, p_i);
+          dgemv_("T", len_i, p_i, w, ord_l, len_i,
+                 ref_cache_->reference[s].data() + r0, 1, 1.0, g_dst + p_u * q_u, 1);
+        }
+
+        if (h) {
+          const int m_i = static_cast<int>(m_len);
+          dgemm_("N", "N", m_i, q_i, q_i, 0.5, b_tile.data(), m_i, h2_ptr, q_i, 0.0, w_tile.data(), m_i);
+          const size_t rl = rows_u * static_cast<size_t>(L);
+          for (size_t a = 0; a < q_u; ++a)
+            std::copy_n(w_tile.data() + a * m_len, m_len, w_batch + a * rl + r0 * static_cast<size_t>(L));
+        }
+      }
+    }
+    exc.rethrow_if_any();
+
+    for (size_t tid = 0; tid < nth_eff; ++tid)
+      blas::ax_plus_y_n(1.0, gram_threads.data() + tid * B * gsz, B * gsz, gram_all_targets.data());
+  }
+
+  template <int L>
+  void finish_ci_lane_impl_(const vector<const Matrix*>& zs, const vector<const MOFile*>& htildes,
+                            const LaneMeta* meta, const vector<double>& state_energies,
+                            const double core_energy, const double lambda,
+                            double* w_batch, double* sig_pack,
+                            vector<shared_ptr<Matrix>>& sigmas) {
+    const auto& exc_csr = table_->excitations();
+    const uint64_t* exc_off = exc_csr.offsets.data();
+    const uint32_t* exc_col = exc_csr.columns.data();
+    const double* exc_val = exc_csr.values.data();
+    const size_t n_u = static_cast<size_t>(n_);
+    const size_t rows_u = static_cast<size_t>(rows_);
+    const size_t q_u = n_u * (n_u + 1) / 2;
+    const size_t rl = rows_u * static_cast<size_t>(L);
+    const int q_i = static_cast<int>(q_u);
+    const int rows_i = rows_;
+    const double inv_lam2 = 1.0 / (lambda * lambda);
+
+    const double* h1_ptrs[L];
+    const double* h2_ptrs[L];
+    const double* z_cols[L];
+    double* sig_cols[L];
+    double e_shifts[L];
+    for (int l = 0; l < L; ++l) {
+      const size_t b = static_cast<size_t>(meta[l].b);
+      const size_t s = static_cast<size_t>(meta[l].s);
+      h1_ptrs[l] = htildes[b]->mo1e_ptr();
+      h2_ptrs[l] = htildes[b]->mo2e_ptr();
+      z_cols[l] = zs[b]->element_ptr(0, static_cast<int>(s));
+      sig_cols[l] = sigmas[b]->element_ptr(0, static_cast<int>(s));
+      e_shifts[l] = core_energy - state_energies[s];
+    }
+
+    const int wt = std::max(1, ::bagel::thread_budget::worker_threads());
+    bool in_par = false;
+#ifdef _OPENMP
+    in_par = (omp_in_parallel() != 0);
+#endif
+    const bool do_omp = (wt > 1) && !in_par && (rows_u * q_u * static_cast<size_t>(L) >= 8192);
+    const size_t nth_eff = do_omp ? static_cast<size_t>(wt) : 1;
+    const size_t target_tiles = std::max<size_t>(1, nth_eff * 4);
+    const size_t balance_r = std::max<size_t>(16, (rows_u + target_tiles - 1) / target_tiles);
+    const size_t tile_r = std::max<size_t>(16, std::min<size_t>(balance_r, std::max<size_t>(16, tile_)));
+    const size_t n_tiles = (rows_u + tile_r - 1) / tile_r;
+
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
+
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(wt) if (do_omp)
+#endif
+    {
+      LocalMKLGuard mkl_guard(true);
+      vector<double> w_tmp, s_tmp;
+      exc.run([&]() {
+        w_tmp.resize(tile_r * q_u);
+        s_tmp.resize(tile_r);
+      });
+
+      // Phase 1: add 0.5*lambda*B_C*V_tilde into w_batch and lambda*B_C*h_tilde + (E_core - E_s)*Z into sig_pack
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t tidx = 0; tidx < n_tiles; ++tidx) {
+        if (exc.has_exception() || w_tmp.empty()) continue;
+        const size_t r0 = tidx * tile_r;
+        const size_t r1 = std::min<size_t>(r0 + tile_r, rows_u);
+        const size_t len = r1 - r0;
+        const int len_i = static_cast<int>(len);
+        for (int l = 0; l < L; ++l) {
+          const size_t s = static_cast<size_t>(meta[l].s);
+          const double* bc_ptr = ref_cache_->pairs[s].data() + r0;
+          dgemm_("N", "N", len_i, q_i, q_i, 0.5 * lambda, bc_ptr, rows_i,
+                 h2_ptrs[l], q_i, 0.0, w_tmp.data(), len_i);
+          dgemv_("N", len_i, q_i, lambda, bc_ptr, rows_i,
+                 h1_ptrs[l], 1, 0.0, s_tmp.data(), 1);
+          const double es = e_shifts[l];
+          const double* zc = z_cols[l] + r0;
+          for (size_t dr = 0; dr < len; ++dr)
+            sig_pack[(r0 + dr) * static_cast<size_t>(L) + static_cast<size_t>(l)] += s_tmp[dr] + es * zc[dr];
+          for (size_t a = 0; a < q_u; ++a) {
+            const double* src = w_tmp.data() + a * len;
+            double* dst = w_batch + a * rl + r0 * static_cast<size_t>(L) + static_cast<size_t>(l);
+            for (size_t dr = 0; dr < len; ++dr)
+              dst[dr * static_cast<size_t>(L)] += src[dr];
+          }
+        }
+      }
+
+      // Phase 2: ascending-pair L-lane SIMD CSR reduction + unpack & scale
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t tidx = 0; tidx < n_tiles; ++tidx) {
+        if (exc.has_exception()) continue;
+        const size_t r0 = tidx * tile_r;
+        const size_t r1 = std::min<size_t>(r0 + tile_r, rows_u);
+        for (size_t a = 0; a < q_u; ++a) {
+          const size_t po = pair_p_[a];
+          const size_t qo = pair_q_[a];
+          const size_t base_pq = (po + n_u * qo) * rows_u;
+          const double* wa = w_batch + a * rl;
+          if (po == qo) {
+            for (size_t r = r0; r < r1; ++r) {
+              double* sp = sig_pack + r * static_cast<size_t>(L);
+              double acc[L];
+              for (int l = 0; l < L; ++l) acc[l] = sp[l];
+              const uint64_t k0 = exc_off[base_pq + r];
+              const uint64_t k1 = exc_off[base_pq + r + 1];
+              for (uint64_t k = k0; k < k1; ++k) {
+                const double v = exc_val[k];
+                const double* wp = wa + static_cast<size_t>(exc_col[k]) * static_cast<size_t>(L);
+                for (int l = 0; l < L; ++l) acc[l] += v * wp[l];
+              }
+              for (int l = 0; l < L; ++l) sp[l] = acc[l];
+            }
+          } else {
+            const size_t base_qp = (qo + n_u * po) * rows_u;
+            for (size_t r = r0; r < r1; ++r) {
+              double* sp = sig_pack + r * static_cast<size_t>(L);
+              double acc[L];
+              for (int l = 0; l < L; ++l) acc[l] = sp[l];
+              const uint64_t k0 = exc_off[base_pq + r];
+              const uint64_t k1 = exc_off[base_pq + r + 1];
+              for (uint64_t k = k0; k < k1; ++k) {
+                const double v = exc_val[k];
+                const double* wp = wa + static_cast<size_t>(exc_col[k]) * static_cast<size_t>(L);
+                for (int l = 0; l < L; ++l) acc[l] += v * wp[l];
+              }
+              const uint64_t m0 = exc_off[base_qp + r];
+              const uint64_t m1 = exc_off[base_qp + r + 1];
+              for (uint64_t k = m0; k < m1; ++k) {
+                const double v = exc_val[k];
+                const double* wp = wa + static_cast<size_t>(exc_col[k]) * static_cast<size_t>(L);
+                for (int l = 0; l < L; ++l) acc[l] += v * wp[l];
+              }
+              for (int l = 0; l < L; ++l) sp[l] = acc[l];
+            }
+          }
+        }
+        for (size_t r = r0; r < r1; ++r) {
+          const double* sp = sig_pack + r * static_cast<size_t>(L);
+          for (int l = 0; l < L; ++l) sig_cols[l][r] = inv_lam2 * sp[l];
+        }
+      }
+    }
+    exc.rethrow_if_any();
+  }
+
   void check_shape(const Matrix& ci) const {
     if (ci.ndim()!=rows_ || ci.mdim()!=states_)
       throw invalid_argument("native CSF response matrix has incompatible dimensions");
@@ -1619,7 +2412,19 @@ public:
     if (!ref_cache_ || !ref_cache_->refs || !states_ || static_cast<int>(ref_cache_->reference.size()) != states_)
       throw invalid_argument("missing native CSF reference");
     check_shape(*ref_cache_->refs);
+    const size_t n_u = static_cast<size_t>(n_);
+    const size_t q_u = n_u * (n_u + 1) / 2;
+    pair_p_.resize(q_u);
+    pair_q_.resize(q_u);
+    size_t idx = 0;
+    for (size_t q = 0; q < n_u; ++q)
+      for (size_t p = 0; p <= q; ++p, ++idx) {
+        pair_p_[idx] = p;
+        pair_q_[idx] = q;
+      }
   }
+
+  void set_force_unfused(const bool v) { force_unfused_ = v; }
 
   // Sum g_ij E_ij|C_s> directly in CSFs before applying the CI/orbital scaling.
   void add_frozen_core(Matrix& source,const Matrix& gzcore,int nclosed) {
@@ -1743,6 +2548,18 @@ public:
   // pass executes per iteration instead of two (exact 50% reduction in sig_red).
   tuple<shared_ptr<RDM<1>>,shared_ptr<RDM<2>>> trial(const Matrix& z, const MOFile* h, shared_ptr<Matrix>& sigma) {
     check_shape(z);
+    const size_t q_u = static_cast<size_t>(n_) * static_cast<size_t>(n_ + 1) / 2;
+    const size_t total_work_bytes = static_cast<size_t>(states_) * static_cast<size_t>(rows_) * q_u * sizeof(double);
+    if (!force_unfused_ && states_ >= 2 && rows_ > 0 && q_u > 0 &&
+        (!h || total_work_bytes <= 384ULL * 1024ULL * 1024ULL)) {
+      vector<const Matrix*> zs(1, &z);
+      vector<shared_ptr<RDM<1>>> ones;
+      vector<shared_ptr<RDM<2>>> twos;
+      vector<shared_ptr<Matrix>> sigs;
+      trial_batch(zs, h, ones, twos, sigs);
+      if (h) sigma = sigs[0];
+      return make_tuple(ones[0], twos[0]);
+    }
     const int p=n_*n_, q=n_*(n_+1)/2;
     if (h && (h->hz() || h->sizeij() != static_cast<int>(op_->pairs())))
       throw invalid_argument("incompatible CSF sigma pairs or integral layout");
@@ -1752,9 +2569,9 @@ public:
     const bool prof = zprof().enabled;
     const size_t rp_bytes = static_cast<size_t>(rows_) * static_cast<size_t>(p) * sizeof(double);
     const size_t rq_bytes = static_cast<size_t>(rows_) * static_cast<size_t>(q) * sizeof(double);
-    const size_t total_work_bytes = static_cast<size_t>(states_) * rq_bytes;
-    const bool use_fused = (h != nullptr) && (total_work_bytes <= 192ULL * 1024ULL * 1024ULL);
+    const bool use_fused = (!force_unfused_) && (h != nullptr) && (total_work_bytes <= 192ULL * 1024ULL * 1024ULL);
     fused_pending_ = false;
+    fused_batch_pending_ = false;
     const size_t per_team_bytes = rp_bytes + (h ? (use_fused ? rq_bytes : 2ULL * rq_bytes) : 0ULL);
 
     int n_teams = 1, inner = 1;
@@ -1901,6 +2718,13 @@ public:
   // Finish (lambda * Htilde[kappa] C + (H-E_s) Z_s) / lambda^2.
   void finish_ci(const Matrix& z, const MOFile& htilde, const FCI& fci, double core_energy,
                  double lambda, Matrix& sigma) {
+    if (fused_batch_pending_) {
+      vector<const Matrix*> zs(1, &z);
+      vector<const MOFile*> hs(1, &htilde);
+      vector<shared_ptr<Matrix>> sigs(1, shared_ptr<Matrix>(&sigma, [](Matrix*){}));
+      finish_ci_batch(zs, hs, fci, core_energy, lambda, sigs);
+      return;
+    }
     const bool do_fused = fused_pending_;
     fused_pending_ = false;
     if (htilde.hz() || htilde.sizeij() != static_cast<int>(op_->pairs()))
@@ -2013,6 +2837,141 @@ public:
       }
     }
     sigma.scale(1.0/(lambda*lambda));
+  }
+
+  // Multi-RHS L-lane SIMD (L=1..8) fused trial + finish_ci streaming the excitation CSR ONCE per <= 8 roots.
+  void trial_batch(const vector<const Matrix*>& zs, const MOFile* h,
+                   vector<shared_ptr<RDM<1>>>& ones, vector<shared_ptr<RDM<2>>>& twos,
+                   vector<shared_ptr<Matrix>>& sigmas) {
+    const size_t B = zs.size();
+    ones.resize(B);
+    twos.resize(B);
+    sigmas.clear();
+    if (h) sigmas.resize(B);
+    fused_batch_pending_ = false;
+    fused_pending_ = false;
+    if (B == 0) return;
+    for (size_t b = 0; b < B; ++b) check_shape(*zs[b]);
+    if (h && (h->hz() || h->sizeij() != static_cast<int>(op_->pairs())))
+      throw invalid_argument("incompatible CSF sigma pairs or integral layout");
+
+    const size_t p_u = static_cast<size_t>(n_) * static_cast<size_t>(n_);
+    const size_t q_u = static_cast<size_t>(n_) * static_cast<size_t>(n_ + 1) / 2;
+    const size_t total_roots = B * static_cast<size_t>(states_);
+    const size_t total_work_bytes = total_roots * static_cast<size_t>(rows_) * q_u * sizeof(double);
+    if (force_unfused_ || rows_ == 0 || q_u == 0 || (h && total_work_bytes > 384ULL * 1024ULL * 1024ULL)) {
+      // Unfused memory-safe fallback per target
+      const bool prev_force = force_unfused_;
+      force_unfused_ = true;
+      for (size_t b = 0; b < B; ++b) {
+        shared_ptr<Matrix> sig_b;
+        tie(ones[b], twos[b]) = trial(*zs[b], h, sig_b);
+        if (h) sigmas[b] = sig_b;
+      }
+      force_unfused_ = prev_force;
+      return;
+    }
+
+    const bool prof = zprof().enabled;
+    const double t0 = prof ? znow() : 0.0;
+    const size_t gsz = p_u * (q_u + 1);
+    vector<double> gram_all(B * gsz, 0.0);
+
+    // Group roots state-first so distinct targets sharing state s sit in the same L-lane batch
+    vector<LaneMeta> all_meta;
+    all_meta.reserve(total_roots);
+    for (int s = 0; s < states_; ++s)
+      for (size_t b = 0; b < B; ++b)
+        all_meta.push_back(LaneMeta(static_cast<int>(b), s));
+
+    const size_t n_batches = (total_roots + 7) / 8;
+    fused_meta_batches_.resize(n_batches);
+    if (h) {
+      fused_w_batches_.resize(n_batches);
+      fused_sig_batches_.resize(n_batches);
+      for (size_t b = 0; b < B; ++b)
+        sigmas[b] = make_shared<Matrix>(rows_, states_, true);
+    }
+
+    size_t pos = 0;
+    for (size_t bid = 0; bid < n_batches; ++bid) {
+      const size_t rem_roots = total_roots - pos;
+      const size_t rem_batches = n_batches - bid;
+      const size_t L = (rem_roots + rem_batches - 1) / rem_batches;
+      fused_meta_batches_[bid].assign(all_meta.begin() + pos, all_meta.begin() + pos + L);
+      double* wb = nullptr;
+      double* sp = nullptr;
+      if (h) {
+        fused_w_batches_[bid].resize(q_u * static_cast<size_t>(rows_) * L);
+        fused_sig_batches_[bid].resize(static_cast<size_t>(rows_) * L);
+        wb = fused_w_batches_[bid].data();
+        sp = fused_sig_batches_[bid].data();
+      }
+      const LaneMeta* mptr = fused_meta_batches_[bid].data();
+      switch (L) {
+        case 1: trial_lane_impl_<1>(zs, mptr, h, gram_all, wb, sp); break;
+        case 2: trial_lane_impl_<2>(zs, mptr, h, gram_all, wb, sp); break;
+        case 3: trial_lane_impl_<3>(zs, mptr, h, gram_all, wb, sp); break;
+        case 4: trial_lane_impl_<4>(zs, mptr, h, gram_all, wb, sp); break;
+        case 5: trial_lane_impl_<5>(zs, mptr, h, gram_all, wb, sp); break;
+        case 6: trial_lane_impl_<6>(zs, mptr, h, gram_all, wb, sp); break;
+        case 7: trial_lane_impl_<7>(zs, mptr, h, gram_all, wb, sp); break;
+        case 8: trial_lane_impl_<8>(zs, mptr, h, gram_all, wb, sp); break;
+        default: throw logic_error("NativeZAction multi-lane batch width out of range");
+      }
+      pos += L;
+    }
+
+    for (size_t b = 0; b < B; ++b) {
+      Matrix gram_b(static_cast<int>(p_u), static_cast<int>(q_u + 1), true);
+      std::copy_n(gram_all.data() + b * gsz, gsz, gram_b.data());
+      tie(ones[b], twos[b]) = response_rdms(gram_b, n_, true);
+    }
+    if (h) fused_batch_pending_ = true;
+    if (prof) zprof().trial_first += znow() - t0;
+  }
+
+  void finish_ci_batch(const vector<const Matrix*>& zs, const vector<const MOFile*>& htildes,
+                       const FCI& fci, const double core_energy, const double lambda,
+                       vector<shared_ptr<Matrix>>& sigmas) {
+    const size_t B = zs.size();
+    if (B == 0) return;
+    const bool do_batch_fused = fused_batch_pending_;
+    fused_batch_pending_ = false;
+    if (!do_batch_fused) {
+      for (size_t b = 0; b < B; ++b)
+        finish_ci(*zs[b], *htildes[b], fci, core_energy, lambda, *sigmas[b]);
+      return;
+    }
+    for (size_t b = 0; b < B; ++b) {
+      if (htildes[b]->hz() || htildes[b]->sizeij() != static_cast<int>(op_->pairs()))
+        throw invalid_argument("incompatible CSF sigma pairs or integral layout");
+    }
+
+    const bool prof = zprof().enabled;
+    const double t0 = prof ? znow() : 0.0;
+    vector<double> state_energies(static_cast<size_t>(states_), 0.0);
+    for (int s = 0; s < states_; ++s) state_energies[static_cast<size_t>(s)] = fci.energy(s);
+
+    const size_t n_batches = fused_meta_batches_.size();
+    for (size_t bid = 0; bid < n_batches; ++bid) {
+      const size_t L = fused_meta_batches_[bid].size();
+      const LaneMeta* mptr = fused_meta_batches_[bid].data();
+      double* wb = fused_w_batches_[bid].data();
+      double* sp = fused_sig_batches_[bid].data();
+      switch (L) {
+        case 1: finish_ci_lane_impl_<1>(zs, htildes, mptr, state_energies, core_energy, lambda, wb, sp, sigmas); break;
+        case 2: finish_ci_lane_impl_<2>(zs, htildes, mptr, state_energies, core_energy, lambda, wb, sp, sigmas); break;
+        case 3: finish_ci_lane_impl_<3>(zs, htildes, mptr, state_energies, core_energy, lambda, wb, sp, sigmas); break;
+        case 4: finish_ci_lane_impl_<4>(zs, htildes, mptr, state_energies, core_energy, lambda, wb, sp, sigmas); break;
+        case 5: finish_ci_lane_impl_<5>(zs, htildes, mptr, state_energies, core_energy, lambda, wb, sp, sigmas); break;
+        case 6: finish_ci_lane_impl_<6>(zs, htildes, mptr, state_energies, core_energy, lambda, wb, sp, sigmas); break;
+        case 7: finish_ci_lane_impl_<7>(zs, htildes, mptr, state_energies, core_energy, lambda, wb, sp, sigmas); break;
+        case 8: finish_ci_lane_impl_<8>(zs, htildes, mptr, state_energies, core_energy, lambda, wb, sp, sigmas); break;
+        default: throw logic_error("NativeZAction finish_ci multi-lane batch width out of range");
+      }
+    }
+    if (prof) zprof().fin_reduce += znow() - t0;
   }
 };
 
@@ -2189,6 +3148,77 @@ tuple<shared_ptr<RDM<1>>,shared_ptr<RDM<2>>> ZResponseDensity::compute_impl(
   if (mpi__->size() > 1) mpi__->allreduce(gram.data(), gram.size());
 
   return response_rdms(gram,n,false);
+}
+
+void ZResponseDensity::compute_batch(
+    const vector<const Dvec*>& trials,
+    const KnowlesHandy* kh, shared_ptr<const MOFile> jop,
+    vector<shared_ptr<Dvec>>* sigmas,
+    vector<shared_ptr<RDM<1>>>& ones,
+    vector<shared_ptr<RDM<2>>>& twos,
+    ZTrialProfile* profile) const {
+  const size_t B = trials.size();
+  ones.resize(B);
+  twos.resize(B);
+  if (B == 0) return;
+  for (size_t b = 0; b < B; ++b) {
+    if (!trials[b] || trials[b]->ij() != reference_->ij() ||
+        trials[b]->lena() != det_->lena() || trials[b]->lenb() != det_->lenb())
+      throw invalid_argument("ZResponseDensity::compute_batch: incompatible trial CI space");
+  }
+  const int n = det_->norb(), p = n * n, q = n * (n + 1) / 2, nd = det_->size();
+  vector<Matrix> grams(B, Matrix(p, q + 1, true));
+  unique_ptr<double[]> trial_pairs, packed;
+  shared_ptr<Dvec> e;
+  const bool do_sigma = (kh != nullptr && jop && sigmas != nullptr);
+  if (do_sigma) {
+    packed.reset(new double[static_cast<size_t>(nd) * static_cast<size_t>(q)]);
+    e = make_shared<Dvec>(trials[0]->det(), q);
+    sigmas->resize(B);
+    for (size_t b = 0; b < B; ++b) {
+      (*sigmas)[b] = trials[b]->clone();
+      (*sigmas)[b]->zero();
+    }
+  }
+  const bool timed = profile && profile->timed;
+  double beta = 0.0;
+  for (size_t state = mpi__->rank(); state < weights_.size(); state += mpi__->size()) {
+    if (!trial_pairs) trial_pairs.reset(new double[static_cast<size_t>(nd) * static_cast<size_t>(p)]);
+    const double* ref_pairs_s = reference_pairs_[state]->data();
+    const double* ref_c_s = reference_->data(state)->data();
+    const double ws = weights_[state];
+    for (size_t b = 0; b < B; ++b) {
+      const auto ordered_start = ZKHContext::start(timed);
+      const double* z = trials[b]->data(state)->data();
+#ifdef _OPENMP
+      #pragma omp parallel for schedule(static) if (!omp_in_parallel() && static_cast<size_t>(nd) * static_cast<size_t>(p) >= 16384)
+#endif
+      for (int ij = 0; ij < p; ++ij) {
+        double* col = trial_pairs.get() + static_cast<size_t>(ij) * static_cast<size_t>(nd);
+        fill_n(col, nd, 0.0);
+        add_z_excitation(*det_, ij % n, ij / n, z, col);
+      }
+      if (profile) ++profile->ordered_roots;
+      if (timed) profile->ordered += ZKHContext::seconds(ordered_start);
+      dgemm_("T", "N", p, q, nd, ws, trial_pairs.get(), nd, ref_pairs_s, nd, beta, grams[b].data(), p);
+      dgemv_("T", nd, p, ws, trial_pairs.get(), nd, ref_c_s, 1, beta, grams[b].element_ptr(0, q), 1);
+      if (do_sigma) {
+        const auto project_start = ZKHContext::start(timed);
+        z_trial_plan::project(n, nd, trial_pairs.get(), packed.get());
+        if (profile) ++profile->packed_roots;
+        if (timed) profile->project += ZKHContext::seconds(project_start);
+        const auto apply_start = ZKHContext::start(timed);
+        kh->add_sigma_from_pairs(trials[b]->data(state), (*sigmas)[b]->data(state), jop,
+                                 packed.get(), e, profile ? &profile->kh : nullptr);
+        if (timed) profile->apply += ZKHContext::seconds(apply_start);
+      }
+    }
+    beta = 1.0;
+  }
+  for (size_t b = 0; b < B; ++b) {
+    if (mpi__->size() > 1) mpi__->allreduce(grams[b].data(), grams[b].size());
+    tie(ones[b], twos[b]) = response_rdms(grams[b], n, false);
+  }
 }
 
 shared_ptr<CPCASSCFSharedContext> CPCASSCF::create_shared_context() {
@@ -2386,6 +3416,169 @@ shared_ptr<Matrix> CPCASSCF::compute_gzcore_occ(const shared_ptr<const Matrix>& 
 
   *g_ao_occ += *k_ao_occ;
   return make_shared<Matrix>(*coeff_ % *g_ao_occ);
+}
+
+vector<shared_ptr<Matrix>> CPCASSCF::compute_gzcore_occ_batch(
+    const vector<shared_ptr<const Matrix>>& zcores,
+    const shared_ptr<const DFHalfDist>& halfjj) const {
+  const size_t K = zcores.size();
+  const size_t nmobasis = coeff_->mdim();
+  const size_t nocca = ref_->nocc();
+  vector<shared_ptr<Matrix>> outs(K);
+  vector<size_t> active;
+  for (size_t k = 0; k < K; ++k) {
+    if (zcores[k] && nocca > 0 && zcores[k]->rms() > 0.0) {
+      active.push_back(k);
+    } else {
+      outs[k] = make_shared<Matrix>(nmobasis, nocca);
+    }
+  }
+  const size_t M = active.size();
+  if (M == 0) return outs;
+  if (M == 1) {
+    outs[active[0]] = compute_gzcore_occ(zcores[active[0]], halfjj);
+    return outs;
+  }
+
+  const size_t nbas = coeff_->ndim();
+  const size_t imax = static_cast<size_t>(numeric_limits<int>::max());
+  const bool fast_ok =
+      mpi__->size() == 1 && geom_->df() && halfj_ && halfjj &&
+      geom_->df()->block().size() == 1 && halfj_->block().size() == 1 && halfjj->block().size() == 1 &&
+      geom_->df()->data2() &&
+      geom_->df()->block(0)->b1size() == nbas && geom_->df()->block(0)->b2size() == nbas &&
+      halfj_->block(0)->b1size() == nocca && halfj_->block(0)->b2size() == nbas &&
+      halfjj->block(0)->b1size() == nocca && halfjj->block(0)->b2size() == nbas &&
+      geom_->df()->block(0)->asize() == halfj_->block(0)->asize() &&
+      geom_->df()->block(0)->asize() == halfjj->block(0)->asize() &&
+      geom_->df()->block(0)->astart() == 0 && halfj_->block(0)->astart() == 0 && halfjj->block(0)->astart() == 0 &&
+      geom_->df()->block(0)->asize() == geom_->df()->naux() &&
+      geom_->df()->data2()->ndim() == geom_->df()->naux() &&
+      geom_->df()->data2()->mdim() == geom_->df()->naux() &&
+      geom_->df()->naux() <= imax && nbas <= imax && nmobasis <= imax &&
+      M * nocca <= imax && geom_->df()->naux() <= imax / nocca && nbas <= imax / nocca;
+  if (!fast_ok) {
+    for (size_t m = 0; m < M; ++m)
+      outs[active[m]] = compute_gzcore_occ(zcores[active[m]], halfjj);
+    return outs;
+  }
+
+  const size_t asize = geom_->df()->naux();
+  vector<shared_ptr<Matrix>> dmraos(M);
+  for (size_t m = 0; m < M; ++m) {
+    dmraos[m] = make_shared<Matrix>((*coeff_ * *zcores[active[m]]) ^ *coeff_);
+    dmraos[m]->symmetrize();
+  }
+
+  const double* df_ptr = geom_->df()->block(0)->data();
+  const double* hj_ptr = halfj_->block(0)->data();
+  const double* hjj_ptr = halfjj->block(0)->data();
+  const size_t m_dim = asize * nocca;
+  const size_t col_bytes = std::max<size_t>(1, m_dim * M * sizeof(double));
+  size_t max_bs = std::max<size_t>(8, (256ULL * 1024ULL * 1024ULL) / col_bytes);
+  max_bs = std::min<size_t>(max_bs, nbas);
+  vector<double> dmrao_slab(nbas * M * max_bs);
+  vector<double> T_tile(m_dim * M * max_bs);
+
+  const size_t mat_elems = nbas * M * nocca;
+  const size_t cd_elems = asize * M;
+  int nth = std::min<int>(std::max<int>(1, static_cast<int>(resources__->max_num_threads())), static_cast<int>(nbas));
+#ifdef _OPENMP
+  if (omp_in_parallel()) nth = 1;
+#else
+  nth = 1;
+#endif
+  if (nth > 1 && (mat_elems + cd_elems) * sizeof(double) * static_cast<size_t>(nth) > 256ULL * 1024ULL * 1024ULL) {
+    nth = std::max<int>(1, static_cast<int>((256ULL * 1024ULL * 1024ULL) / std::max<size_t>(1, (mat_elems + cd_elems) * sizeof(double))));
+  }
+  vector<double> K_all(static_cast<size_t>(nth) * mat_elems, 0.0);
+  vector<double> cd_all(static_cast<size_t>(nth) * cd_elems, 0.0);
+
+  for (size_t s0 = 0; s0 < nbas; s0 += max_bs) {
+    const size_t bs = std::min<size_t>(max_bs, nbas - s0);
+    for (size_t s = 0; s < bs; ++s) {
+      for (size_t m = 0; m < M; ++m) {
+        std::copy_n(dmraos[m]->element_ptr(0, s0 + s), nbas,
+                    dmrao_slab.data() + (m + M * s) * nbas);
+      }
+    }
+    dgemm_("N", "N", static_cast<int>(m_dim), static_cast<int>(M * bs), static_cast<int>(nbas),
+           -0.5, hjj_ptr, static_cast<int>(m_dim),
+           dmrao_slab.data(), static_cast<int>(nbas),
+           0.0, T_tile.data(), static_cast<int>(m_dim));
+
+    const bool do_par = (nth > 1 && bs > 1);
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nth) if (do_par)
+#endif
+    {
+      LocalMKLGuard mkl_guard(do_par);
+#ifdef _OPENMP
+      const int tid = do_par ? omp_get_thread_num() : 0;
+#else
+      const int tid = 0;
+#endif
+      double* K_loc = K_all.data() + static_cast<size_t>(tid) * mat_elems;
+      double* cd_loc = cd_all.data() + static_cast<size_t>(tid) * cd_elems;
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t s = 0; s < bs; ++s) {
+        if (exc.has_exception()) continue;
+        exc.run([&]() {
+          const double* df_s = df_ptr + (s0 + s) * asize * nbas;
+          const double* d_s = dmrao_slab.data() + s * nbas * M;
+          const double* T_s = T_tile.data() + s * m_dim * M;
+          dgemm_("N", "N", static_cast<int>(asize), static_cast<int>(M), static_cast<int>(nbas),
+                 1.0, df_s, static_cast<int>(asize), d_s, static_cast<int>(nbas),
+                 1.0, cd_loc, static_cast<int>(asize));
+          dgemm_("T", "N", static_cast<int>(nbas), static_cast<int>(M * nocca), static_cast<int>(asize),
+                 1.0, df_s, static_cast<int>(asize), T_s, static_cast<int>(asize),
+                 1.0, K_loc, static_cast<int>(nbas));
+        });
+      }
+    }
+    exc.rethrow_if_any();
+  }
+
+  for (int t = 1; t < nth; ++t) {
+    blas::ax_plus_y_n(1.0, K_all.data() + static_cast<size_t>(t) * mat_elems, mat_elems, K_all.data());
+    blas::ax_plus_y_n(1.0, cd_all.data() + static_cast<size_t>(t) * cd_elems, cd_elems, cd_all.data());
+  }
+
+  vector<double> cd1_all(asize * M, 0.0);
+  dgemm_("N", "N", static_cast<int>(asize), static_cast<int>(M), static_cast<int>(asize),
+         1.0, geom_->df()->data2()->data(), static_cast<int>(asize),
+         cd_all.data(), static_cast<int>(asize),
+         0.0, cd1_all.data(), static_cast<int>(asize));
+
+  vector<double> J_all(nocca * nbas * M, 0.0);
+  dgemm_("T", "N", static_cast<int>(nocca * nbas), static_cast<int>(M), static_cast<int>(asize),
+         1.0, hj_ptr, static_cast<int>(asize),
+         cd1_all.data(), static_cast<int>(asize),
+         0.0, J_all.data(), static_cast<int>(nocca * nbas));
+
+  for (size_t m = 0; m < M; ++m) {
+    double* gk_m = K_all.data() + m * nbas * nocca;
+    const double* j_m = J_all.data() + m * nocca * nbas;
+    for (size_t i = 0; i < nocca; ++i)
+      for (size_t mu = 0; mu < nbas; ++mu)
+        gk_m[mu + nbas * i] += j_m[i + nocca * mu];
+  }
+
+  vector<double> gmo_all(nmobasis * M * nocca, 0.0);
+  dgemm_("T", "N", static_cast<int>(nmobasis), static_cast<int>(M * nocca), static_cast<int>(nbas),
+         1.0, coeff_->data(), static_cast<int>(nbas),
+         K_all.data(), static_cast<int>(nbas),
+         0.0, gmo_all.data(), static_cast<int>(nmobasis));
+
+  for (size_t m = 0; m < M; ++m) {
+    auto out = make_shared<Matrix>(nmobasis, nocca);
+    std::copy_n(gmo_all.data() + m * nmobasis * nocca, nmobasis * nocca, out->data());
+    outs[active[m]] = std::move(out);
+  }
+  return outs;
 }
 
 
@@ -3603,6 +4796,990 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
 }
 
 
+vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, const string& batch_mode) {
+  const size_t total_K = targets.size();
+  vector<ZBatchResult> final_outs(total_K);
+  if (total_K == 0) return final_outs;
+
+  struct ScopedGradSwap {
+    shared_ptr<const PairFile<Matrix, Dvec>>& slot;
+    shared_ptr<const PairFile<Matrix, Dvec>> prev;
+    ScopedGradSwap(shared_ptr<const PairFile<Matrix, Dvec>>& s, const shared_ptr<const PairFile<Matrix, Dvec>>& cur)
+        : slot(s), prev(s) { slot = cur; }
+    ~ScopedGradSwap() { slot = prev; }
+    ScopedGradSwap(const ScopedGradSwap&) = delete;
+    ScopedGradSwap& operator=(const ScopedGradSwap&) = delete;
+  };
+
+  auto run_seq_one = [&](const ZBatchTarget& t, const double use_thresh, const int use_maxiter,
+                         const shared_ptr<CPCASSCFSharedContext>& use_ctx) -> ZBatchResult {
+    native_csf::TargetScope nat_scope(t.native_ctx);
+    unique_ptr<::bagel::namd::ScopedTargetKey> namd_key;
+    if (!t.namd_jobtitle.empty())
+      namd_key.reset(new ::bagel::namd::ScopedTargetKey(t.namd_jobtitle, t.namd_istate, t.namd_jstate));
+    ZBatchResult r;
+    if (use_ctx.get() == shared_ctx_.get()) {
+      ScopedGradSwap gswap(grad_, t.grad);
+      tie(r.zmat, r.zvec, r.xmat, r.smallz) = solve(use_thresh, use_maxiter, t.additional_den, t.project_all);
+    } else {
+      CPCASSCF single(t.grad, civector_, halfj_, ref_, fci_native_, ncore_, imag_, coeff_, halfjj_, use_ctx);
+      tie(r.zmat, r.zvec, r.xmat, r.smallz) = single.solve(use_thresh, use_maxiter, t.additional_den, t.project_all);
+    }
+    if (t.native_ctx) {
+      r.zrdm1 = t.native_ctx->zrdm1;
+      r.zrdm2 = t.native_ctx->zrdm2;
+    }
+    return r;
+  };
+
+  const bool check_mode = (batch_mode == "check");
+  const bool want_batch = (batch_mode != "off") && (mpi__->size() == 1) && (total_K >= 2);
+  const auto& casopt_cfg = casopt::active_config();
+
+  if (!want_batch) {
+    for (size_t k = 0; k < total_K; ++k)
+      final_outs[k] = run_seq_one(targets[k], targets[k].thresh, targets[k].maxiter, shared_ctx_);
+    if (check_mode && mpi__->rank() == 0)
+      std::printf("Z_BATCH_CHECK targets=%zu skipped_single_target=1 pass=1\n", total_K);
+    return final_outs;
+  }
+
+  // Group targets into homogeneous operator buckets (is_native, project_all, native_table_ptr)
+  struct BucketKey {
+    bool is_native;
+    bool project_all;
+    const void* table_ptr;
+    BucketKey(bool n, bool p, const void* tp) : is_native(n), project_all(p), table_ptr(tp) {}
+    bool operator==(const BucketKey& o) const {
+      return is_native == o.is_native && project_all == o.project_all && table_ptr == o.table_ptr;
+    }
+  };
+  vector<BucketKey> bucket_keys;
+  vector<vector<size_t>> buckets;
+  for (size_t k = 0; k < total_K; ++k) {
+    const bool is_nat = (targets[k].native_ctx != nullptr);
+    const void* tptr = is_nat ? static_cast<const void*>(targets[k].native_ctx->table.get()) : nullptr;
+    BucketKey key(is_nat, targets[k].project_all, tptr);
+    size_t bidx = bucket_keys.size();
+    for (size_t i = 0; i < bucket_keys.size(); ++i) {
+      if (bucket_keys[i] == key) { bidx = i; break; }
+    }
+    if (bidx == bucket_keys.size()) {
+      bucket_keys.push_back(key);
+      buckets.push_back(vector<size_t>());
+    }
+    buckets[bidx].push_back(k);
+  }
+
+  // Shared reference setup (done ONCE across all buckets/targets)
+  const size_t nocca = ref_->nocc();
+  const int nmobasis = coeff_->mdim();
+  const int nclosed = ref_->nclosed();
+  const int nact = ref_->nact();
+  const int nvirt = ref_->nvirt();
+  const MatView ocoeff = coeff_->slice(0, nocca);
+
+  shared_ptr<const Determinants> detex;
+  {
+    lock_guard<mutex> lk(shared_ctx_->mu);
+    if (!shared_ctx_->detex) {
+      shared_ctx_->detex = nact ? make_shared<Determinants>(fci_->norb(), fci_->nelea(), fci_->neleb(), false, /*mute=*/true)
+                                : make_shared<Determinants>();
+    }
+    detex = shared_ctx_->detex;
+  }
+
+  shared_ptr<const DFFullDist> fullb;
+  {
+    lock_guard<mutex> lk(shared_ctx_->mu);
+    if (!shared_ctx_->fullb) {
+      if (shared_ctx_->seeded_fullb
+          && weak_same_owner(shared_ctx_->seeded_halfj_key, halfj_)
+          && weak_same_owner(shared_ctx_->seeded_coeff_key, coeff_)
+          && shared_ctx_->seeded_fullb->nocc1() == static_cast<int>(nocca)
+          && shared_ctx_->seeded_fullb->nocc2() == static_cast<int>(nocca)) {
+        shared_ctx_->fullb = shared_ctx_->seeded_fullb;
+      }
+    }
+    fullb = shared_ctx_->fullb;
+  }
+  if (!fullb) {
+    fullb = halfj_->compute_second_transform(ocoeff);
+    lock_guard<mutex> lk(shared_ctx_->mu);
+    shared_ctx_->fullb = fullb;
+  }
+  if (nact > 0 && !qvec_) {
+    shared_ptr<const Matrix> qv;
+    {
+      lock_guard<mutex> lk(shared_ctx_->mu);
+      qv = shared_ctx_->qvec;
+    }
+    if (!qv) {
+      qv = compute_qvec_fast(coeff_, halfj_, fullb, ref_->rdm2_av(), nclosed, nact);
+      if (!qv)
+        qv = make_shared<Qvec>(coeff_->mdim(), nact, coeff_, nclosed, fci_, ref_->rdm2_av());
+      lock_guard<mutex> lk(shared_ctx_->mu);
+      shared_ctx_->qvec = qv;
+    }
+    qvec_ = qv;
+  }
+
+  shared_ptr<const Matrix> orb_denom_const, cinv, rdm1_occ;
+  shared_ptr<const Dvec> ci_denom_unscaled;
+  {
+    lock_guard<mutex> lk(shared_ctx_->mu);
+    orb_denom_const = shared_ctx_->orb_denom;
+    fock_ = shared_ctx_->fock;
+    fockinact_ = shared_ctx_->fockinact;
+    cinv = shared_ctx_->cinv;
+    rdm1_occ = shared_ctx_->rdm1_occ;
+    ci_denom_unscaled = shared_ctx_->ci_denom_unscaled;
+  }
+  if (!orb_denom_const || !fock_ || !fockinact_) {
+    shared_ptr<Matrix> od, fk, fki;
+    tie(od, fk, fki) = compute_orb_denom_and_fock();
+    orb_denom_const = od;
+    fock_ = fk;
+    fockinact_ = fki;
+    lock_guard<mutex> lk(shared_ctx_->mu);
+    shared_ctx_->orb_denom = orb_denom_const;
+    shared_ctx_->fock = fock_;
+    shared_ctx_->fockinact = fockinact_;
+  }
+  if (!rdm1_occ) {
+    rdm1_occ = ref_->rdm1_mat();
+    lock_guard<mutex> lk(shared_ctx_->mu);
+    shared_ctx_->rdm1_occ = rdm1_occ;
+  }
+  if (!cinv) {
+    auto ovl = make_shared<const Overlap>(geom_);
+    cinv = make_shared<const Matrix>(*coeff_ % *ovl);
+    lock_guard<mutex> lk(shared_ctx_->mu);
+    shared_ctx_->cinv = cinv;
+  }
+
+  shared_ptr<const ZOrbitalCache> zorb_cache;
+  ZOrbitalWork zorb_work;
+  if (zcasscf_fast_orb_enabled()) {
+    {
+      lock_guard<mutex> lk(shared_ctx_->mu);
+      zorb_cache = shared_ctx_->zorb_cache;
+    }
+    if (!zorb_cache) {
+      auto built = make_shared<ZOrbitalCache>();
+      built->init(*geom_, *ref_, *coeff_, halfj_, fullb, fci_);
+      zorb_cache = built;
+      lock_guard<mutex> lk(shared_ctx_->mu);
+      shared_ctx_->zorb_cache = zorb_cache;
+      if (zorb_cache->ready && mpi__->rank() == 0)
+        cout << "    * CASOPT Z-CASSCF df_cached active (cached_fulld_J, fast_tmp01, cached_amat, active_4idx)" << endl;
+    }
+    if (zorb_cache && zorb_cache->ready)
+      zorb_work.prepare(*zorb_cache);
+  }
+  ScopedMemberZOrbCache zorb_scope(active_zorb_cache_, active_zorb_work_,
+                                   (zorb_cache && zorb_cache->ready) ? zorb_cache.get() : nullptr,
+                                   (zorb_cache && zorb_cache->ready) ? &zorb_work : nullptr);
+
+  auto max_abs_mat = [](const shared_ptr<const Matrix>& a, const shared_ptr<const Matrix>& b) -> double {
+    if (!a && !b) return 0.0;
+    if (!a || !b || a->size() != b->size()) return 1.0e99;
+    double mx = 0.0;
+    for (size_t i = 0; i < a->size(); ++i)
+      mx = std::max(mx, std::fabs(a->data()[i] - b->data()[i]));
+    return mx;
+  };
+  auto max_abs_dvec = [](const shared_ptr<const Dvec>& a, const shared_ptr<const Dvec>& b) -> double {
+    if (!a && !b) return 0.0;
+    if (!a || !b || a->ij() != b->ij()) return 1.0e99;
+    double mx = 0.0;
+    for (size_t s = 0; s < a->ij(); ++s) {
+      const auto da = a->data(s), db = b->data(s);
+      if (da->size() != db->size()) return 1.0e99;
+      for (size_t i = 0; i < da->size(); ++i)
+        mx = std::max(mx, std::fabs(da->data()[i] - db->data()[i]));
+    }
+    return mx;
+  };
+
+  for (size_t bidx = 0; bidx < buckets.size(); ++bidx) {
+    const vector<size_t>& idxs = buckets[bidx];
+    const size_t K = idxs.size();
+    const bool is_native = bucket_keys[bidx].is_native;
+    const bool project_all = bucket_keys[bidx].project_all;
+
+    const bool det_legacy_opt = !is_native && (
+        z_option("BAGEL_Z_REFINE") ||
+        (casopt_cfg.enabled && (!casopt_cfg.z_csf_table.empty() || casopt_cfg.z_preconditioner == "thc")));
+    if (K < 2 || det_legacy_opt) {
+      for (size_t k = 0; k < K; ++k) {
+        const size_t orig = idxs[k];
+        final_outs[orig] = run_seq_one(targets[orig], targets[orig].thresh, targets[orig].maxiter, shared_ctx_);
+      }
+      continue;
+    }
+
+    // Batched zcore + direct occupied-column gzcore_occ across all K targets in bucket
+    vector<shared_ptr<Matrix>> zcores(K);
+    vector<shared_ptr<const Matrix>> zcores_const(K);
+    vector<shared_ptr<Matrix>> gzcore_occs(K), fock_zcores(K), gzcore_rdm1s(K);
+    bool any_zcore = false;
+    for (size_t k = 0; k < K; ++k) {
+      const ZBatchTarget& tk = targets[idxs[k]];
+      if (ncore_ || imag_ || tk.additional_den) {
+        any_zcore = true;
+        assert(ncore_ < nclosed);
+        auto zc_mat = make_shared<Matrix>(nmobasis, nmobasis);
+        if (imag_) {
+          for (int i = 0; i != nclosed; ++i) {
+            for (int j = 0; j != nclosed; ++j) {
+              if (i == j) continue;
+              const double fdiff = fock_->element(j, j) - fock_->element(i, i);
+              zc_mat->element(j, i) = fabs(fdiff) < 1.0e-8 ? 0.0 : -0.5 * (tk.grad->first()->element(j, i) - tk.grad->first()->element(i, j)) / fdiff;
+            }
+          }
+          for (int i = static_cast<int>(nocca); i != static_cast<int>(nocca) + nvirt; ++i) {
+            for (int j = static_cast<int>(nocca); j != static_cast<int>(nocca) + nvirt; ++j) {
+              if (i == j) continue;
+              const double fdiff = fock_->element(j, j) - fock_->element(i, i);
+              zc_mat->element(j, i) = fabs(fdiff) < 1.0e-8 ? 0.0 : -0.5 * (tk.grad->first()->element(j, i) - tk.grad->first()->element(i, j)) / fdiff;
+            }
+          }
+        } else {
+          for (int i = 0; i != ncore_; ++i)
+            for (int j = ncore_; j != nclosed; ++j) {
+              zc_mat->element(j, i) = -(tk.grad->first()->element(j, i) - tk.grad->first()->element(i, j)) / (fock_->element(j, j) - fock_->element(i, i));
+              assert(abs(fock_->element(i, j)) < 1.0e-8);
+            }
+        }
+        zc_mat->symmetrize();
+        if (tk.additional_den)
+          zc_mat->add_block(1.0, 0, 0, nocca, nocca, *tk.additional_den);
+        zcores[k] = zc_mat;
+        zcores_const[k] = zc_mat;
+      }
+    }
+    if (any_zcore) {
+      shared_ptr<const DFHalfDist> halfjj_use;
+      {
+        lock_guard<mutex> lk(shared_ctx_->mu);
+        if (!shared_ctx_->halfjj && halfjj_) shared_ctx_->halfjj = halfjj_;
+        halfjj_use = shared_ctx_->halfjj;
+      }
+      if (!halfjj_use) {
+        halfjj_use = apply_J_half_fast(halfj_);
+        lock_guard<mutex> lk(shared_ctx_->mu);
+        shared_ctx_->halfjj = halfjj_use;
+      }
+      gzcore_occs = compute_gzcore_occ_batch(zcores_const, halfjj_use);
+      for (size_t k = 0; k < K; ++k) {
+        if (zcores[k]) {
+          fock_zcores[k] = make_shared<Matrix>(*fock_ * *zcores[k]);
+          gzcore_rdm1s[k] = make_shared<Matrix>(*gzcore_occs[k] * *rdm1_occ);
+        }
+      }
+      if (mpi__->rank() == 0)
+        cout << "    * Z response batched direct occupied-column build: " << K << " targets (" << nmobasis << " x " << nocca << ")" << endl;
+    }
+
+    auto add_zcore_orb_k = [&](const size_t k, Matrix& dst) {
+      if (!zcores[k]) return;
+      dst.ax_plus_y(2.0, *fock_zcores[k]);
+      dst.add_block(2.0, 0, 0, nmobasis, nocca, *gzcore_rdm1s[k]);
+    };
+
+    vector<double> eff_tols(K, 0.0);
+    vector<int> eff_maxiters(K, 100);
+    for (size_t k = 0; k < K; ++k) {
+      const ZBatchTarget& tk = targets[idxs[k]];
+      eff_tols[k] = check_mode ? std::min(tk.thresh, 1.0e-11) : tk.thresh;
+      eff_maxiters[k] = check_mode ? std::max(tk.maxiter, 200) : tk.maxiter;
+    }
+
+    zprof().enabled = casopt_cfg.enabled && casopt_cfg.z_profile;
+    if (zprof().enabled) zprof().reset();
+
+    if (is_native) {
+      native_csf::Context* ctx0 = targets[idxs[0]].native_ctx;
+      if (!ctx0 || !ctx0->table) throw logic_error("native CSF batch response lacks a CSF table");
+      const int states = ref_->nstate();
+      vector<double> weights(static_cast<size_t>(states)), energies(static_cast<size_t>(states));
+      for (int s = 0; s < states; ++s) {
+        weights[static_cast<size_t>(s)] = fci_->weight(s);
+        energies[static_cast<size_t>(s)] = fci_->energy(s) - geom_->nuclear_repulsion() - fci_->core_energy();
+      }
+      shared_ptr<const NativeZRefCache> native_cache;
+      {
+        lock_guard<mutex> lk(shared_ctx_->mu);
+        if (shared_ctx_->native_ref_cache && shared_ctx_->native_ref_cache->table.get() == ctx0->table.get())
+          native_cache = shared_ctx_->native_ref_cache;
+      }
+      if (!native_cache) {
+        auto built = make_shared<NativeZRefCache>();
+        built->table = ctx0->table;
+        built->op = csf_sigma::cached_operator(ctx0->table);
+        built->refs = ctx0->reference(*civector_);
+        const int rows = static_cast<int>(ctx0->table->ncsf());
+        built->reference.resize(static_cast<size_t>(states));
+        built->pairs.resize(static_cast<size_t>(states));
+        for (int s = 0; s < states; ++s) {
+          const double* c = built->refs->element_ptr(0, s);
+          built->reference[static_cast<size_t>(s)].assign(c, c + rows);
+          built->op->prepare(built->reference[static_cast<size_t>(s)], built->pairs[static_cast<size_t>(s)]);
+        }
+        built->hdiag = native_csf::hamiltonian_diagonal(*ctx0->table, *fci_->jop());
+        native_cache = built;
+        lock_guard<mutex> lk(shared_ctx_->mu);
+        shared_ctx_->native_ref_cache = native_cache;
+      }
+      const auto& refs = native_cache->refs;
+      NativeZAction action(native_cache, weights);
+
+      const size_t orb_size = static_cast<size_t>(nmobasis) * static_cast<size_t>(nmobasis);
+      const size_t csf_rows = ctx0->table->ncsf();
+      const size_t ci_size = csf_rows * static_cast<size_t>(states);
+      const size_t n_dim = orb_size + ci_size;
+      const size_t ndet = ctx0->table->ndet();
+      const double lambda = std::max(std::sqrt(static_cast<double>(ndet) * static_cast<double>(states) / static_cast<double>(orb_size)), 1.0);
+      const double c_orb = 1.0 / std::sqrt(static_cast<double>(orb_size));
+      const double c_ci = lambda / std::sqrt(static_cast<double>(ndet) * static_cast<double>(states));
+
+      auto ci_denom = make_shared<Matrix>(static_cast<int>(native_cache->hdiag.size()), states, true);
+      for (int s = 0; s < states; ++s) {
+        double* column = ci_denom->element_ptr(0, s);
+        for (size_t i = 0; i < native_cache->hdiag.size(); ++i) {
+          const double d = native_cache->hdiag[i] - energies[static_cast<size_t>(s)];
+          column[i] = std::copysign(std::max(std::abs(d), 1.0e-8), d) / (lambda * lambda);
+        }
+      }
+
+      vector<shared_ptr<native_csf::Vector>> sources(K);
+      vector<vector<double>> sources_flat(K, vector<double>(n_dim, 0.0));
+      for (size_t k = 0; k < K; ++k) {
+        const ZBatchTarget& tk = targets[idxs[k]];
+        if (!tk.native_ctx || !tk.native_ctx->source)
+          throw logic_error("native CSF batch response lacks a CI source");
+        auto ci = tk.native_ctx->source->copy();
+        auto orb = tk.grad->first()->copy();
+        for (int s = 0; s < states; ++s)
+          dscal_(ci->ndim(), 1.0 / weights[static_cast<size_t>(s)], ci->element_ptr(0, s), 1);
+        if (zcores[k]) {
+          add_zcore_orb_k(k, *orb);
+          action.add_frozen_core(*ci, *gzcore_occs[k], nclosed);
+        }
+        orb->antisymmetrize();
+        purify_orb_mat(*orb, nclosed, nact, nvirt);
+        project_native_ci_fast(*ci, *refs, project_all);
+        ci->scale(1.0 / lambda);
+        sources[k] = make_shared<native_csf::Vector>(orb, ci);
+        pack_zsub_part(*orb, sources_flat[k].data());
+        pack_zsub_part(*ci, sources_flat[k].data() + orb_size);
+      }
+
+      if (mpi__->rank() == 0) {
+        std::printf("Z_NATIVE_BASIS rows=%zu determinant_rows=%zu states=%d\n", csf_rows, ndet, states);
+        cout << "    * Z-CASSCF Block-FGMRES (native CSF): solving " << K << " targets simultaneously" << endl;
+      }
+
+      auto unpack_native = [&](const double* flat) -> shared_ptr<native_csf::Vector> {
+        auto o = make_shared<Matrix>(nmobasis, nmobasis);
+        auto c = make_shared<Matrix>(static_cast<int>(csf_rows), states, true);
+        unpack_zsub_part(flat, *o);
+        unpack_zsub_part(flat + orb_size, *c);
+        return make_shared<native_csf::Vector>(o, c);
+      };
+
+      auto apply_batch_native = [&](const vector<const double*>& z_cols, vector<vector<double>>& w_cols) {
+        const size_t B = z_cols.size();
+        const bool prof = zprof().enabled;
+        const double t0 = prof ? znow() : 0.0;
+        vector<shared_ptr<const native_csf::Vector>> trials(B);
+        for (size_t b = 0; b < B; ++b) trials[b] = unpack_native(z_cols[b]);
+        vector<shared_ptr<native_csf::Vector>> sigs = form_native_z_sigma_batch(trials, fullb, cinv, true, lambda, action);
+        w_cols.resize(B);
+        for (size_t b = 0; b < B; ++b) {
+          sigs[b]->first()->antisymmetrize();
+          purify_orb_mat(*sigs[b]->first(), nclosed, nact, nvirt);
+          project_native_ci_fast(*sigs[b]->second(), *refs, project_all);
+          w_cols[b].resize(n_dim);
+          pack_zsub_part(*sigs[b]->first(), w_cols[b].data());
+          pack_zsub_part(*sigs[b]->second(), w_cols[b].data() + orb_size);
+        }
+        if (prof) { zprof().calls += B; zprof().apply_total += znow() - t0; }
+      };
+
+      auto precond_one_native = [&](double* col) {
+        auto v = unpack_native(col);
+        precondition_native_fast(*v, *orb_denom_const, *ci_denom, *refs, project_all);
+        v->first()->antisymmetrize();
+        purify_orb_mat(*v->first(), nclosed, nact, nvirt);
+        pack_zsub_part(*v->first(), col);
+        pack_zsub_part(*v->second(), col + orb_size);
+      };
+
+      auto clean_sol_native = [&](double* col) {
+        auto v = unpack_native(col);
+        v->first()->antisymmetrize();
+        purify_orb_mat(*v->first(), nclosed, nact, nvirt);
+        project_native_ci_fast(*v->second(), *refs, project_all);
+        pack_zsub_part(*v->first(), col);
+        pack_zsub_part(*v->second(), col + orb_size);
+      };
+
+      // Optional per-target NAMD warm-start (exact residual gate per target)
+      vector<vector<double>> init_x_flat(K, vector<double>(n_dim, 0.0));
+      vector<vector<double>> init_def_flat = sources_flat;
+      if (!check_mode) {
+        if (auto* namd_ctx = ::bagel::namd::active_context()) {
+          auto apply_single_ws = [&](const shared_ptr<native_csf::Vector>& v) {
+            auto sig = form_native_z_sigma(v, fullb, cinv, true, lambda, action);
+            sig->first()->antisymmetrize();
+            purify_orb_mat(*sig->first(), nclosed, nact, nvirt);
+            project_native_ci_fast(*sig->second(), *refs, project_all);
+            return sig;
+          };
+          auto proj_ci = [](Matrix& c, const Matrix& r, const bool pa) {
+            project_native_ci_fast(c, r, pa);
+          };
+          for (size_t k = 0; k < K; ++k) {
+            const ZBatchTarget& tk = targets[idxs[k]];
+            if (tk.namd_jobtitle.empty()) continue;
+            ::bagel::namd::ScopedTargetKey namd_key(tk.namd_jobtitle, tk.namd_istate, tk.namd_jstate);
+            shared_ptr<native_csf::Vector> z_init, r_init;
+            if (namd_ctx->try_warmstart_z_native(
+                    geom_, coeff_, civector_, ctx0->table, *refs,
+                    nclosed, nact, nvirt, lambda, project_all,
+                    *sources[k], apply_single_ws, proj_ci, z_init, r_init)) {
+              pack_zsub_part(*z_init->first(), init_x_flat[k].data());
+              pack_zsub_part(*z_init->second(), init_x_flat[k].data() + orb_size);
+              pack_zsub_part(*r_init->first(), init_def_flat[k].data());
+              pack_zsub_part(*r_init->second(), init_def_flat[k].data() + orb_size);
+            }
+          }
+        }
+      }
+
+      // Direct operator parity audit in "check" mode against uncached orbital + unfused CSR
+      double op_max_diff = 0.0;
+      if (check_mode) {
+        vector<vector<double>> z_test(K);
+        vector<const double*> z_ptrs(K);
+        for (size_t k = 0; k < K; ++k) {
+          z_test[k] = sources_flat[k];
+          precond_one_native(z_test[k].data());
+          const double zn = std::sqrt(std::max(0.0, ddot_(static_cast<int>(n_dim), z_test[k].data(), 1, z_test[k].data(), 1)));
+          if (zn > 1.0e-30) dscal_(static_cast<int>(n_dim), 1.0 / zn, z_test[k].data(), 1);
+          z_ptrs[k] = z_test[k].data();
+        }
+        vector<vector<double>> w_bat;
+        apply_batch_native(z_ptrs, w_bat);
+        action.set_force_unfused(true);
+        {
+          ScopedMemberZOrbCache uncached_scope(active_zorb_cache_, active_zorb_work_, nullptr, nullptr);
+          for (size_t k = 0; k < K; ++k) {
+            auto v = unpack_native(z_ptrs[k]);
+            auto s_ref = form_native_z_sigma(v, fullb, cinv, true, lambda, action);
+            s_ref->first()->antisymmetrize();
+            purify_orb_mat(*s_ref->first(), nclosed, nact, nvirt);
+            project_native_ci_fast(*s_ref->second(), *refs, project_all);
+            vector<double> w_ref(n_dim);
+            pack_zsub_part(*s_ref->first(), w_ref.data());
+            pack_zsub_part(*s_ref->second(), w_ref.data() + orb_size);
+            for (size_t i = 0; i < n_dim; ++i)
+              op_max_diff = std::max(op_max_diff, std::fabs(w_bat[k][i] - w_ref[i]));
+          }
+        }
+        action.set_force_unfused(false);
+      }
+
+      const double tsolve0 = zprof().enabled ? znow() : 0.0;
+      BlockFgmresResult bres = solve_block_fgmres_flat(
+          n_dim, orb_size, ci_size, c_orb, c_ci,
+          sources_flat, init_x_flat, init_def_flat, eff_tols, eff_maxiters,
+          /*log_native_cycles=*/true,
+          apply_batch_native, precond_one_native, clean_sol_native);
+      if (zprof().enabled) { zprof().solve_total += znow() - tsolve0; zprof().report(); }
+
+      vector<shared_ptr<const native_csf::Vector>> sols_scaled(K);
+      vector<pair<shared_ptr<const native_csf::Vector>, shared_ptr<const native_csf::Vector>>> absorb_list;
+      for (size_t k = 0; k < K; ++k) {
+        const ZBatchTarget& tk = targets[idxs[k]];
+        std::printf("Z_NATIVE_RESIDUAL threshold=%.16e orbital_rms=%.16e scaled_ci_rms=%.16e iterations=%d audits=%d audit_seconds=%.6f converged=%d\n",
+                    eff_tols[k], bres.orb_rms[k], bres.ci_rms[k], bres.steps[k], bres.cycles[k],
+                    bres.audit_seconds[k], int(bres.converged[k]));
+        if (!bres.converged[k])
+          throw runtime_error("native CSF Block-FGMRES response exceeded the Hessian action budget");
+
+        auto sol_k = unpack_native(bres.sol_flat[k].data());
+        auto img_k = unpack_native(bres.exact_img_flat[k].data());
+        absorb_list.emplace_back(sol_k->copy(), img_k);
+
+        if (tk.native_ctx->audit) {
+          ScopedMemberZOrbCache exact_audit_scope(active_zorb_cache_, active_zorb_work_, nullptr, nullptr);
+          auto expanded = make_shared<Dvec>(detex, states);
+          auto rhs_det = make_shared<Dvec>(detex, states);
+          for (int s = 0; s < states; ++s) {
+            ctx0->table->expand(sol_k->second()->element_ptr(0, s), expanded->data(s)->data());
+            ctx0->table->expand(sources[k]->second()->element_ptr(0, s), rhs_det->data(s)->data());
+          }
+          auto check = form_z_sigma(make_shared<PairFile<Matrix, Dvec>>(sol_k->first(), expanded),
+                                    fullb, detex, cinv, true, lambda, nullptr, nullptr);
+          check->first()->antisymmetrize();
+          purify_orb_mat(*check->first(), nclosed, nact, nvirt);
+          if (project_all) check->second()->project_out_all(civector_);
+          else check->second()->project_out(civector_);
+          *check->first() += *sources[k]->first();
+          *check->second() += *rhs_det;
+          std::printf("Z_NATIVE_DETERMINANT_AUDIT threshold=%.16e orbital_rms=%.16e scaled_ci_rms=%.16e\n",
+                      eff_tols[k], check->first()->rms(), lambda * check->second()->rms());
+        }
+
+        sol_k->second()->scale(1.0 / lambda);
+        if (!check_mode && !tk.namd_jobtitle.empty()) {
+          if (auto* namd_ctx = ::bagel::namd::active_context()) {
+            ::bagel::namd::ScopedTargetKey namd_key(tk.namd_jobtitle, tk.namd_istate, tk.namd_jstate);
+            namd_ctx->record_z_converged_native(geom_, coeff_, detex, ctx0->table, sol_k->first(), sol_k->second(), nclosed, nact, nvirt);
+          }
+        }
+        sols_scaled[k] = sol_k;
+      }
+
+      // Batched final xmat build (antisym=false, lambda=1.0)
+      vector<shared_ptr<native_csf::Vector>> x_sigs = form_native_z_sigma_batch(sols_scaled, fullb, cinv, false, 1.0, action);
+      for (size_t k = 0; k < K; ++k) {
+        const size_t orig = idxs[k];
+        const ZBatchTarget& tk = targets[orig];
+        shared_ptr<Matrix> xmat = x_sigs[k]->first();
+        *xmat += *tk.grad->first();
+        add_zcore_orb_k(k, *xmat);
+        xmat->symmetrize();
+        xmat->scale(0.5);
+        shared_ptr<RDM<1>> zr1;
+        shared_ptr<RDM<2>> zr2;
+        tie(zr1, zr2) = action.final_rdms(*sols_scaled[k]->second());
+        tk.native_ctx->zrdm1 = zr1;
+        tk.native_ctx->zrdm2 = zr2;
+        ZBatchResult r;
+        r.zmat = sols_scaled[k]->first();
+        r.xmat = xmat;
+        r.smallz = zcores[k];
+        r.zrdm1 = zr1;
+        r.zrdm2 = zr2;
+        final_outs[orig] = std::move(r);
+      }
+
+      // Absorb converged solutions into recycled subspace for any subsequent batch
+      {
+        const size_t orb_free_dof = static_cast<size_t>(nclosed) * static_cast<size_t>(nact)
+                                  + static_cast<size_t>(nclosed) * static_cast<size_t>(nvirt)
+                                  + static_cast<size_t>(nact) * static_cast<size_t>(nvirt);
+        const size_t ci_free_dof = static_cast<size_t>(states)
+                                 * (csf_rows > static_cast<size_t>(states) ? csf_rows - static_cast<size_t>(states) : 0);
+        lock_guard<mutex> lk(shared_ctx_->mu);
+        if (!shared_ctx_->recycle_native.matches(project_all, lambda, orb_size, ci_size, ctx0->table.get()))
+          shared_ctx_->recycle_native.reset(project_all, lambda, orb_size, ci_size, ctx0->table.get(), orb_free_dof + ci_free_dof);
+        shared_ctx_->recycle_native.absorb_pairs(nullptr, nullptr, absorb_list);
+      }
+
+      if (check_mode) {
+        double max_dz = 0.0, max_dx = 0.0, max_drdm = 0.0, max_dsm = 0.0;
+        auto fresh_ctx = CPCASSCF::create_shared_context();
+        for (size_t k = 0; k < K; ++k) {
+          const size_t orig = idxs[k];
+          const ZBatchTarget& tk = targets[orig];
+          auto saved_r1 = tk.native_ctx->zrdm1;
+          auto saved_r2 = tk.native_ctx->zrdm2;
+          ZBatchResult seq_r = run_seq_one(tk, eff_tols[k], eff_maxiters[k], fresh_ctx);
+          tk.native_ctx->zrdm1 = saved_r1;
+          tk.native_ctx->zrdm2 = saved_r2;
+          max_dz = std::max(max_dz, max_abs_mat(final_outs[orig].zmat, seq_r.zmat));
+          max_dx = std::max(max_dx, max_abs_mat(final_outs[orig].xmat, seq_r.xmat));
+          max_dsm = std::max(max_dsm, max_abs_mat(final_outs[orig].smallz, seq_r.smallz));
+          if (final_outs[orig].zrdm1 && seq_r.zrdm1) {
+            for (size_t i = 0; i < final_outs[orig].zrdm1->size(); ++i)
+              max_drdm = std::max(max_drdm, std::fabs(final_outs[orig].zrdm1->data()[i] - seq_r.zrdm1->data()[i]));
+          }
+          if (final_outs[orig].zrdm2 && seq_r.zrdm2) {
+            for (size_t i = 0; i < final_outs[orig].zrdm2->size(); ++i)
+              max_drdm = std::max(max_drdm, std::fabs(final_outs[orig].zrdm2->data()[i] - seq_r.zrdm2->data()[i]));
+          }
+        }
+        const bool pass = (op_max_diff < 1.0e-11) &&
+                          (std::max(max_dz, std::max(max_dx, std::max(max_drdm, max_dsm))) < 1.0e-9);
+        if (mpi__->rank() == 0) {
+          std::printf("Z_BATCH_CHECK mode=native targets=%zu op_max_diff=%.3e sol_max_dz=%.3e sol_max_dx=%.3e sol_max_dci=%.3e sol_max_dsmallz=%.3e pass=%d\n",
+                      K, op_max_diff, max_dz, max_dx, max_drdm, max_dsm, int(pass));
+          std::fflush(stdout);
+        }
+        if (!pass)
+          throw runtime_error("Z_BATCH_CHECK (native CSF) failed exact parity vs sequential solve");
+      }
+    } else {
+      // Determinant multi-RHS Block-FGMRES path
+      using ZVector = PairFile<Matrix, Dvec>;
+      auto project_out = [&project_all](shared_ptr<Dvec> a, shared_ptr<const Dvec> b) {
+        if (project_all) a->project_out_all(b);
+        else a->project_out(b);
+      };
+
+      if (!ci_denom_unscaled) {
+        shared_ptr<Dvec> d1;
+        if (nact) {
+          d1 = make_shared<Dvec>(fci_->denom(), ref_->nstate());
+          const double core_energy = geom_->nuclear_repulsion() + fci_->core_energy();
+          for (int i = 0; i != ref_->nstate(); ++i)
+            *d1->data(i) -= fci_->energy(i) - core_energy;
+        } else {
+          d1 = make_shared<Dvec>(detex, ref_->nstate());
+          d1->data(0)->element(0, 0) = 1.0e10;
+        }
+        ci_denom_unscaled = d1;
+        lock_guard<mutex> lk(shared_ctx_->mu);
+        shared_ctx_->ci_denom_unscaled = ci_denom_unscaled;
+      }
+      auto denom = make_shared<PairFile<Matrix, Dvec>>(orb_denom_const->copy(), ci_denom_unscaled->copy());
+
+      const size_t orb_size = static_cast<size_t>(nmobasis) * static_cast<size_t>(nmobasis);
+      const size_t ci_size = targets[idxs[0]].grad->second()->size();
+      const size_t n_dim = orb_size + ci_size;
+      const double lambda = std::max(std::sqrt(static_cast<double>(ci_size) / static_cast<double>(orb_size)), 1.0);
+      denom->second()->scale(1.0 / (lambda * lambda));
+      const double c_orb = 1.0 / std::sqrt(static_cast<double>(orb_size));
+      const double c_ci = (ci_size > 0) ? (lambda / std::sqrt(static_cast<double>(ci_size))) : 0.0;
+
+      vector<shared_ptr<ZVector>> sources(K);
+      vector<vector<double>> sources_flat(K, vector<double>(n_dim, 0.0));
+      for (size_t k = 0; k < K; ++k) {
+        const ZBatchTarget& tk = targets[idxs[k]];
+        auto src = make_shared<ZVector>(*tk.grad);
+        if (src->second()->ij() > 1) {
+          for (size_t ij = 0; ij < src->second()->ij(); ++ij)
+            src->second()->data(ij)->scale(1.0 / fci_->weight(static_cast<int>(ij)));
+        }
+        if (zcores[k]) {
+          add_zcore_orb_k(k, *src->first());
+          if (nact) {
+            for (int istate = 0; istate != ref_->nstate(); ++istate) {
+              shared_ptr<const Dvec> rdm1deriv = fci_->rdm1deriv(istate);
+              for (int i = 0; i != nact; ++i)
+                for (int j = 0; j != nact; ++j)
+                  src->second()->data(istate)->ax_plus_y(gzcore_occs[k]->element(j + nclosed, i + nclosed), rdm1deriv->data(j + nact * i));
+            }
+            if (fci_->civectors() && fci_->det())
+              fci_->civectors()->set_det(fci_->det());
+          }
+        }
+        src->first()->antisymmetrize();
+        purify_orb_mat(*src->first(), nclosed, nact, nvirt);
+        project_out(src->second(), civector_);
+        src->second()->scale(1.0 / lambda);
+        sources[k] = src;
+        pack_zsub_part(*src->first(), sources_flat[k].data());
+        pack_zsub_part(*src->second(), sources_flat[k].data() + orb_size);
+      }
+
+      const bool profile_kh = z_option("BAGEL_Z_PROFILE");
+      ZKHContext kh(profile_kh);
+      shared_ptr<const ZResponseDensity> response;
+      if (z_option("BAGEL_Z_RESPONSE_CACHE") && nact && detex->size() <= static_cast<size_t>(numeric_limits<int>::max())) {
+        {
+          lock_guard<mutex> lk(shared_ctx_->mu);
+          response = shared_ctx_->det_response_cache;
+        }
+        if (!response) {
+          vector<double> weights(static_cast<size_t>(ref_->nstate()));
+          for (int i = 0; i < ref_->nstate(); ++i) weights[static_cast<size_t>(i)] = fci_->weight(i);
+          response = make_shared<ZResponseDensity>(civector_, detex, weights);
+          lock_guard<mutex> lk(shared_ctx_->mu);
+          shared_ctx_->det_response_cache = response;
+        }
+      }
+      const bool cache_kh = z_option("BAGEL_Z_KH_CACHE") && nact && z_reference_plan::cache_fixed_ci;
+      const string& tr_cfg = casopt_cfg.z_trial_reuse;
+      kh.mode = casopt_cfg.enabled ? ((tr_cfg == "on") ? "1" : (tr_cfg == "off" ? "0" : "auto")) : "0";
+      if (kh.mode != "0") {
+        kh.budget = trial_workspace_budget();
+        const auto det = sources[0]->second()->det();
+        if (!response) kh.reason = "no_ordered_producer";
+        else if (!response->supports_trial_sigma(*sources[0]->second())) kh.reason = "determinant_layout";
+        else {
+          const size_t n = det->norb(), nd = det->size(), states = sources[0]->second()->ij();
+          kh.workspace = z_trial_plan::workspace_bytes(n, nd, states);
+          if (!z_trial_plan::eligible(n, nd, states, mpi__->size(), kh.budget)) kh.reason = "workspace";
+          else {
+            for (size_t ip = 0; ip < n * (n + 1) / 2; ++ip)
+              kh.links += det->phia(ip).size() * det->lenb() + det->phib(ip).size() * det->lena();
+            kh.use_shared = kh.mode == "1" || z_trial_plan::select(n, nd, states, mpi__->size(), kh.budget, kh.links);
+            kh.reason = kh.use_shared ? "project" : "cost";
+          }
+        }
+      }
+      ZKHContext* active_kh = (profile_kh || cache_kh || kh.mode != "0") ? &kh : nullptr;
+      if (cache_kh) {
+        {
+          lock_guard<mutex> lk(shared_ctx_->mu);
+          kh.cache = shared_ctx_->det_kh_cache;
+        }
+        if (!kh.cache) {
+          if (civector_ && fci_->det() && (!civector_->det() || !civector_->det()->compress()))
+            civector_->set_det(fci_->det());
+          const auto& native = static_cast<const KnowlesHandy&>(*fci_);
+          kh.cache = make_shared<KHReferenceExcitations>(native.cache_excitations(civector_));
+          lock_guard<mutex> lk(shared_ctx_->mu);
+          shared_ctx_->det_kh_cache = kh.cache;
+        }
+      }
+
+      if (mpi__->rank() == 0) {
+        cout << "  === CASSCF Z-vector iteration (Block-FGMRES, " << K << " targets) ===" << endl << endl;
+      }
+
+      auto unpack_det = [&](const double* flat) -> shared_ptr<ZVector> {
+        auto v = sources[0]->clone();
+        unpack_zsub_part(flat, *v->first());
+        unpack_zsub_part(flat + orb_size, *v->second());
+        return v;
+      };
+
+      auto apply_batch_det = [&](const vector<const double*>& z_cols, vector<vector<double>>& w_cols) {
+        const size_t B = z_cols.size();
+        const auto t0 = ZKHContext::start(profile_kh);
+        vector<shared_ptr<const ZVector>> trials(B);
+        for (size_t b = 0; b < B; ++b) trials[b] = unpack_det(z_cols[b]);
+        vector<shared_ptr<ZVector>> sigs = form_z_sigma_batch(trials, fullb, detex, cinv, true, lambda, response.get(), active_kh);
+        if (profile_kh) kh.sigma += ZKHContext::seconds(t0);
+        kh.iterations += B;
+        w_cols.resize(B);
+        for (size_t b = 0; b < B; ++b) {
+          sigs[b]->first()->antisymmetrize();
+          purify_orb_mat(*sigs[b]->first(), nclosed, nact, nvirt);
+          project_out(sigs[b]->second(), civector_);
+          w_cols[b].resize(n_dim);
+          pack_zsub_part(*sigs[b]->first(), w_cols[b].data());
+          pack_zsub_part(*sigs[b]->second(), w_cols[b].data() + orb_size);
+        }
+      };
+
+      auto precond_one_det = [&](double* col) {
+        auto v = unpack_det(col);
+        *v /= *denom;
+        v->first()->antisymmetrize();
+        purify_orb_mat(*v->first(), nclosed, nact, nvirt);
+        project_out(v->second(), civector_);
+        pack_zsub_part(*v->first(), col);
+        pack_zsub_part(*v->second(), col + orb_size);
+      };
+
+      auto clean_sol_det = [&](double* col) {
+        auto v = unpack_det(col);
+        v->first()->antisymmetrize();
+        purify_orb_mat(*v->first(), nclosed, nact, nvirt);
+        project_out(v->second(), civector_);
+        pack_zsub_part(*v->first(), col);
+        pack_zsub_part(*v->second(), col + orb_size);
+      };
+
+      vector<vector<double>> init_x_flat(K, vector<double>(n_dim, 0.0));
+      vector<vector<double>> init_def_flat = sources_flat;
+      if (!check_mode) {
+        if (auto* namd_ctx = ::bagel::namd::active_context()) {
+          auto apply_det_ws = [&](const shared_ptr<ZVector>& v) {
+            auto sig = form_z_sigma(v, fullb, detex, cinv, true, lambda, response.get(), active_kh);
+            sig->first()->antisymmetrize();
+            purify_orb_mat(*sig->first(), nclosed, nact, nvirt);
+            project_out(sig->second(), civector_);
+            return sig;
+          };
+          for (size_t k = 0; k < K; ++k) {
+            const ZBatchTarget& tk = targets[idxs[k]];
+            if (tk.namd_jobtitle.empty()) continue;
+            ::bagel::namd::ScopedTargetKey namd_key(tk.namd_jobtitle, tk.namd_istate, tk.namd_jstate);
+            shared_ptr<ZVector> z_init, r_init;
+            if (namd_ctx->try_warmstart_z_det(
+                    geom_, coeff_, civector_, nclosed, nact, nvirt, lambda,
+                    *sources[k], apply_det_ws, project_out, z_init, r_init)) {
+              pack_zsub_part(*z_init->first(), init_x_flat[k].data());
+              pack_zsub_part(*z_init->second(), init_x_flat[k].data() + orb_size);
+              pack_zsub_part(*r_init->first(), init_def_flat[k].data());
+              pack_zsub_part(*r_init->second(), init_def_flat[k].data() + orb_size);
+            }
+          }
+        }
+      }
+
+      double op_max_diff = 0.0;
+      if (check_mode) {
+        vector<vector<double>> z_test(K);
+        vector<const double*> z_ptrs(K);
+        for (size_t k = 0; k < K; ++k) {
+          z_test[k] = sources_flat[k];
+          precond_one_det(z_test[k].data());
+          const double zn = std::sqrt(std::max(0.0, ddot_(static_cast<int>(n_dim), z_test[k].data(), 1, z_test[k].data(), 1)));
+          if (zn > 1.0e-30) dscal_(static_cast<int>(n_dim), 1.0 / zn, z_test[k].data(), 1);
+          z_ptrs[k] = z_test[k].data();
+        }
+        vector<vector<double>> w_bat;
+        apply_batch_det(z_ptrs, w_bat);
+        {
+          ScopedMemberZOrbCache uncached_scope(active_zorb_cache_, active_zorb_work_, nullptr, nullptr);
+          for (size_t k = 0; k < K; ++k) {
+            auto v = unpack_det(z_ptrs[k]);
+            auto s_ref = form_z_sigma(v, fullb, detex, cinv, true, lambda, nullptr, nullptr);
+            s_ref->first()->antisymmetrize();
+            purify_orb_mat(*s_ref->first(), nclosed, nact, nvirt);
+            project_out(s_ref->second(), civector_);
+            vector<double> w_ref(n_dim);
+            pack_zsub_part(*s_ref->first(), w_ref.data());
+            pack_zsub_part(*s_ref->second(), w_ref.data() + orb_size);
+            for (size_t i = 0; i < n_dim; ++i)
+              op_max_diff = std::max(op_max_diff, std::fabs(w_bat[k][i] - w_ref[i]));
+          }
+        }
+      }
+
+      BlockFgmresResult bres = solve_block_fgmres_flat(
+          n_dim, orb_size, ci_size, c_orb, c_ci,
+          sources_flat, init_x_flat, init_def_flat, eff_tols, eff_maxiters,
+          /*log_native_cycles=*/false,
+          apply_batch_det, precond_one_det, clean_sol_det);
+
+      vector<shared_ptr<ZVector>> sols(K);
+      vector<shared_ptr<const ZVector>> exact_imgs(K);
+      const bool need_verify = z_option("BAGEL_Z_VERIFY_RESIDUAL") || check_mode;
+      const bool allow_unconv_flag = casopt_cfg.z_allow_unconverged;
+
+      auto eval_exact_true_det = [&](const shared_ptr<const ZVector>& vec) {
+        ScopedMemberZOrbCache exact_audit_scope(active_zorb_cache_, active_zorb_work_, nullptr, nullptr);
+        ScopedZThcTerm1 exact_thc_audit_scope(nullptr);
+        auto img = form_z_sigma(vec, fullb, detex, cinv, true, lambda, nullptr, nullptr);
+        img->first()->antisymmetrize();
+        purify_orb_mat(*img->first(), nclosed, nact, nvirt);
+        project_out(img->second(), civector_);
+        return img;
+      };
+
+      for (size_t k = 0; k < K; ++k) {
+        if (mpi__->rank() == 0)
+          std::printf("Z_STOP threshold=%.16e orbital_rms=%.16e scaled_ci_rms=%.16e iterations=%d\n",
+                      eff_tols[k], bres.orb_rms[k], bres.ci_rms[k], bres.steps[k]);
+        sols[k] = unpack_det(bres.sol_flat[k].data());
+        exact_imgs[k] = unpack_det(bres.exact_img_flat[k].data());
+
+        if (need_verify) {
+          const auto t0 = chrono::steady_clock::now();
+          auto fresh_img = eval_exact_true_det(sols[k]);
+          auto fresh = fresh_img->copy();
+          *fresh += *sources[k];
+          double orb = fresh->first()->rms(), ci = fresh->second()->rms() * lambda;
+          const double verify_tol = eff_tols[k];
+          if (!allow_unconv_flag && std::isfinite(orb) && std::isfinite(ci) && (orb + ci) > verify_tol && eff_maxiters[k] >= 3) {
+            // Exact defect-correction polish for target k
+            vector<vector<double>> pol_src(1, vector<double>(n_dim, 0.0));
+            vector<vector<double>> pol_x0(1, vector<double>(n_dim, 0.0));
+            pack_zsub_part(*fresh->first(), pol_src[0].data());
+            pack_zsub_part(*fresh->second(), pol_src[0].data() + orb_size);
+            vector<double> pol_tols(1, 0.25 * verify_tol);
+            vector<int> pol_max(1, std::max(20, eff_maxiters[k]));
+            BlockFgmresResult pres = solve_block_fgmres_flat(
+                n_dim, orb_size, ci_size, c_orb, c_ci,
+                pol_src, pol_x0, pol_src, pol_tols, pol_max, false,
+                apply_batch_det, precond_one_det, clean_sol_det);
+            auto dx = unpack_det(pres.sol_flat[0].data());
+            *sols[k] += *dx;
+            fresh_img = eval_exact_true_det(sols[k]);
+            fresh = fresh_img->copy();
+            *fresh += *sources[k];
+            orb = fresh->first()->rms();
+            ci = fresh->second()->rms() * lambda;
+          }
+          exact_imgs[k] = fresh_img;
+          if (mpi__->rank() == 0)
+            std::printf("Z_TRUE_RESIDUAL threshold=%.16e orbital_rms=%.16e scaled_ci_rms=%.16e "
+                        "iteration_sum=%.16e seconds=%.6f\n",
+                        eff_tols[k], orb, ci, bres.orb_rms[k] + bres.ci_rms[k],
+                        chrono::duration<double>(chrono::steady_clock::now() - t0).count());
+          if (!allow_unconv_flag && (!std::isfinite(orb) || !std::isfinite(ci) || (orb + ci) > verify_tol))
+            throw runtime_error("Z-CASSCF Block-FGMRES true residual verification failed: orb+ci exceeds tolerance");
+        }
+      }
+
+      // Absorb converged solutions before scaling by 1/lambda
+      {
+        vector<pair<shared_ptr<const ZVector>, shared_ptr<const ZVector>>> absorb_list;
+        for (size_t k = 0; k < K; ++k) absorb_list.emplace_back(sols[k]->copy(), exact_imgs[k]);
+        const size_t orb_free_dof = static_cast<size_t>(nclosed) * static_cast<size_t>(nact)
+                                  + static_cast<size_t>(nclosed) * static_cast<size_t>(nvirt)
+                                  + static_cast<size_t>(nact) * static_cast<size_t>(nvirt);
+        const size_t det_rows = detex->size();
+        const size_t nst_det = static_cast<size_t>(ref_->nstate());
+        const size_t ci_free_dof = nst_det * (det_rows > nst_det ? det_rows - nst_det : 0);
+        lock_guard<mutex> lk(shared_ctx_->mu);
+        if (!shared_ctx_->recycle_det.matches(project_all, lambda, orb_size, ci_size, detex.get()))
+          shared_ctx_->recycle_det.reset(project_all, lambda, orb_size, ci_size, detex.get(), orb_free_dof + ci_free_dof);
+        shared_ctx_->recycle_det.absorb_pairs(nullptr, nullptr, absorb_list);
+      }
+
+      vector<shared_ptr<const ZVector>> sols_scaled(K);
+      for (size_t k = 0; k < K; ++k) {
+        const ZBatchTarget& tk = targets[idxs[k]];
+        sols[k]->second()->scale(1.0 / lambda);
+        if (!check_mode && !tk.namd_jobtitle.empty()) {
+          if (auto* namd_ctx = ::bagel::namd::active_context()) {
+            ::bagel::namd::ScopedTargetKey namd_key(tk.namd_jobtitle, tk.namd_istate, tk.namd_jstate);
+            namd_ctx->record_z_converged_det(geom_, coeff_, sols[k]->first(), sols[k]->second(), nclosed, nact, nvirt);
+          }
+        }
+        sols_scaled[k] = sols[k];
+      }
+
+      // Batched final xmat build (antisym=false, lambda=1.0)
+      vector<shared_ptr<ZVector>> x_sigs = form_z_sigma_batch(sols_scaled, fullb, detex, cinv, false, 1.0, response.get(), nullptr);
+      for (size_t k = 0; k < K; ++k) {
+        const size_t orig = idxs[k];
+        const ZBatchTarget& tk = targets[orig];
+        shared_ptr<Matrix> xmat = x_sigs[k]->first();
+        *xmat += *tk.grad->first();
+        add_zcore_orb_k(k, *xmat);
+        xmat->symmetrize();
+        xmat->scale(0.5);
+        ZBatchResult r;
+        r.zmat = sols_scaled[k]->first();
+        r.zvec = sols_scaled[k]->second();
+        r.xmat = xmat;
+        r.smallz = zcores[k];
+        final_outs[orig] = std::move(r);
+      }
+      if (active_kh) kh.report();
+      if (zprof().enabled && mpi__->rank() == 0) zprof().report();
+
+      if (check_mode) {
+        double max_dz = 0.0, max_dx = 0.0, max_dci = 0.0, max_dsm = 0.0;
+        auto fresh_ctx = CPCASSCF::create_shared_context();
+        for (size_t k = 0; k < K; ++k) {
+          const size_t orig = idxs[k];
+          const ZBatchTarget& tk = targets[orig];
+          ZBatchResult seq_r = run_seq_one(tk, eff_tols[k], eff_maxiters[k], fresh_ctx);
+          max_dz = std::max(max_dz, max_abs_mat(final_outs[orig].zmat, seq_r.zmat));
+          max_dx = std::max(max_dx, max_abs_mat(final_outs[orig].xmat, seq_r.xmat));
+          max_dci = std::max(max_dci, max_abs_dvec(final_outs[orig].zvec, seq_r.zvec));
+          max_dsm = std::max(max_dsm, max_abs_mat(final_outs[orig].smallz, seq_r.smallz));
+        }
+        const bool pass = (op_max_diff < 1.0e-11) &&
+                          (std::max(max_dz, std::max(max_dx, std::max(max_dci, max_dsm))) < 1.0e-9);
+        if (mpi__->rank() == 0) {
+          std::printf("Z_BATCH_CHECK mode=det targets=%zu op_max_diff=%.3e sol_max_dz=%.3e sol_max_dx=%.3e sol_max_dci=%.3e sol_max_dsmallz=%.3e pass=%d\n",
+                      K, op_max_diff, max_dz, max_dx, max_dci, max_dsm, int(pass));
+          std::fflush(stdout);
+        }
+        if (!pass)
+          throw runtime_error("Z_BATCH_CHECK (det) failed exact parity vs sequential solve");
+      }
+    }
+  }
+  return final_outs;
+}
+
+
 shared_ptr<PairFile<Matrix,Dvec>>
   CPCASSCF::form_sigma(shared_ptr<const PairFile<Matrix,Dvec>> z,
                        shared_ptr<const DFFullDist> fullb, shared_ptr<const Determinants> detex, shared_ptr<const Matrix> cinv,
@@ -4134,6 +6311,519 @@ shared_ptr<Htilde> CPCASSCF::complete_orbital_sigma(const shared_ptr<const Matri
   return nullptr;
 }
 
+vector<shared_ptr<Htilde>> CPCASSCF::complete_orbital_sigma_batch(
+    const vector<shared_ptr<const Matrix>>& z0_list,
+    const shared_ptr<const DFFullDist>& fullb, const shared_ptr<const Matrix>& cinv,
+    const bool antisym, const vector<shared_ptr<Matrix>>& sigmaorb_list) const {
+  const size_t B = z0_list.size();
+  vector<shared_ptr<Htilde>> htildes(B);
+  if (B == 0) return htildes;
+
+  const ZOrbitalCache* zc = active_zorb_cache_;
+  ZOrbitalWork* zw = active_zorb_work_;
+  const casopt::ZThcTerm1Cache* zthc = active_zthc_term1();
+  const size_t nmobasis = coeff_->mdim();
+  const size_t nocca = ref_->nocc();
+  const int nclosed = ref_->nclosed();
+  const int nact = ref_->nact();
+  const size_t imax = static_cast<size_t>(numeric_limits<int>::max());
+
+  const bool fast_batch_ok =
+      B >= 2 && zc && zw && zc->ready && !zthc &&
+      halfj_ && halfj_->block().size() == 1 &&
+      halfj_->block(0)->asize() == zc->naux &&
+      halfj_->block(0)->b1size() == nocca &&
+      halfj_->block(0)->b2size() == zc->nbasis &&
+      zc->naux > 0 && nocca > 0 && zc->nbasis > 0 &&
+      zc->naux <= imax / zc->nbasis &&
+      zc->naux <= imax / nocca &&
+      B <= imax / std::max<size_t>(1, nmobasis) &&
+      B <= imax / std::max<size_t>(1, nocca) &&
+      (nact == 0 || B <= imax / std::max<size_t>(1, static_cast<size_t>(nact) * static_cast<size_t>(nact)));
+  if (!fast_batch_ok) {
+    for (size_t b = 0; b < B; ++b)
+      htildes[b] = complete_orbital_sigma(z0_list[b], fullb, cinv, antisym, sigmaorb_list[b]);
+    return htildes;
+  }
+
+  const bool prof = zprof().enabled;
+  const double to0 = prof ? znow() : 0.0;
+  const size_t naux = zc->naux, nbas = zc->nbasis, nocc = nocca;
+  const size_t nc = static_cast<size_t>(nclosed);
+  const size_t na = static_cast<size_t>(nact);
+  const size_t na2 = na * na;
+
+  // Pack Z0_all (nmobasis x B*nmobasis) -> cz0_all = coeff_ * Z0_all (nbas x B*nmobasis)
+  vector<double> Z0_all(nmobasis * B * nmobasis);
+  for (size_t b = 0; b < B; ++b)
+    std::copy_n(z0_list[b]->data(), nmobasis * nmobasis, Z0_all.data() + b * nmobasis * nmobasis);
+  vector<double> cz0_all(nbas * B * nmobasis, 0.0);
+  dgemm_("N", "N", static_cast<int>(nbas), static_cast<int>(B * nmobasis), static_cast<int>(nmobasis),
+         1.0, coeff_->data(), static_cast<int>(nbas),
+         Z0_all.data(), static_cast<int>(nmobasis),
+         0.0, cz0_all.data(), static_cast<int>(nbas));
+
+  // Extract ocz0_batch (nbas x B*nocc) and compute Term 0: buf_batch[:, b*nocc:(b+1)*nocc] = (cz0[b]*cinv)^T * M0
+  vector<double> ocz0_batch(nbas * B * nocc);
+  vector<double> buf_batch(nbas * B * nocc, 0.0);
+  vector<double> cz0cinv_buf(nbas * nbas);
+  for (size_t b = 0; b < B; ++b) {
+    const double* cz_b = cz0_all.data() + b * nbas * nmobasis;
+    std::copy_n(cz_b, nbas * nocc, ocz0_batch.data() + b * nbas * nocc);
+    dgemm_("N", "N", static_cast<int>(nbas), static_cast<int>(nbas), static_cast<int>(nmobasis),
+           1.0, cz_b, static_cast<int>(nbas),
+           cinv->data(), static_cast<int>(nmobasis),
+           0.0, cz0cinv_buf.data(), static_cast<int>(nbas));
+    dgemm_("T", "N", static_cast<int>(nbas), static_cast<int>(nocc), static_cast<int>(nbas),
+           1.0, cz0cinv_buf.data(), static_cast<int>(nbas),
+           zc->M0->data(), static_cast<int>(nbas),
+           0.0, buf_batch.data() + b * nbas * nocc, static_cast<int>(nbas));
+  }
+
+  // Term 1 (exact DF, L3-resident mu-slab streaming df ONCE across all B vectors in BLAS-3 DGEMM!)
+  {
+    const size_t col_bytes = std::max<size_t>(1, naux * B * nocc * sizeof(double));
+    size_t bm = std::max<size_t>(4, (32ULL * 1024ULL * 1024ULL) / col_bytes);
+    bm = std::max<size_t>(1, std::min<size_t>(bm, nbas));
+    zw->P_slab_batch.resize(naux * bm * B * nocc);
+    double* P_slab = zw->P_slab_batch.data();
+    const double* fdj = zc->fulld_J->block(0)->data();
+    const double* df_ptr = geom_->df()->block(0)->data();
+    const int nth = std::max<int>(1, ::bagel::thread_budget::worker_threads());
+    bool do_par = (nth > 1 && (nbas >= 8 || B * nocc >= 4));
+#ifdef _OPENMP
+    if (omp_in_parallel()) do_par = false;
+#else
+    do_par = false;
+#endif
+    const size_t bnocc = B * nocc;
+    const size_t e_tiles = (do_par && bnocc < static_cast<size_t>(nth))
+        ? std::max<size_t>(1, std::min<size_t>(std::max<size_t>(1, naux / 128),
+                                               (static_cast<size_t>(nth) + bnocc - 1) / bnocc))
+        : 1;
+    const size_t de_base = (naux + e_tiles - 1) / e_tiles;
+    const size_t n_p_tasks = bnocc * e_tiles;
+    const int ld_df = static_cast<int>(naux * nbas);
+
+    for (size_t m0 = 0; m0 < nbas; m0 += bm) {
+      const size_t cur_bm = std::min<size_t>(bm, nbas - m0);
+      const size_t K_slab = naux * cur_bm;
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(nth) if (do_par)
+#endif
+      {
+        LocalMKLGuard mkl_guard(do_par);
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (size_t tidx = 0; tidx < n_p_tasks; ++tidx) {
+          const size_t bi = tidx / e_tiles;
+          const size_t b = bi / nocc;
+          const size_t i = bi % nocc;
+          const size_t et = tidx % e_tiles;
+          const size_t e0 = et * de_base;
+          if (e0 >= naux) continue;
+          const size_t cur_de = std::min<size_t>(de_base, naux - e0);
+          dgemm_("N", "T", static_cast<int>(cur_de), static_cast<int>(cur_bm), static_cast<int>(nocc),
+                 1.0, fdj + e0 + i * naux * nocc, static_cast<int>(naux),
+                 ocz0_batch.data() + b * nbas * nocc + m0, static_cast<int>(nbas),
+                 0.0, P_slab + e0 + bi * K_slab, static_cast<int>(naux));
+        }
+      }
+      dgemm_("T", "N", static_cast<int>(nbas), static_cast<int>(bnocc), static_cast<int>(K_slab),
+             2.0, df_ptr + m0 * naux, ld_df,
+             P_slab, static_cast<int>(K_slab),
+             1.0, buf_batch.data(), static_cast<int>(nbas));
+    }
+
+    vector<double> cbuf_batch(nmobasis * bnocc, 0.0);
+    dgemm_("T", "N", static_cast<int>(nmobasis), static_cast<int>(bnocc), static_cast<int>(nbas),
+           1.0, coeff_->data(), static_cast<int>(nbas),
+           buf_batch.data(), static_cast<int>(nbas),
+           0.0, cbuf_batch.data(), static_cast<int>(nmobasis));
+    for (size_t b = 0; b < B; ++b) {
+      blas::ax_plus_y_n(1.0, cbuf_batch.data() + b * nmobasis * nocc,
+                        nmobasis * nocc, sigmaorb_list[b]->data());
+    }
+  }
+  const double to1 = prof ? znow() : 0.0;
+
+  // Term 2 (orb_fullz): stream halfj_ ONCE per (a_slab, mu0) tile across all B vectors!
+  const bool need_4idx = (antisym && nact > 0);
+  if (need_4idx) {
+    zw->fz_aa_batch.resize(B * naux * na2);
+    if (nc > 0) {
+      zw->fz_tr_batch.resize(B * naux);
+      zw->fz_ca_batch.resize(B * naux * nc * na);
+    }
+  }
+  {
+    const double* hj_ptr = halfj_->block(0)->data();
+    const double* rdm1_ptr = nact ? zc->rdm1_av_vec.data() : nullptr;
+    const double* rdm2_ptr = nact ? zc->rdm2_av_vec.data() : nullptr;
+    const bool rdm1_nat = zc->rdm1_natural;
+
+    int nth = std::max<int>(1, ::bagel::thread_budget::worker_threads());
+    bool do_par = (nth > 1 && naux > 1);
+#ifdef _OPENMP
+    if (omp_in_parallel()) do_par = false;
+#else
+    do_par = false;
+#endif
+    if (!do_par) nth = 1;
+
+    const size_t bnocc2_bytes = std::max<size_t>(1, B * nocc * nocc * sizeof(double));
+    size_t da = std::max<size_t>(2, (768ULL * 1024ULL) / bnocc2_bytes);
+    const size_t target_slabs = static_cast<size_t>(nth) * 2;
+    da = std::min<size_t>(da, std::max<size_t>(2, (naux + target_slabs - 1) / target_slabs));
+    da = std::min<size_t>(da, static_cast<size_t>(32));
+    da = std::max<size_t>(1, std::min<size_t>(da, naux));
+    const size_t nslabs = (naux + da - 1) / da;
+    const size_t bmu = std::min<size_t>(64, nbas);
+    const size_t bnocc = B * nocc;
+    const size_t mat_elems = nbas * bnocc;
+    if (nth > 1 && mat_elems * sizeof(double) * static_cast<size_t>(nth) > 256ULL * 1024ULL * 1024ULL) {
+      nth = std::max<int>(1, static_cast<int>((256ULL * 1024ULL * 1024ULL) / std::max<size_t>(1, mat_elems * sizeof(double))));
+      do_par = (nth > 1 && naux > 1);
+    }
+    zw->fullz_buf_batch.assign(static_cast<size_t>(nth) * mat_elems, 0.0);
+
+    ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nth) if (do_par)
+#endif
+    {
+      LocalMKLGuard mkl_guard(do_par);
+#ifdef _OPENMP
+      const int tid = do_par ? omp_get_thread_num() : 0;
+#else
+      const int tid = 0;
+#endif
+      double* buf_loc = zw->fullz_buf_batch.data() + static_cast<size_t>(tid) * mat_elems;
+      vector<double> hj_tile, fz_slab, tmp_slab, diagsum_c, diagsum_a;
+      vector<double> fz_aa_loc, tmp_aa_loc, fz_ca_loc, tmp_ca_loc;
+      exc.run([&]() {
+        hj_tile.resize(da * nocc * bmu);
+        fz_slab.resize(da * nocc * bnocc);
+        tmp_slab.resize(da * nocc * bnocc);
+        diagsum_c.resize(da);
+        if (nact > 0) {
+          diagsum_a.resize(da);
+          fz_aa_loc.resize(da * na2);
+          tmp_aa_loc.resize(da * na2);
+          if (!rdm1_nat && nclosed > 0) {
+            fz_ca_loc.resize(da * nc * na);
+            tmp_ca_loc.resize(da * nc * na);
+          }
+        }
+      });
+
+#ifdef _OPENMP
+      #pragma omp for schedule(dynamic, 1)
+#endif
+      for (size_t sidx = 0; sidx < nslabs; ++sidx) {
+        if (exc.has_exception() || hj_tile.empty()) continue;
+        exc.run([&]() {
+          const size_t a0 = sidx * da;
+          const size_t cur_da = std::min<size_t>(da, naux - a0);
+          const size_t da_nocc = cur_da * nocc;
+          const int i_da = static_cast<int>(cur_da);
+          const int i_danocc = static_cast<int>(da_nocc);
+          const int i_bnocc = static_cast<int>(bnocc);
+
+          // Step 1: fz_slab(d, i, j + b*nocc) = sum_mu halfj_(a0+d, i, mu) * ocz0_batch(mu, j + b*nocc)
+          for (size_t mu0 = 0; mu0 < nbas; mu0 += bmu) {
+            const size_t cur_bmu = std::min<size_t>(bmu, nbas - mu0);
+            for (size_t ml = 0; ml < cur_bmu; ++ml) {
+              const double* src_mu = hj_ptr + a0 + (mu0 + ml) * naux * nocc;
+              double* dst_mu = hj_tile.data() + ml * da_nocc;
+              for (size_t i = 0; i < nocc; ++i)
+                copy_n(src_mu + i * naux, cur_da, dst_mu + i * cur_da);
+            }
+            const double beta = (mu0 == 0) ? 0.0 : 1.0;
+            dgemm_("N", "N", i_danocc, i_bnocc, static_cast<int>(cur_bmu),
+                   1.0, hj_tile.data(), i_danocc,
+                   ocz0_batch.data() + mu0, static_cast<int>(nbas),
+                   beta, fz_slab.data(), i_danocc);
+          }
+
+          // Steps 2-4 per target b inside L2 cache
+          for (size_t b = 0; b < B; ++b) {
+            double* fz_b = fz_slab.data() + b * da_nocc * nocc;
+            double* tmp_b = tmp_slab.data() + b * da_nocc * nocc;
+            for (size_t i = 0; i < nocc; ++i) {
+              double* diag = fz_b + cur_da * (i + nocc * i);
+              for (size_t d = 0; d < cur_da; ++d) diag[d] *= 2.0;
+              for (size_t j = i + 1; j < nocc; ++j) {
+                double* p1 = fz_b + cur_da * (i + nocc * j);
+                double* p2 = fz_b + cur_da * (j + nocc * i);
+                for (size_t d = 0; d < cur_da; ++d) {
+                  const double v = p1[d] + p2[d];
+                  p1[d] = v;
+                  p2[d] = v;
+                }
+              }
+            }
+
+            std::fill_n(diagsum_c.data(), cur_da, 0.0);
+            for (size_t k = 0; k < nc; ++k) {
+              const double* fk = fz_b + cur_da * (k + nocc * k);
+              for (size_t d = 0; d < cur_da; ++d) diagsum_c[d] += fk[d];
+            }
+            if (need_4idx) {
+              double* dst_aa = zw->fz_aa_batch.data() + b * naux * na2;
+              for (size_t i = 0; i < na; ++i)
+                for (size_t j = 0; j < na; ++j)
+                  copy_n(fz_b + cur_da * ((nc + j) + nocc * (nc + i)), cur_da,
+                         dst_aa + a0 + naux * (j + na * i));
+              if (nc > 0) {
+                copy_n(diagsum_c.data(), cur_da, zw->fz_tr_batch.data() + b * naux + a0);
+                double* dst_ca = zw->fz_ca_batch.data() + b * naux * nc * na;
+                for (size_t a = 0; a < na; ++a)
+                  for (size_t k = 0; k < nc; ++k)
+                    copy_n(fz_b + cur_da * (k + nocc * (nc + a)), cur_da,
+                           dst_ca + a0 + naux * (k + nc * a));
+              }
+            }
+
+            if (nact > 0) {
+              for (size_t i = 0; i < na; ++i)
+                for (size_t j = 0; j < na; ++j)
+                  copy_n(fz_b + cur_da * ((nc + j) + nocc * (nc + i)), cur_da,
+                         fz_aa_loc.data() + cur_da * (j + na * i));
+              dgemm_("N", "N", i_da, static_cast<int>(na2), static_cast<int>(na2),
+                     1.0, fz_aa_loc.data(), i_da,
+                     rdm2_ptr, static_cast<int>(na2),
+                     0.0, tmp_aa_loc.data(), i_da);
+              for (size_t i = 0; i < na; ++i) {
+                for (size_t j = 0; j < na; ++j) {
+                  double* dst = tmp_b + cur_da * ((nc + j) + nocc * (nc + i));
+                  const double* src = tmp_aa_loc.data() + cur_da * (j + na * i);
+                  if (rdm1_nat) {
+                    if (i == j) {
+                      const double fac = 2.0 * rdm1_ptr[i + na * i];
+                      for (size_t d = 0; d < cur_da; ++d) dst[d] = src[d] + fac * diagsum_c[d];
+                    } else {
+                      copy_n(src, cur_da, dst);
+                    }
+                  } else {
+                    const double fac = 2.0 * rdm1_ptr[j + na * i];
+                    for (size_t d = 0; d < cur_da; ++d) dst[d] = src[d] + fac * diagsum_c[d];
+                  }
+                }
+              }
+              if (nc > 0) {
+                dgemv_("N", i_da, static_cast<int>(na2),
+                       1.0, fz_aa_loc.data(), i_da,
+                       rdm1_ptr, 1, 0.0, diagsum_a.data(), 1);
+                for (size_t i = 0; i < nc; ++i) {
+                  for (size_t j = 0; j < nc; ++j) {
+                    const double* src = fz_b + cur_da * (j + nocc * i);
+                    double* dst = tmp_b + cur_da * (j + nocc * i);
+                    if (i == j) {
+                      for (size_t d = 0; d < cur_da; ++d)
+                        dst[d] = -2.0 * src[d] + 4.0 * diagsum_c[d] + 2.0 * diagsum_a[d];
+                    } else {
+                      for (size_t d = 0; d < cur_da; ++d)
+                        dst[d] = -2.0 * src[d];
+                    }
+                  }
+                }
+                if (rdm1_nat) {
+                  for (size_t a = 0; a < na; ++a) {
+                    const double fac = -rdm1_ptr[a + na * a];
+                    for (size_t k = 0; k < nc; ++k) {
+                      const double* src1 = fz_b + cur_da * (k + nocc * (nc + a));
+                      double* dst1 = tmp_b + cur_da * (k + nocc * (nc + a));
+                      const double* src2 = fz_b + cur_da * ((nc + a) + nocc * k);
+                      double* dst2 = tmp_b + cur_da * ((nc + a) + nocc * k);
+                      for (size_t d = 0; d < cur_da; ++d) {
+                        dst1[d] = fac * src1[d];
+                        dst2[d] = fac * src2[d];
+                      }
+                    }
+                  }
+                } else {
+                  const size_t da_nc = cur_da * nc;
+                  for (size_t a = 0; a < na; ++a)
+                    for (size_t k = 0; k < nc; ++k)
+                      copy_n(fz_b + cur_da * (k + nocc * (nc + a)), cur_da,
+                             fz_ca_loc.data() + cur_da * (k + nc * a));
+                  dgemm_("N", "T", static_cast<int>(da_nc), static_cast<int>(na), static_cast<int>(na),
+                         -1.0, fz_ca_loc.data(), static_cast<int>(da_nc),
+                         rdm1_ptr, static_cast<int>(na),
+                         0.0, tmp_ca_loc.data(), static_cast<int>(da_nc));
+                  for (size_t a = 0; a < na; ++a)
+                    for (size_t k = 0; k < nc; ++k) {
+                      const double* src = tmp_ca_loc.data() + cur_da * (k + nc * a);
+                      copy_n(src, cur_da, tmp_b + cur_da * (k + nocc * (nc + a)));
+                      copy_n(src, cur_da, tmp_b + cur_da * ((nc + a) + nocc * k));
+                    }
+                }
+              }
+            } else {
+              for (size_t i = 0; i < nc; ++i) {
+                for (size_t j = 0; j < nc; ++j) {
+                  const double* src = fz_b + cur_da * (j + nocc * i);
+                  double* dst = tmp_b + cur_da * (j + nocc * i);
+                  if (i == j) {
+                    for (size_t d = 0; d < cur_da; ++d)
+                      dst[d] = -2.0 * src[d] + 4.0 * diagsum_c[d];
+                  } else {
+                    for (size_t d = 0; d < cur_da; ++d)
+                      dst[d] = -2.0 * src[d];
+                  }
+                }
+              }
+            }
+          }
+
+          // Step 5: buf_loc(mu, j + b*nocc) += 2.0 * sum_{d, i} halfj_(a0+d, i, mu) * tmp_slab(d, i, j + b*nocc)
+          for (size_t mu0 = 0; mu0 < nbas; mu0 += bmu) {
+            const size_t cur_bmu = std::min<size_t>(bmu, nbas - mu0);
+            for (size_t ml = 0; ml < cur_bmu; ++ml) {
+              const double* src_mu = hj_ptr + a0 + (mu0 + ml) * naux * nocc;
+              double* dst_mu = hj_tile.data() + ml * da_nocc;
+              for (size_t i = 0; i < nocc; ++i)
+                copy_n(src_mu + i * naux, cur_da, dst_mu + i * cur_da);
+            }
+            dgemm_("T", "N", static_cast<int>(cur_bmu), i_bnocc, i_danocc,
+                   2.0, hj_tile.data(), i_danocc,
+                   tmp_slab.data(), i_danocc,
+                   1.0, buf_loc + mu0, static_cast<int>(nbas));
+          }
+        });
+      }
+    }
+    exc.rethrow_if_any();
+
+    for (int t = 1; t < nth; ++t)
+      blas::ax_plus_y_n(1.0, zw->fullz_buf_batch.data() + static_cast<size_t>(t) * mat_elems,
+                        mat_elems, zw->fullz_buf_batch.data());
+    vector<double> cbuf_batch(nmobasis * bnocc, 0.0);
+    dgemm_("T", "N", static_cast<int>(nmobasis), static_cast<int>(bnocc), static_cast<int>(nbas),
+           1.0, coeff_->data(), static_cast<int>(nbas),
+           zw->fullz_buf_batch.data(), static_cast<int>(nbas),
+           0.0, cbuf_batch.data(), static_cast<int>(nmobasis));
+    for (size_t b = 0; b < B; ++b) {
+      blas::ax_plus_y_n(1.0, cbuf_batch.data() + b * nmobasis * nocc,
+                        nmobasis * nocc, sigmaorb_list[b]->data());
+    }
+  }
+  const double to2 = prof ? znow() : 0.0;
+
+  // Term 3 (orb_1e): batched hcore * cz0_all -> coeff_^T * (...)
+  vector<Matrix> htilde_mats;
+  htilde_mats.reserve(B);
+  {
+    vector<double> h_cz0(nbas * B * nmobasis, 0.0);
+    dgemm_("N", "N", static_cast<int>(nbas), static_cast<int>(B * nmobasis), static_cast<int>(nbas),
+           1.0, ref_->hcore()->data(), static_cast<int>(nbas),
+           cz0_all.data(), static_cast<int>(nbas),
+           0.0, h_cz0.data(), static_cast<int>(nbas));
+    vector<double> hmo_all(nmobasis * B * nmobasis, 0.0);
+    dgemm_("T", "N", static_cast<int>(nmobasis), static_cast<int>(B * nmobasis), static_cast<int>(nbas),
+           1.0, coeff_->data(), static_cast<int>(nbas),
+           h_cz0.data(), static_cast<int>(nbas),
+           0.0, hmo_all.data(), static_cast<int>(nmobasis));
+    shared_ptr<const Matrix> rdm1_occ = ref_->rdm1_mat();
+    for (size_t b = 0; b < B; ++b) {
+      Matrix ht(nmobasis, nmobasis);
+      std::copy_n(hmo_all.data() + b * nmobasis * nmobasis, nmobasis * nmobasis, ht.data());
+      ht.symmetrize();
+      ht.scale(2.0);
+      const Matrix cbuf(ht.slice(0, nocca) * *rdm1_occ);
+      sigmaorb_list[b]->add_block(2.0, 0, 0, nmobasis, nocca, cbuf);
+      htilde_mats.push_back(std::move(ht));
+    }
+  }
+  const double to3 = prof ? znow() : 0.0;
+  if (prof) {
+    zprof().orb_tmp01 += to1 - to0;
+    zprof().orb_fullz += to2 - to1;
+    zprof().orb_1e += to3 - to2;
+  }
+
+  // Term 4 (orb_4idx when antisym, or qone when !antisym)
+  if (antisym) {
+    if (nact > 0) {
+      const int i_na2 = static_cast<int>(na2);
+      const int i_naux = static_cast<int>(naux);
+      // Batch M_all = fb_aa^T * [fz_aa_0 | ... | fz_aa_{B-1}] -> M_b(r, c) = M_all(c, r + b*na2)
+      vector<double> M_all(na2 * B * na2, 0.0);
+      dgemm_("T", "N", i_na2, static_cast<int>(B * na2), i_naux,
+             1.0, zc->fb_aa.data(), i_naux,
+             zw->fz_aa_batch.data(), i_naux,
+             0.0, M_all.data(), i_na2);
+      vector<double> coul_a(na2 * B, 0.0);
+      vector<double> ex_a(na * B * na, 0.0);
+      if (nclosed > 0) {
+        dgemm_("T", "N", i_na2, static_cast<int>(B), i_naux,
+               1.0, zc->fb_aa.data(), i_naux,
+               zw->fz_tr_batch.data(), i_naux,
+               0.0, coul_a.data(), i_na2);
+        const int nk = static_cast<int>(naux * nc);
+        dgemm_("T", "N", nact, static_cast<int>(B * na), nk,
+               1.0, zc->fb_ac.data(), nk,
+               zw->fz_ca_batch.data(), nk,
+               0.0, ex_a.data(), nact);
+      }
+      for (size_t b = 0; b < B; ++b) {
+        const double* mb = M_all.data() + b * na2 * na2;
+        auto Htilde2 = make_shared<Matrix>(na2, na2);
+        for (size_t c = 0; c < na2; ++c)
+          for (size_t r = 0; r < na2; ++r)
+            Htilde2->element(r, c) = 2.0 * (mb[c + na2 * r] + mb[r + na2 * c]);
+
+        auto Htilde1 = make_shared<Matrix>(nact, nact, true);
+        if (nclosed > 0) {
+          vector<double> coul(coul_a.data() + b * na2, coul_a.data() + (b + 1) * na2);
+          dgemv_("T", i_naux, i_na2, 1.0,
+                 zw->fz_aa_batch.data() + b * naux * na2, i_naux,
+                 zc->fb_tr.data(), 1, 1.0, coul.data(), 1);
+          Matrix ex(nact, nact);
+          std::copy_n(ex_a.data() + b * na * na, na * na, ex.data());
+          const int nk = static_cast<int>(naux * nc);
+          dgemm_("T", "N", nact, nact, nk,
+                 1.0, zw->fz_ca_batch.data() + b * naux * nc * na, nk,
+                 zc->fb_ca.data(), nk,
+                 1.0, ex.data(), nact);
+          for (int i = 0; i < nact; ++i)
+            for (int j = 0; j < nact; ++j)
+              (*Htilde1)(j, i) = 2.0 * (htilde_mats[b].element(nclosed + j, nclosed + i)
+                                      + 2.0 * coul[static_cast<size_t>(j) + na * static_cast<size_t>(i)]
+                                      - ex.element(j, i));
+        } else {
+          for (int i = 0; i < nact; ++i)
+            for (int j = 0; j < nact; ++j)
+              (*Htilde1)(j, i) = 2.0 * htilde_mats[b].element(nclosed + j, nclosed + i);
+        }
+        htildes[b] = make_shared<Htilde>(ref_, 0, nact, Htilde1, Htilde2);
+      }
+      if (prof) zprof().orb_4idx += znow() - to3;
+    } else {
+      for (size_t b = 0; b < B; ++b)
+        htildes[b] = make_shared<Htilde>(ref_, 0, 0, make_shared<Matrix>(0, 0), make_shared<Matrix>(0, 0));
+    }
+  } else {
+    Matrix qone(nocca, nocca);
+    if (nclosed)
+      qone.add_block(2.0, 0, 0, nocca, nclosed, fock_->get_submatrix(0, 0, nocca, nclosed));
+    if (nact) {
+      qone.add_block(1.0, 0, nclosed, nocca, nact, qvec_->get_submatrix(0, 0, nocca, nact));
+      Matrix rdm1mat(nact, nact);
+      copy_n(zc->rdm1_av_vec.data(), na2, rdm1mat.data());
+      qone.add_block(1.0, 0, nclosed, nocca, nact, *fockinact_->get_submatrix(0, nclosed, nocca, nact) * rdm1mat);
+    }
+    qone.symmetrize();
+    for (size_t b = 0; b < B; ++b) {
+      const MatView oz0 = z0_list[b]->slice(0, nocca);
+      sigmaorb_list[b]->add_block(4.0, 0, 0, nmobasis, nocca, oz0 * qone);
+    }
+  }
+  return htildes;
+}
+
 shared_ptr<PairFile<Matrix,Matrix>> CPCASSCF::form_native_z_sigma(shared_ptr<const PairFile<Matrix,Matrix>> trial,
         shared_ptr<const DFFullDist> fullb, shared_ptr<const Matrix> cinv, bool antisym, double lambda,
         NativeZAction& action) const {
@@ -4147,6 +6837,136 @@ shared_ptr<PairFile<Matrix,Matrix>> CPCASSCF::form_native_z_sigma(shared_ptr<con
   if (antisym)
     action.finish_ci(*trial->second(),*htilde,*fci_,geom_->nuclear_repulsion()+fci_->core_energy(),lambda,*ci);
   return make_shared<PairFile<Matrix,Matrix>>(orb,ci);
+}
+
+vector<shared_ptr<PairFile<Matrix,Matrix>>> CPCASSCF::form_native_z_sigma_batch(
+    const vector<shared_ptr<const PairFile<Matrix,Matrix>>>& trials,
+    const shared_ptr<const DFFullDist>& fullb, const shared_ptr<const Matrix>& cinv,
+    const bool antisym, const double lambda, NativeZAction& action) const {
+  const size_t B = trials.size();
+  vector<shared_ptr<PairFile<Matrix,Matrix>>> outs(B);
+  if (B == 0) return outs;
+  vector<const Matrix*> ci_ptrs(B);
+  vector<shared_ptr<const Matrix>> z0_list(B);
+  for (size_t b = 0; b < B; ++b) {
+    ci_ptrs[b] = trials[b]->second().get();
+    z0_list[b] = trials[b]->first();
+  }
+  vector<shared_ptr<RDM<1>>> ones;
+  vector<shared_ptr<RDM<2>>> twos;
+  vector<shared_ptr<Matrix>> cis;
+  action.trial_batch(ci_ptrs, antisym ? fci_->jop().get() : nullptr, ones, twos, cis);
+  vector<shared_ptr<Matrix>> orbs = compute_amat_from_rdms_batch(ones, twos);
+  const double inv_lam = 1.0 / lambda;
+  for (size_t b = 0; b < B; ++b) orbs[b]->scale(inv_lam);
+  vector<shared_ptr<Htilde>> htildes = complete_orbital_sigma_batch(z0_list, fullb, cinv, antisym, orbs);
+  if (antisym) {
+    vector<const MOFile*> h_ptrs(B);
+    for (size_t b = 0; b < B; ++b) h_ptrs[b] = htildes[b].get();
+    action.finish_ci_batch(ci_ptrs, h_ptrs, *fci_, geom_->nuclear_repulsion() + fci_->core_energy(), lambda, cis);
+  }
+  for (size_t b = 0; b < B; ++b)
+    outs[b] = make_shared<PairFile<Matrix,Matrix>>(orbs[b], antisym ? cis[b] : nullptr);
+  return outs;
+}
+
+vector<shared_ptr<PairFile<Matrix,Dvec>>> CPCASSCF::form_z_sigma_batch(
+    const vector<shared_ptr<const PairFile<Matrix,Dvec>>>& trials,
+    const shared_ptr<const DFFullDist>& fullb, const shared_ptr<const Determinants>& detex,
+    const shared_ptr<const Matrix>& cinv, const bool antisym, const double lambda,
+    const ZResponseDensity* response, ZKHContext* kh) const {
+  const size_t B = trials.size();
+  vector<shared_ptr<PairFile<Matrix,Dvec>>> outs(B);
+  if (B == 0) return outs;
+  if (B == 1 || (kh && kh->csf)) {
+    for (size_t b = 0; b < B; ++b)
+      outs[b] = form_z_sigma(trials[b], fullb, detex, cinv, antisym, lambda, response, kh);
+    return outs;
+  }
+
+  const size_t nmobasis = coeff_->mdim();
+  const int nact = ref_->nact();
+  const bool timed = kh && kh->timed;
+  vector<shared_ptr<const Matrix>> z0_list(B);
+  vector<const Dvec*> z1_ptrs(B);
+  for (size_t b = 0; b < B; ++b) {
+    z0_list[b] = trials[b]->first();
+    z1_ptrs[b] = trials[b]->second().get();
+  }
+
+  const auto amat_start = ZKHContext::start(timed);
+  vector<shared_ptr<Dvec>> trial_sigmas;
+  vector<shared_ptr<Matrix>> sigmaorbs(B);
+  if (nact > 0) {
+    vector<shared_ptr<RDM<1>>> ones(B);
+    vector<shared_ptr<RDM<2>>> twos(B);
+    if (response) {
+      const double prev_kh = (kh ? (kh->trial.project + kh->trial.apply) : 0.0);
+      const bool use_shared = (antisym && kh && kh->use_shared);
+      const KnowlesHandy* native_ptr = use_shared ? &static_cast<const KnowlesHandy&>(*fci_) : nullptr;
+      response->compute_batch(z1_ptrs, native_ptr, use_shared ? fci_->jop() : nullptr,
+                              use_shared ? &trial_sigmas : nullptr, ones, twos,
+                              kh ? &kh->trial : nullptr);
+      sigmaorbs = compute_amat_from_rdms_batch(ones, twos);
+      if (timed) {
+        const double streamed_kh = kh->trial.project + kh->trial.apply - prev_kh;
+        kh->trial_total += streamed_kh;
+        kh->response_amat += ZKHContext::seconds(amat_start) - streamed_kh;
+      }
+    } else {
+      for (size_t b = 0; b < B; ++b)
+        sigmaorbs[b] = compute_amat(trials[b]->second(), civector_, detex, nullptr);
+      if (timed) kh->response_amat += ZKHContext::seconds(amat_start);
+    }
+  } else {
+    for (size_t b = 0; b < B; ++b)
+      sigmaorbs[b] = make_shared<Matrix>(nmobasis, nmobasis);
+  }
+  const double inv_lam = 1.0 / lambda;
+  for (size_t b = 0; b < B; ++b) sigmaorbs[b]->scale(inv_lam);
+
+  vector<shared_ptr<Htilde>> tops = complete_orbital_sigma_batch(z0_list, fullb, cinv, antisym, sigmaorbs);
+
+  vector<shared_ptr<Dvec>> sigmacis(B);
+  if (antisym) {
+    if (nact > 0) {
+      const auto& native = static_cast<const KnowlesHandy&>(*fci_);
+      const double core_energy = geom_->nuclear_repulsion() + fci_->core_energy();
+      const double inv_lam2 = 1.0 / (lambda * lambda);
+      vector<int> conv_zeros(trials[0]->second()->ij(), 0);
+      for (size_t b = 0; b < B; ++b) {
+        const auto fixed_start = ZKHContext::start(timed);
+        shared_ptr<Dvec> sigci = kh
+            ? native.form_sigma_cached(civector_, tops[b], conv_zeros, z_reference_plan::fixed_ci_cache(kh->cache.get()), &kh->fixed)
+            : fci_->form_sigma(civector_, tops[b], conv_zeros);
+        if (timed) kh->fixed_total += ZKHContext::seconds(fixed_start);
+        sigci->scale(lambda);
+        shared_ptr<Dvec> tsig = (b < trial_sigmas.size()) ? trial_sigmas[b] : nullptr;
+        if (!tsig) {
+          const auto trial_start = ZKHContext::start(timed);
+          tsig = kh
+              ? native.form_sigma_cached(trials[b]->second(), fci_->jop(), conv_zeros, z_reference_plan::trial_ci_cache(kh->cache.get()), &kh->trial.kh)
+              : fci_->form_sigma(trials[b]->second(), fci_->jop(), conv_zeros);
+          if (timed) kh->trial_total += ZKHContext::seconds(trial_start);
+        }
+        *sigci += *tsig;
+        for (size_t i = 0; i < trials[b]->second()->ij(); ++i) {
+          blas::ax_plus_y_n(-(fci_->energy(static_cast<int>(i)) - core_energy),
+                            trials[b]->second()->data(i)->data(),
+                            trials[b]->second()->data(i)->size(),
+                            sigci->data(i)->data());
+        }
+        sigci->scale(inv_lam2);
+        sigmacis[b] = std::move(sigci);
+      }
+    } else {
+      for (size_t b = 0; b < B; ++b)
+        sigmacis[b] = civector_->clone();
+    }
+  }
+  for (size_t b = 0; b < B; ++b)
+    outs[b] = make_shared<PairFile<Matrix,Dvec>>(sigmaorbs[b], sigmacis[b]);
+  return outs;
 }
 
 shared_ptr<PairFile<Matrix,Dvec>>
@@ -4420,4 +7240,169 @@ shared_ptr<Matrix> CPCASSCF::compute_amat_from_rdms(shared_ptr<RDM<1>> rdm1t, sh
   }
 
   return amat;
+}
+
+vector<shared_ptr<Matrix>> CPCASSCF::compute_amat_from_rdms_batch(
+    const vector<shared_ptr<RDM<1>>>& ones,
+    const vector<shared_ptr<RDM<2>>>& twos) const {
+  const size_t B = ones.size();
+  vector<shared_ptr<Matrix>> amats(B);
+  if (B == 0) return amats;
+
+  const ZOrbitalCache* zc = active_zorb_cache_;
+  ZOrbitalWork* zw = active_zorb_work_;
+  const size_t nmobasis = coeff_->mdim();
+  const int nclosed = ref_->nclosed();
+  const int nact = ref_->nact();
+  const size_t imax = static_cast<size_t>(numeric_limits<int>::max());
+  const bool fast_ok =
+      B >= 2 && zc && zw && zc->ready && nact > 0 && !zc->hj_act.empty() &&
+      halfj_ && halfj_->block().size() == 1 && halfj_->block(0)->asize() == zc->naux &&
+      zc->naux <= imax / static_cast<size_t>(nact) &&
+      B <= imax / std::max<size_t>(1, static_cast<size_t>(nact) * static_cast<size_t>(nact)) &&
+      (nclosed == 0 || B <= imax / static_cast<size_t>(nclosed));
+  if (!fast_ok) {
+    for (size_t b = 0; b < B; ++b)
+      amats[b] = compute_amat_from_rdms(ones[b], twos[b]);
+    return amats;
+  }
+
+  const bool prof = zprof().enabled;
+  const double ta0 = prof ? znow() : 0.0;
+  const size_t naux = zc->naux, nbas = zc->nbasis, nocca = zc->nocca;
+  const size_t na = static_cast<size_t>(nact);
+  const size_t na2 = na * na;
+  const size_t nc = static_cast<size_t>(nclosed);
+  const int i_naux = static_cast<int>(naux);
+  const int i_nbas = static_cast<int>(nbas);
+  const int i_nmo = static_cast<int>(nmobasis);
+  const int i_naux_act = static_cast<int>(naux * na);
+
+  for (size_t b = 0; b < B; ++b) amats[b] = make_shared<Matrix>(nmobasis, nmobasis);
+
+  // Symmetrize & pack rdm1 (nact x B*nact) and rdm2 (na2 x B*na2)
+  vector<double> rdm1_all(na2 * B);
+  vector<double> rdm2_all(na2 * na2 * B);
+  for (size_t b = 0; b < B; ++b) {
+    Matrix r1(nact, nact);
+    copy_n(ones[b]->data(), na2, r1.data());
+    r1.symmetrize();
+    copy_n(r1.data(), na2, rdm1_all.data() + b * na2);
+    copy_n(twos[b]->data(), na2 * na2, rdm2_all.data() + b * na2 * na2);
+  }
+
+  // Core Fock: one BLAS-3 DGEMM core_fock_act * rdm1_all
+  vector<double> cf_all(nmobasis * B * na, 0.0);
+  dgemm_("N", "N", i_nmo, static_cast<int>(B * na), nact,
+         2.0, zc->core_fock_act->data(), i_nmo,
+         rdm1_all.data(), nact,
+         0.0, cf_all.data(), i_nmo);
+
+  // 2RDM contribution: one fb_aa * rdm2_all, one hj_act^T * fulld_all, one coeff^T * tmp_act_all
+  vector<double> fulld_all(naux * B * na2, 0.0);
+  dgemm_("N", "N", i_naux, static_cast<int>(B * na2), static_cast<int>(na2),
+         1.0, zc->fb_aa.data(), i_naux,
+         rdm2_all.data(), static_cast<int>(na2),
+         0.0, fulld_all.data(), i_naux);
+  vector<double> tmp_act_all(nbas * B * na, 0.0);
+  dgemm_("T", "N", i_nbas, static_cast<int>(B * na), i_naux_act,
+         1.0, zc->hj_act.data(), i_naux_act,
+         fulld_all.data(), i_naux_act,
+         0.0, tmp_act_all.data(), i_nbas);
+  dgemm_("T", "N", i_nmo, static_cast<int>(B * na), i_nbas,
+         2.0, coeff_->data(), i_nbas,
+         tmp_act_all.data(), i_nbas,
+         1.0, cf_all.data(), i_nmo);
+  for (size_t b = 0; b < B; ++b) {
+    blas::ax_plus_y_n(1.0, cf_all.data() + b * nmobasis * na,
+                      nmobasis * na, amats[b]->element_ptr(0, nclosed));
+  }
+  const double ta3 = prof ? znow() : 0.0;
+
+  if (nclosed > 0) {
+    // Coulomb: tmp0_all(naux, B) = fb_aa * rdm1_all, stream halfj_ ONCE across all B vectors
+    vector<double> tmp0_all(naux * B, 0.0);
+    dgemm_("N", "N", i_naux, static_cast<int>(B), static_cast<int>(na2),
+           1.0, zc->fb_aa.data(), i_naux,
+           rdm1_all.data(), static_cast<int>(na2),
+           0.0, tmp0_all.data(), i_naux);
+    vector<double> tmp_cn(nc * B * nbas, 0.0);
+    const double* hj_ptr = halfj_->block(0)->data();
+    const int nth_c = std::max<int>(1, ::bagel::thread_budget::worker_threads());
+    bool do_par_c = (nth_c > 1 && nbas >= 16);
+#ifdef _OPENMP
+    if (omp_in_parallel()) do_par_c = false;
+    #pragma omp parallel num_threads(nth_c) if (do_par_c)
+#endif
+    {
+      LocalMKLGuard mkl_guard(do_par_c);
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t mu = 0; mu < nbas; ++mu) {
+        dgemm_("T", "N", nclosed, static_cast<int>(B), i_naux,
+               1.0, hj_ptr + mu * naux * nocca, i_naux,
+               tmp0_all.data(), i_naux,
+               0.0, tmp_cn.data() + mu * nc * B, nclosed);
+      }
+    }
+    vector<double> fockz_all(nbas * B * nc, 0.0);
+    for (size_t b = 0; b < B; ++b) {
+      double* fz_b = fockz_all.data() + b * nbas * nc;
+      for (size_t i = 0; i < nc; ++i)
+        for (size_t mu = 0; mu < nbas; ++mu)
+          fz_b[mu + nbas * i] = tmp_cn[i + nc * (b + B * mu)];
+    }
+
+    const double ta4 = prof ? znow() : 0.0;
+    // Exchange: parallel over closed i, one fb_ai[i] * rdm1_all -> one hj_act^T * hd_all
+    vector<double> hd_all(naux * na * B * nc, 0.0);
+    const double* fbai = zc->fb_ai.data();
+    const int nth = std::min<int>(std::max<int>(1, ::bagel::thread_budget::worker_threads()), nclosed);
+    bool do_par = (nth > 1 && nclosed >= 4);
+#ifdef _OPENMP
+    if (omp_in_parallel()) do_par = false;
+    #pragma omp parallel num_threads(nth) if (do_par)
+#endif
+    {
+      LocalMKLGuard mkl_guard(do_par);
+      vector<double> hd_tmp(naux * B * na);
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (int i = 0; i < nclosed; ++i) {
+        dgemm_("N", "N", i_naux, static_cast<int>(B * na), nact,
+               1.0, fbai + static_cast<size_t>(i) * naux * na, i_naux,
+               rdm1_all.data(), nact,
+               0.0, hd_tmp.data(), i_naux);
+        for (size_t b = 0; b < B; ++b) {
+          copy_n(hd_tmp.data() + b * naux * na, naux * na,
+                 hd_all.data() + (b * nc + static_cast<size_t>(i)) * naux * na);
+        }
+      }
+    }
+    dgemm_("T", "N", i_nbas, static_cast<int>(B * nc), i_naux_act,
+           -0.5, zc->hj_act.data(), i_naux_act,
+           hd_all.data(), i_naux_act,
+           1.0, fockz_all.data(), i_nbas);
+    vector<double> fmo_all(nmobasis * B * nc, 0.0);
+    dgemm_("T", "N", i_nmo, static_cast<int>(B * nc), i_nbas,
+           4.0, coeff_->data(), i_nbas,
+           fockz_all.data(), i_nbas,
+           0.0, fmo_all.data(), i_nmo);
+    for (size_t b = 0; b < B; ++b) {
+      blas::ax_plus_y_n(1.0, fmo_all.data() + b * nmobasis * nc,
+                        nmobasis * nc, amats[b]->data());
+    }
+    if (prof) {
+      const double ta5 = znow();
+      zprof().amat_coul += ta4 - ta3;
+      zprof().amat_exch += ta5 - ta4;
+    }
+  }
+  if (prof) {
+    zprof().amat_2rdm += ta3 - ta0;
+    zprof().amat_total += znow() - ta0;
+  }
+  return amats;
 }
