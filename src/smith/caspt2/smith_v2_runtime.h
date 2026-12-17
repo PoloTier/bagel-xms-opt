@@ -20,8 +20,10 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -3270,6 +3272,1831 @@ inline void execute_step_ref(ExecState& st, const StepRef& sr) {
   }
 }
 
+struct V2SlotMetaKey {
+  const StepRef* steps_ptr = nullptr;
+  const GemmSpec* gemms_ptr = nullptr;
+  int num_steps = 0;
+  int num_slots = 0;
+  bool diagonal = false;
+  bool has_weight = false;
+  bool pair_k40 = false;
+  bool operator==(const V2SlotMetaKey& o) const noexcept {
+    return steps_ptr == o.steps_ptr && gemms_ptr == o.gemms_ptr &&
+           num_steps == o.num_steps && num_slots == o.num_slots &&
+           diagonal == o.diagonal && has_weight == o.has_weight && pair_k40 == o.pair_k40;
+  }
+};
+
+struct V2SlotMeta {
+  std::vector<bool> used_any;
+  std::vector<bool> lazy_large_gamma;
+};
+
+class V2SlotMetaCache {
+  std::mutex mu_;
+  std::list<std::pair<V2SlotMetaKey, std::shared_ptr<const V2SlotMeta>>> lru_;
+ public:
+  static V2SlotMetaCache& instance() {
+    static V2SlotMetaCache c;
+    return c;
+  }
+  std::shared_ptr<const V2SlotMeta> get_or_build(
+      const PlanTable& table, bool diagonal, bool has_weight, bool pair_k40) {
+    V2SlotMetaKey key;
+    key.steps_ptr = table.steps;
+    key.gemms_ptr = table.gemms;
+    key.num_steps = table.num_steps;
+    key.num_slots = table.num_slots;
+    key.diagonal = diagonal;
+    key.has_weight = has_weight;
+    key.pair_k40 = pair_k40;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+        if (it->first == key) {
+          auto res = it->second;
+          if (it != lru_.begin()) lru_.splice(lru_.begin(), lru_, it);
+          return res;
+        }
+      }
+    }
+
+    auto meta = std::make_shared<V2SlotMeta>();
+    meta->used_any.assign(static_cast<size_t>(table.num_slots), false);
+    std::vector<bool> used_small(static_cast<size_t>(table.num_slots), false);
+    std::vector<bool> used_large(static_cast<size_t>(table.num_slots), false);
+
+    auto mark_weight = [&](const WeightExpr& w) {
+      for (int ti = 0; ti < w.n_terms; ++ti) {
+        for (int ai = 0; ai < w.terms[ti].n_atoms; ++ai) {
+          if (w.terms[ti].atoms[ai].kind == 2) {
+            const int sid = w.terms[ti].atoms[ai].id;
+            meta->used_any[sid] = true;
+            used_small[sid] = true;
+          }
+        }
+      }
+    };
+    auto mark_ov = [&](const OperandViewDesc& ov) {
+      if (!ov.is_linear_comb) {
+        if (ov.direct_slot >= 0) {
+          meta->used_any[ov.direct_slot] = true;
+          if (ov.rank >= 6) used_large[ov.direct_slot] = true;
+          else used_small[ov.direct_slot] = true;
+        }
+      } else {
+        for (int i = 0; i < ov.n_terms; ++i) {
+          const LinearTermSpec& lt = ov.terms[i];
+          if (!guard_active(lt.guard, diagonal, has_weight)) continue;
+          meta->used_any[lt.tensor_slot] = true;
+          if (ov.rank >= 6) used_large[lt.tensor_slot] = true;
+          else used_small[lt.tensor_slot] = true;
+          mark_weight(lt.weight);
+        }
+      }
+    };
+    auto mark_gemm = [&](const GemmSpec& g) {
+      if (!guard_active(g.guard, diagonal, has_weight)) return;
+      if (!operand_view_has_active_term(g.opA, diagonal, has_weight) ||
+          !operand_view_has_active_term(g.opB, diagonal, has_weight)) {
+        return;
+      }
+      mark_ov(g.opA);
+      mark_ov(g.opB);
+      mark_weight(g.outer_weight);
+    };
+    auto mark_linear = [&](const LinearSpec& ls) {
+      for (int i = 0; i < ls.n_terms; ++i) {
+        if (!guard_active(ls.terms[i].guard, diagonal, has_weight)) continue;
+        meta->used_any[ls.terms[i].tensor_slot] = true;
+        used_small[ls.terms[i].tensor_slot] = true;
+        mark_weight(ls.terms[i].weight);
+      }
+    };
+
+    for (int si = 0; si < table.num_steps; ++si) {
+      const StepRef& sr = table.steps[si];
+      if (sr.kind == 2) {
+        mark_gemm(table.gemms[sr.sub_idx]);
+      } else if (sr.kind == 3) {
+        mark_linear(table.linears[sr.sub_idx]);
+      } else if (sr.kind == 4) {
+        const DdotSpec& d = table.ddots[sr.sub_idx];
+        if (!guard_active(d.guard, diagonal, has_weight)) continue;
+        if (!operand_view_has_active_term(d.opA, diagonal, has_weight) ||
+            (!d.is_unary_trace && !operand_view_has_active_term(d.opB, diagonal, has_weight))) {
+          continue;
+        }
+        mark_ov(d.opA);
+        if (!d.is_unary_trace) mark_ov(d.opB);
+        mark_weight(d.outer_weight);
+      } else if (sr.kind == 5) {
+        const PairedSpec& ps = table.paireds[sr.sub_idx];
+        if (pair_k40) {
+          for (int i = 0; i < ps.hg_count; ++i) mark_gemm(table.gemms[ps.hg_start + i]);
+          if (ps.hl_idx >= 0) mark_linear(table.linears[ps.hl_idx]);
+        } else {
+          for (int i = 0; i < ps.fg_count; ++i) mark_gemm(table.gemms[ps.fg_start + i]);
+          if (ps.fl_idx >= 0) mark_linear(table.linears[ps.fl_idx]);
+        }
+      } else if (sr.kind == 6) {
+        const OpaqueSpec& op = table.opaques[sr.sub_idx];
+        if (!guard_active(op.guard, diagonal, has_weight)) continue;
+        for (int i = 0; i < op.n_inputs; ++i) {
+          meta->used_any[op.input_slots[i]] = true;
+          used_small[op.input_slots[i]] = true;
+        }
+      } else if (sr.kind == 7) {
+        const StreamChainSpec& sc = table.streams[sr.sub_idx];
+        for (int pi = 0; pi < sc.prod_count; ++pi) {
+          const StreamProdSpec& pr = table.stream_prods[sc.prod_start + pi];
+          if (pr.kind == 0) mark_gemm(table.gemms[pr.op_idx]);
+          else mark_linear(table.linears[pr.op_idx]);
+        }
+        for (int ski = 0; ski < sc.sink_count; ++ski) {
+          const StreamSinkSpec& sk = table.stream_sinks[sc.sink_start + ski];
+          if (sk.kind == 0) mark_gemm(table.gemms[sk.op_idx]);
+          else mark_linear(table.linears[sk.op_idx]);
+        }
+      }
+    }
+
+    meta->lazy_large_gamma.assign(static_cast<size_t>(table.num_slots), false);
+    for (int i = table.first_ext; i < table.first_ext + table.num_ext; ++i) {
+      meta->lazy_large_gamma[i] = used_large[i] && !used_small[i] && (parse_gamma_id(table.tensor_names[i]) >= 0);
+    }
+
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+      if (it->first == key) return it->second;
+    }
+    lru_.emplace_front(key, meta);
+    while (lru_.size() > 64) lru_.pop_back();
+    return meta;
+  }
+};
+
+struct CachedGemmTiles {
+  bool built = false;
+  bool eligible = false;
+  bool run_serial_small = false;
+  std::vector<std::array<Index, 8>> out_tiles;
+  std::vector<std::array<Index, 8>> k_tiles;
+};
+
+struct CachedLinearTiles {
+  bool built = false;
+  bool any_active_term = false;
+  bool run_serial_small = false;
+  std::vector<std::array<Index, 8>> out_tiles;
+};
+
+struct CachedDdotTiles {
+  bool built = false;
+  bool eligible = false;
+  int opA_axes[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  int opB_axes[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  std::vector<std::array<Index, 8>> k_tiles;
+};
+
+struct CachedPairJob {
+  int i0, i1, i2, i3;
+  bool diag;
+};
+
+struct CachedPairedTiles {
+  bool built = false;
+  bool skip_out = false;
+  bool use_paired_fast = false;
+  std::vector<CachedPairJob> jobs;
+  std::vector<std::vector<std::array<Index, 8>>> half_ktiles;
+};
+
+struct CachedPrivGroupMeta {
+  int slot = -1;
+  int rank = 0;
+  int spaces[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  int nblk[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+  std::vector<std::vector<size_t>> blk_keys;
+  std::vector<std::array<Index, 8>> tiles;
+  std::vector<size_t> offsets;
+  size_t total_elems = 0;
+  size_t offset_of(const Index* idx) const {
+    size_t tid = 0;
+    for (int i = 0; i < rank; ++i) {
+      const size_t k = idx[i].key();
+      const auto& kv = blk_keys[static_cast<size_t>(i)];
+      size_t ord = k - kv[0];
+      if (ord >= static_cast<size_t>(nblk[i]) || kv[ord] != k) {
+        ord = 0;
+        for (int b = 0; b < nblk[i]; ++b) {
+          if (kv[static_cast<size_t>(b)] == k) { ord = static_cast<size_t>(b); break; }
+        }
+      }
+      tid = tid * static_cast<size_t>(nblk[i]) + ord;
+    }
+    return offsets[tid];
+  }
+};
+
+struct CachedStreamOuterJob {
+  bool is_swap = false;
+  bool same_uv = false;
+  std::array<Index, 4> tup1{};
+  std::array<Index, 4> tup2{};
+};
+
+struct CachedStreamTiles {
+  bool built = false;
+  bool use_stream = false;
+  int n_stream = 0;
+  int stream_axes[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  int n_nonstream = 0;
+  int nonstream_axes[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  int ns_spaces[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  int ns_nblk[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+  std::vector<std::array<Index, 8>> nonstream_tiles;
+  std::vector<std::vector<std::array<Index, 8>>> prod_ktiles;
+  std::vector<std::array<Index, 4>> inner_tuples;
+  std::vector<CachedStreamOuterJob> jobs;
+  std::vector<CachedPrivGroupMeta> pmetas;
+};
+
+struct V2TopologyPlan {
+  bool use_schur_filter = false;
+  std::vector<uint8_t> schur_step_live;
+  std::vector<uint8_t> schur_ext_needed;
+  bool has_active_opaque = false;
+  std::vector<CachedGemmTiles> gemms;
+  std::vector<CachedLinearTiles> linears;
+  std::vector<CachedDdotTiles> ddots;
+  std::vector<CachedPairedTiles> paireds;
+  std::vector<CachedStreamTiles> streams;
+};
+
+struct V2TopologyPlanKey {
+  const StepRef* steps_ptr = nullptr;
+  const GemmSpec* gemms_ptr = nullptr;
+  int num_steps = 0;
+  int num_slots = 0;
+  bool diag_fock = false;
+  bool diagonal = false;
+  bool has_weight = false;
+  bool pair_k40 = false;
+  bool skip_aibj_out = false;
+  bool only_aibj_in = false;
+  int stream_mode = 0;
+  bool small_work = false;
+  std::vector<size_t> pindex_sig;
+
+  bool operator==(const V2TopologyPlanKey& o) const noexcept {
+    return steps_ptr == o.steps_ptr && gemms_ptr == o.gemms_ptr &&
+           num_steps == o.num_steps && num_slots == o.num_slots &&
+           diag_fock == o.diag_fock && diagonal == o.diagonal &&
+           has_weight == o.has_weight && pair_k40 == o.pair_k40 &&
+           skip_aibj_out == o.skip_aibj_out && only_aibj_in == o.only_aibj_in &&
+           stream_mode == o.stream_mode && small_work == o.small_work &&
+           pindex_sig == o.pindex_sig;
+  }
+};
+
+class V2TopologyPlanCache {
+  std::mutex mu_;
+  std::list<std::pair<V2TopologyPlanKey, std::shared_ptr<const V2TopologyPlan>>> lru_;
+
+  static std::vector<size_t> make_pindex_sig(const std::array<std::shared_ptr<const IndexRange>, 3>& pindex) {
+    std::vector<size_t> sig;
+    sig.reserve(64);
+    for (int sp = 0; sp < 3; ++sp) {
+      const IndexRange& ir = *pindex[static_cast<size_t>(sp)];
+      sig.push_back(static_cast<size_t>(ir.nblock()));
+      sig.push_back(static_cast<size_t>(ir.size()));
+      for (const auto& blk : ir.range()) {
+        sig.push_back(blk.offset());
+        sig.push_back(blk.size());
+        sig.push_back(blk.key());
+      }
+    }
+    return sig;
+  }
+
+  static void build_gemm_entry(const PlanTable& table,
+                               const std::array<std::shared_ptr<const IndexRange>, 3>& pindex,
+                               const bool diagonal, const bool has_weight, const bool small_work,
+                               const int gidx, V2TopologyPlan& plan) {
+    if (gidx < 0 || static_cast<size_t>(gidx) >= plan.gemms.size()) return;
+    CachedGemmTiles& cg = plan.gemms[static_cast<size_t>(gidx)];
+    if (cg.built) return;
+    cg.built = true;
+    const GemmSpec& g = table.gemms[gidx];
+    if (!guard_active(g.guard, diagonal, has_weight)) return;
+    if (should_skip_aibj_output_table(table, g.target_slot, g.out_rank, g.out_spaces)) return;
+    if (!operand_view_has_active_term(g.opA, diagonal, has_weight) ||
+        !operand_view_has_active_term(g.opB, diagonal, has_weight)) {
+      return;
+    }
+    cg.eligible = true;
+    enumerate_tiles<8>(pindex, g.out_rank, g.out_spaces, cg.out_tiles);
+    enumerate_tiles<8>(pindex, g.k_rank, g.k_spaces, cg.k_tiles);
+    size_t est_ops = 1;
+    if (small_work) {
+      for (int i = 0; i < g.out_rank; ++i) est_ops *= static_cast<size_t>(pindex[g.out_spaces[i]]->size());
+      for (int i = 0; i < g.k_rank; ++i) est_ops *= static_cast<size_t>(pindex[g.k_spaces[i]]->size());
+    }
+    cg.run_serial_small = small_work && (est_ops < 65536ULL);
+  }
+
+  static void build_linear_entry(const PlanTable& table,
+                                 const std::array<std::shared_ptr<const IndexRange>, 3>& pindex,
+                                 const bool diagonal, const bool has_weight, const bool small_work,
+                                 const int lidx, V2TopologyPlan& plan) {
+    if (lidx < 0 || static_cast<size_t>(lidx) >= plan.linears.size()) return;
+    CachedLinearTiles& cl = plan.linears[static_cast<size_t>(lidx)];
+    if (cl.built) return;
+    cl.built = true;
+    const LinearSpec& ls = table.linears[lidx];
+    if (should_skip_aibj_output_table(table, ls.target_slot, ls.out_rank, ls.out_spaces)) return;
+    bool any = false;
+    for (int i = 0; i < ls.n_terms; ++i) {
+      if (guard_active(ls.terms[i].guard, diagonal, has_weight)) { any = true; break; }
+    }
+    cl.any_active_term = any;
+    if (!any || ls.out_rank == 0) return;
+    enumerate_tiles<8>(pindex, ls.out_rank, ls.out_spaces, cl.out_tiles);
+    size_t est_ops = 1;
+    if (small_work) {
+      for (int i = 0; i < ls.out_rank; ++i) est_ops *= static_cast<size_t>(pindex[ls.out_spaces[i]]->size());
+      est_ops *= static_cast<size_t>(std::max<int>(1, ls.n_terms));
+    }
+    cl.run_serial_small = small_work && (est_ops < 65536ULL);
+  }
+
+  static void build_ddot_entry(const PlanTable& table,
+                               const std::array<std::shared_ptr<const IndexRange>, 3>& pindex,
+                               const bool diagonal, const bool has_weight,
+                               const int didx, V2TopologyPlan& plan) {
+    if (didx < 0 || static_cast<size_t>(didx) >= plan.ddots.size()) return;
+    CachedDdotTiles& cd = plan.ddots[static_cast<size_t>(didx)];
+    if (cd.built) return;
+    cd.built = true;
+    const DdotSpec& d = table.ddots[didx];
+    if (!guard_active(d.guard, diagonal, has_weight)) return;
+    if (!operand_view_has_active_term(d.opA, diagonal, has_weight) ||
+        (!d.is_unary_trace && !operand_view_has_active_term(d.opB, diagonal, has_weight))) {
+      return;
+    }
+    cd.eligible = true;
+    const int K = d.k_rank;
+    enumerate_tiles<8>(pindex, K, d.k_spaces, cd.k_tiles);
+    if (!d.is_unary_trace) {
+      for (int ki = 0; ki < K; ++ki) cd.opA_axes[d.opA_perm_to_k[ki]] = -1 - ki;
+      for (int ki = 0; ki < K; ++ki) cd.opB_axes[d.opB_perm_to_k[ki]] = -1 - ki;
+    } else {
+      for (int p = 0; p < d.opA.rank; ++p) cd.opA_axes[p] = -1 - d.opA_perm_to_k[p];
+    }
+  }
+
+  static void build_paired_entry(const PlanTable& table,
+                                 const std::array<std::shared_ptr<const IndexRange>, 3>& pindex,
+                                 const bool diagonal, const bool has_weight,
+                                 const bool pair_k40, const bool small_work,
+                                 const int pidx, V2TopologyPlan& plan) {
+    if (pidx < 0 || static_cast<size_t>(pidx) >= plan.paireds.size()) return;
+    CachedPairedTiles& cp = plan.paireds[static_cast<size_t>(pidx)];
+    if (cp.built) return;
+    cp.built = true;
+    const PairedSpec& ps = table.paireds[pidx];
+    if (should_skip_aibj_output_table(table, ps.target_slot, ps.out_rank, ps.out_spaces)) {
+      cp.skip_out = true;
+      return;
+    }
+    const IndexRange& r0 = *pindex[static_cast<size_t>(ps.out_spaces[0])];
+    const IndexRange& r1 = *pindex[static_cast<size_t>(ps.out_spaces[1])];
+    const IndexRange& r2 = *pindex[static_cast<size_t>(ps.out_spaces[2])];
+    const IndexRange& r3 = *pindex[static_cast<size_t>(ps.out_spaces[3])];
+    if (!pair_k40 || r0.nblock() != r2.nblock() || r1.nblock() != r3.nblock()) {
+      cp.use_paired_fast = false;
+      for (int i = 0; i < ps.fg_count; ++i)
+        build_gemm_entry(table, pindex, diagonal, has_weight, small_work, ps.fg_start + i, plan);
+      if (ps.fl_idx >= 0)
+        build_linear_entry(table, pindex, diagonal, has_weight, small_work, ps.fl_idx, plan);
+      return;
+    }
+    cp.use_paired_fast = true;
+    const int n0 = r0.nblock();
+    const int n1 = r1.nblock();
+    const int n01 = n0 * n1;
+    cp.jobs.reserve(static_cast<size_t>(n01) * static_cast<size_t>(n01 + 1) / 2);
+    for (int id01 = 0; id01 < n01; ++id01) {
+      const int i0 = id01 / n1;
+      const int i1 = id01 % n1;
+      for (int id23 = id01; id23 < n01; ++id23) {
+        const int i2 = id23 / n1;
+        const int i3 = id23 % n1;
+        cp.jobs.push_back(CachedPairJob{i0, i1, i2, i3, (id01 == id23)});
+      }
+    }
+    cp.half_ktiles.resize(static_cast<size_t>(ps.hg_count));
+    for (int i = 0; i < ps.hg_count; ++i) {
+      const GemmSpec& hg = table.gemms[ps.hg_start + i];
+      enumerate_tiles<8>(pindex, hg.k_rank, hg.k_spaces, cp.half_ktiles[static_cast<size_t>(i)]);
+    }
+  }
+
+  static void build_stream_entry(const PlanTable& table,
+                                 const std::array<std::shared_ptr<const IndexRange>, 3>& pindex,
+                                 const bool diagonal, const bool has_weight,
+                                 const bool pair_k40, const int stream_mode, const bool small_work,
+                                 const int sidx, const char* step_label, V2TopologyPlan& plan) {
+    if (sidx < 0 || static_cast<size_t>(sidx) >= plan.streams.size()) return;
+    CachedStreamTiles& cs = plan.streams[static_cast<size_t>(sidx)];
+    if (cs.built) return;
+    cs.built = true;
+    const StreamChainSpec& sc = table.streams[sidx];
+    auto prep_fallback = [&]() {
+      cs.use_stream = false;
+      for (int fi = 0; fi < sc.fb_count; ++fi) {
+        const StepRef& fsr = table.fallback_steps[sc.fb_start + fi];
+        if (fsr.kind == 2) build_gemm_entry(table, pindex, diagonal, has_weight, small_work, fsr.sub_idx, plan);
+        else if (fsr.kind == 3) build_linear_entry(table, pindex, diagonal, has_weight, small_work, fsr.sub_idx, plan);
+        else if (fsr.kind == 4) build_ddot_entry(table, pindex, diagonal, has_weight, fsr.sub_idx, plan);
+        else if (fsr.kind == 5) build_paired_entry(table, pindex, diagonal, has_weight, pair_k40, small_work, fsr.sub_idx, plan);
+      }
+    };
+
+    bool tier_ok = false;
+    if (sc.ownership == 0) tier_ok = (stream_mode >= 1);
+    else if (sc.ownership == 1) tier_ok = (stream_mode >= 2);
+    else tier_ok = (stream_mode >= 3);
+    if (!tier_ok || !auto_rt::v2_stream_label_allowed(step_label)) {
+      prep_fallback();
+      return;
+    }
+    if (sc.ownership == 1) {
+      if (sc.n_outer != 2 ||
+          pindex[sc.temp_spaces[sc.outer_axes[0]]]->nblock() !=
+              pindex[sc.temp_spaces[sc.outer_axes[1]]]->nblock()) {
+        prep_fallback();
+        return;
+      }
+    }
+    cs.n_stream = sc.n_outer + sc.n_inner;
+    bool is_stream_ax[8] = {false, false, false, false, false, false, false, false};
+    for (int i = 0; i < sc.n_outer; ++i) {
+      cs.stream_axes[i] = sc.outer_axes[i];
+      is_stream_ax[sc.outer_axes[i]] = true;
+    }
+    for (int i = 0; i < sc.n_inner; ++i) {
+      cs.stream_axes[sc.n_outer + i] = sc.inner_axes[i];
+      is_stream_ax[sc.inner_axes[i]] = true;
+    }
+    cs.n_nonstream = 0;
+    for (int ax = 0; ax < sc.temp_rank; ++ax) {
+      if (!is_stream_ax[ax]) {
+        cs.nonstream_axes[cs.n_nonstream] = ax;
+        cs.ns_spaces[cs.n_nonstream] = sc.temp_spaces[ax];
+        cs.ns_nblk[cs.n_nonstream] = pindex[cs.ns_spaces[cs.n_nonstream]]->nblock();
+        ++cs.n_nonstream;
+      }
+    }
+    size_t max_slab_elems = 1;
+    for (int i = 0; i < cs.n_stream; ++i) {
+      size_t mb = 0;
+      for (const auto& idx : *pindex[sc.temp_spaces[cs.stream_axes[i]]]) mb = std::max<size_t>(mb, idx.size());
+      max_slab_elems *= std::max<size_t>(1, mb);
+    }
+    for (int i = 0; i < cs.n_nonstream; ++i) {
+      max_slab_elems *= static_cast<size_t>(pindex[cs.ns_spaces[i]]->size());
+    }
+    if (max_slab_elems * sizeof(double) > 16ULL * 1024ULL * 1024ULL) {
+      prep_fallback();
+      return;
+    }
+
+    cs.pmetas.resize(static_cast<size_t>(sc.n_priv_groups));
+    size_t total_priv_bytes_per_thread = 0;
+    for (int pg = 0; pg < sc.n_priv_groups; ++pg) {
+      CachedPrivGroupMeta& pm = cs.pmetas[static_cast<size_t>(pg)];
+      pm.slot = sc.priv_slots[pg];
+      pm.rank = sc.priv_ranks[pg];
+      pm.blk_keys.resize(static_cast<size_t>(pm.rank));
+      for (int d = 0; d < pm.rank; ++d) {
+        pm.spaces[d] = sc.priv_spaces[pg][d];
+        const IndexRange& rng = *pindex[pm.spaces[d]];
+        pm.nblk[d] = rng.nblock();
+        pm.blk_keys[static_cast<size_t>(d)].reserve(static_cast<size_t>(pm.nblk[d]));
+        for (const auto& blk : rng.range()) pm.blk_keys[static_cast<size_t>(d)].push_back(blk.key());
+      }
+      enumerate_tiles<8>(pindex, pm.rank, pm.spaces, pm.tiles);
+      pm.offsets.resize(pm.tiles.size());
+      size_t cur = 0;
+      for (size_t ti = 0; ti < pm.tiles.size(); ++ti) {
+        pm.offsets[ti] = cur;
+        size_t blk_el = 1;
+        for (int d = 0; d < pm.rank; ++d) blk_el *= pm.tiles[ti][d].size();
+        cur += blk_el;
+      }
+      pm.total_elems = cur;
+      total_priv_bytes_per_thread += cur * sizeof(double);
+    }
+    if (total_priv_bytes_per_thread > 16ULL * 1024ULL * 1024ULL) {
+      cs.pmetas.clear();
+      prep_fallback();
+      return;
+    }
+
+    cs.use_stream = true;
+    enumerate_tiles<8>(pindex, cs.n_nonstream, cs.ns_spaces, cs.nonstream_tiles);
+    cs.prod_ktiles.resize(static_cast<size_t>(sc.prod_count));
+    for (int pi = 0; pi < sc.prod_count; ++pi) {
+      const StreamProdSpec& pr = table.stream_prods[sc.prod_start + pi];
+      if (pr.kind == 0) {
+        const GemmSpec& pg = table.gemms[pr.op_idx];
+        enumerate_tiles<8>(pindex, pg.k_rank, pg.k_spaces, cs.prod_ktiles[static_cast<size_t>(pi)]);
+      }
+    }
+    {
+      std::array<Index, 4> cur{};
+      std::function<void(int)> dfs_in = [&](int d) {
+        if (d == sc.n_inner) { cs.inner_tuples.push_back(cur); return; }
+        for (const auto& idx : *pindex[sc.temp_spaces[sc.inner_axes[d]]]) {
+          cur[d] = idx;
+          dfs_in(d + 1);
+        }
+      };
+      dfs_in(0);
+    }
+    if (sc.ownership == 1) {
+      const auto& bv0 = pindex[sc.temp_spaces[sc.outer_axes[0]]]->range();
+      const auto& bv1 = pindex[sc.temp_spaces[sc.outer_axes[1]]]->range();
+      const size_t nb = bv0.size();
+      cs.jobs.reserve(nb * (nb + 1) / 2);
+      for (size_t u = 0; u < nb; ++u) {
+        for (size_t v = u; v < nb; ++v) {
+          CachedStreamOuterJob jb;
+          jb.is_swap = true;
+          jb.same_uv = (u == v);
+          jb.tup1[0] = bv0[u];
+          jb.tup1[1] = bv1[v];
+          if (u < v) {
+            jb.tup2[0] = bv0[v];
+            jb.tup2[1] = bv1[u];
+          }
+          cs.jobs.push_back(jb);
+        }
+      }
+    } else {
+      std::array<Index, 4> cur{};
+      std::function<void(int)> dfs_out = [&](int d) {
+        if (d == sc.n_outer) {
+          CachedStreamOuterJob jb;
+          jb.tup1 = cur;
+          cs.jobs.push_back(jb);
+          return;
+        }
+        for (const auto& idx : *pindex[sc.temp_spaces[sc.outer_axes[d]]]) {
+          cur[d] = idx;
+          dfs_out(d + 1);
+        }
+      };
+      dfs_out(0);
+    }
+  }
+
+ public:
+  static V2TopologyPlanCache& instance() {
+    static V2TopologyPlanCache c;
+    return c;
+  }
+
+  std::shared_ptr<const V2TopologyPlan> get_or_build(
+      const PlanTable& table,
+      const std::array<std::shared_ptr<const IndexRange>, 3>& pindex,
+      const bool diagonal,
+      const bool has_weight,
+      const bool pair_k40) {
+    const int stream_mode = auto_rt::v2_stream_mode();
+    const bool small_work = auto_rt::v2_small_work_enabled();
+    V2TopologyPlanKey key;
+    key.steps_ptr = table.steps;
+    key.gemms_ptr = table.gemms;
+    key.num_steps = table.num_steps;
+    key.num_slots = table.num_slots;
+    key.diag_fock = table.diag_fock;
+    key.diagonal = diagonal;
+    key.has_weight = has_weight;
+    key.pair_k40 = pair_k40;
+    key.skip_aibj_out = detail_schur::tls_skip_aibj_output();
+    key.only_aibj_in = detail_schur::tls_only_aibj_input();
+    key.stream_mode = stream_mode;
+    key.small_work = small_work;
+    key.pindex_sig = make_pindex_sig(pindex);
+
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+        if (it->first == key) {
+          auto res = it->second;
+          if (it != lru_.begin()) lru_.splice(lru_.begin(), lru_, it);
+          return res;
+        }
+      }
+    }
+
+    auto plan = std::make_shared<V2TopologyPlan>();
+    plan->use_schur_filter = build_schur_active_plan(
+        table, diagonal, has_weight, pair_k40, plan->schur_step_live, plan->schur_ext_needed);
+
+    // Determine max sub-indices across all reachable steps (main, paired fallbacks, stream fallbacks).
+    int max_g = -1, max_l = -1, max_d = -1, max_p = -1, max_s = -1;
+    auto scan_step = [&](const StepRef& sr) {
+      if (sr.kind == 2) max_g = std::max<int>(max_g, sr.sub_idx);
+      else if (sr.kind == 3) max_l = std::max<int>(max_l, sr.sub_idx);
+      else if (sr.kind == 4) max_d = std::max<int>(max_d, sr.sub_idx);
+      else if (sr.kind == 5) {
+        max_p = std::max<int>(max_p, sr.sub_idx);
+        const PairedSpec& ps = table.paireds[sr.sub_idx];
+        if (ps.fg_count > 0) max_g = std::max<int>(max_g, ps.fg_start + ps.fg_count - 1);
+        if (ps.fl_idx >= 0) max_l = std::max<int>(max_l, ps.fl_idx);
+      } else if (sr.kind == 6) {
+        if (guard_active(table.opaques[sr.sub_idx].guard, diagonal, has_weight))
+          plan->has_active_opaque = true;
+      } else if (sr.kind == 7) {
+        max_s = std::max<int>(max_s, sr.sub_idx);
+        const StreamChainSpec& sc = table.streams[sr.sub_idx];
+        for (int fi = 0; fi < sc.fb_count; ++fi) {
+          const StepRef& fsr = table.fallback_steps[sc.fb_start + fi];
+          if (fsr.kind == 2) max_g = std::max<int>(max_g, fsr.sub_idx);
+          else if (fsr.kind == 3) max_l = std::max<int>(max_l, fsr.sub_idx);
+          else if (fsr.kind == 4) max_d = std::max<int>(max_d, fsr.sub_idx);
+          else if (fsr.kind == 5) {
+            max_p = std::max<int>(max_p, fsr.sub_idx);
+            const PairedSpec& ps = table.paireds[fsr.sub_idx];
+            if (ps.fg_count > 0) max_g = std::max<int>(max_g, ps.fg_start + ps.fg_count - 1);
+            if (ps.fl_idx >= 0) max_l = std::max<int>(max_l, ps.fl_idx);
+          } else if (fsr.kind == 6) {
+            if (guard_active(table.opaques[fsr.sub_idx].guard, diagonal, has_weight))
+              plan->has_active_opaque = true;
+          }
+        }
+      }
+    };
+    for (int si = 0; si < table.num_steps; ++si) {
+      if (plan->use_schur_filter && !plan->schur_step_live[static_cast<size_t>(si)]) continue;
+      scan_step(table.steps[si]);
+    }
+
+    plan->gemms.resize(static_cast<size_t>(max_g + 1));
+    plan->linears.resize(static_cast<size_t>(max_l + 1));
+    plan->ddots.resize(static_cast<size_t>(max_d + 1));
+    plan->paireds.resize(static_cast<size_t>(max_p + 1));
+    plan->streams.resize(static_cast<size_t>(max_s + 1));
+
+    for (int si = 0; si < table.num_steps; ++si) {
+      if (plan->use_schur_filter && !plan->schur_step_live[static_cast<size_t>(si)]) continue;
+      const StepRef& sr = table.steps[si];
+      if (sr.kind == 2) build_gemm_entry(table, pindex, diagonal, has_weight, small_work, sr.sub_idx, *plan);
+      else if (sr.kind == 3) build_linear_entry(table, pindex, diagonal, has_weight, small_work, sr.sub_idx, *plan);
+      else if (sr.kind == 4) build_ddot_entry(table, pindex, diagonal, has_weight, sr.sub_idx, *plan);
+      else if (sr.kind == 5) build_paired_entry(table, pindex, diagonal, has_weight, pair_k40, small_work, sr.sub_idx, *plan);
+      else if (sr.kind == 7) build_stream_entry(table, pindex, diagonal, has_weight, pair_k40, stream_mode, small_work, sr.sub_idx, sr.label, *plan);
+    }
+
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+      if (it->first == key) return it->second;
+    }
+    lru_.emplace_front(std::move(key), plan);
+    while (lru_.size() > 64) lru_.pop_back();
+    return plan;
+  }
+};
+
+#if defined(_OPENMP) && !defined(SMITH_V2_MOCK_TENSOR)
+// Shared per-step control block for single persistent inner OpenMP execution across all V2 steps.
+// Written exclusively inside `#pragma omp single` (implicit barrier) and read by all team threads.
+struct PersistentTeamShared {
+  int gemm_mode = 0;  // 0=skip/already-done, 1=coalesced_g6, 2=par_out, 3=par_k
+  const double* cached_g6 = nullptr;
+  int lazy_slotA = -1;
+  int lazy_slotB = -1;
+  bool free_lazyA = false;
+  bool free_lazyB = false;
+  Tensor* dst_t = nullptr;
+  double* dst_base = nullptr;
+  double scalar_alpha = 1.0;
+
+  // Coalesced gamma6 shared buffers (reused across Gamma6 steps in the same queue)
+  std::vector<size_t> g6_col_offs;
+  std::vector<double> g6_b_all;
+  std::vector<double> g6_c_all;
+  size_t g6_k_dim = 0;
+  size_t g6_total_ext = 0;
+  size_t g6_nb = 0;
+  int g6_ext_ax = 0;
+
+  // k_tiles parallel reduction shared
+  double* k_accum_ptr = nullptr;
+
+  // Ddot shared partials
+  std::vector<double> ddot_partials;
+  double ddot_alpha = 0.0;
+  bool ddot_active = false;
+
+  // StreamingChain shared
+  bool stream_active = false;
+  std::vector<int> stream_lazy_slots;
+  std::vector<std::vector<double>> stream_priv_bufs;
+};
+
+inline void run_gemm_step_in_team(
+    ExecState& st,
+    const V2TopologyPlan& plan,
+    const int gidx,
+    PersistentTeamShared& sh,
+    ::bagel::thread_budget::ParallelExceptionSlot& pexc,
+    const int tid,
+    const int nteam,
+    auto_rt::AutoWorkspace& ws) {
+  const GemmSpec& g = st.table.gemms[gidx];
+  const CachedGemmTiles& cg = plan.gemms[static_cast<size_t>(gidx)];
+  if (!cg.eligible) return;
+
+  #pragma omp single
+  {
+    sh.gemm_mode = 0;
+    sh.cached_g6 = nullptr;
+    sh.lazy_slotA = -1;
+    sh.lazy_slotB = -1;
+    sh.free_lazyA = false;
+    sh.free_lazyB = false;
+    if (!pexc.has_exception()) {
+      pexc.run([&]() {
+        const bool has_eig_w = weight_has_eig(g.outer_weight);
+        const double scalar_alpha = has_eig_w
+            ? 1.0
+            : eval_weight_scalar(g.outer_weight, st.e0, st.scalar_vals.data());
+        if (!has_eig_w && scalar_alpha == 0.0) return;
+        sh.scalar_alpha = scalar_alpha;
+
+        const int lazy_slotA = (!g.opA.is_linear_comb) ? g.opA.direct_slot : -1;
+        const int lazy_slotB = (!g.opB.is_linear_comb) ? g.opB.direct_slot : -1;
+        sh.lazy_slotA = lazy_slotA;
+        sh.lazy_slotB = lazy_slotB;
+
+        const double* cached_gamma6 = nullptr;
+        if (g.is_gamma6 && g.nA == 6 && !g.opA.is_linear_comb) {
+          const int slotA = g.opA.direct_slot;
+          const int gid = parse_gamma_id(st.table.tensor_names[slotA]);
+          if (gid < 0) throw std::runtime_error("is_gamma6 operand is not a Gamma* tensor");
+          auto* rcache = static_cast<CASPT2::ResidualGammaCache*>(st.gamma_cache);
+          const IndexRange& act_rng = *st.pindex[1];
+          if (rcache != nullptr && act_rng.nblock() == 1 && act_rng.size() >= 4 &&
+              g.k_rank == 3 && g.out_rank == 4 && g.nM == 3 && g.nN == 1 && !g.opB.is_linear_comb &&
+              g.n_keigs == 0) {
+            const Index x = act_rng.front();
+            const size_t nact = static_cast<size_t>(x.size());
+            uint64_t lkey = static_cast<uint64_t>(gid);
+            lkey = (lkey * 1315423911ULL) ^ (g.transA ? 1ULL : 2ULL);
+            for (int i = 0; i < 6; ++i) {
+              int canon = 99;
+              if (g.opA_axes[i] >= 0) {
+                for (int mi = 0; mi < 3; ++mi) if (g.m_axes[mi] == g.opA_axes[i]) { canon = mi; break; }
+              } else {
+                for (int ki = 0; ki < 3; ++ki) if (-1 - g.k_order[ki] == g.opA_axes[i]) { canon = 3 + ki; break; }
+              }
+              lkey = (lkey * 33ULL) ^ static_cast<uint64_t>(canon + 16);
+            }
+            cached_gamma6 = rcache->packed_gamma6(
+                lkey, nact,
+                [&]() -> std::shared_ptr<Tensor> { return st.resolve_gamma(gid); },
+                [&](const Tensor& gamma, double* out_buf) {
+                  ExecState tmp_st = st;
+                  tmp_st.slots[slotA] = std::shared_ptr<Tensor>(
+                      const_cast<Tensor*>(&gamma), [](Tensor*) {});
+                  tmp_st.slot_bases[slotA] = gamma.storage_window().local_data();
+                  Index fake_out[8];
+                  for (int mi = 0; mi < 3; ++mi) fake_out[g.m_axes[mi]] = x;
+                  fake_out[g.n_axes[0]] = x;
+                  Index fake_k[8];
+                  for (int ki = 0; ki < 3; ++ki) fake_k[g.k_order[ki]] = x;
+                  int M = 0, N = 0, K = 0, n_tgtA = 0, n_tgtB = 0;
+                  int tgtA_tags[8], tgtB_tags[8];
+                  size_t tgtA_ext[8], tgtA_off[8], tgtB_ext[8], tgtB_off[8], mn_ext[8];
+                  build_gemm_pack_descriptors(
+                      g, fake_out, fake_k, M, N, K,
+                      n_tgtA, tgtA_tags, tgtA_ext, tgtA_off,
+                      n_tgtB, tgtB_tags, tgtB_ext, tgtB_off, mn_ext);
+                  std::vector<double> tmp_vec;
+                  const double* packed = pack_operand_view(
+                      tmp_st, g.opA, g.nA, g.opA_axes,
+                      n_tgtA, tgtA_tags, tgtA_ext, tgtA_off,
+                      fake_out, fake_k,
+                      false, 0, nullptr, g.k_order, tmp_vec, true, 1.0);
+                  std::copy_n(packed, static_cast<size_t>(M) * static_cast<size_t>(K), out_buf);
+                });
+          }
+        }
+        sh.cached_g6 = cached_gamma6;
+
+        if (!cached_gamma6 && lazy_slotA >= 0 && st.lazy_large_gamma[lazy_slotA] && !st.slots[lazy_slotA]) {
+          const int gid = parse_gamma_id(st.table.tensor_names[lazy_slotA]);
+          if (gid < 0) throw std::runtime_error("lazy_large_gamma opA is not a Gamma* tensor");
+          auto lazy_A = st.resolve_gamma(gid);
+          if (!lazy_A) throw std::runtime_error("resolve_gamma returned null for lazy opA");
+          st.slots[lazy_slotA] = std::move(lazy_A);
+          st.refresh_slot_base(lazy_slotA);
+          sh.free_lazyA = true;
+        } else if (!cached_gamma6 && lazy_slotA >= 0 && !st.slot_bases[lazy_slotA] && st.slots[lazy_slotA]) {
+          st.refresh_slot_base(lazy_slotA);
+        }
+
+        if (lazy_slotB >= 0 && st.lazy_large_gamma[lazy_slotB] && !st.slots[lazy_slotB]) {
+          const int gid = parse_gamma_id(st.table.tensor_names[lazy_slotB]);
+          if (gid < 0) throw std::runtime_error("lazy_large_gamma opB is not a Gamma* tensor");
+          auto lazy_B = st.resolve_gamma(gid);
+          if (!lazy_B) throw std::runtime_error("resolve_gamma returned null for lazy opB");
+          st.slots[lazy_slotB] = std::move(lazy_B);
+          st.refresh_slot_base(lazy_slotB);
+          sh.free_lazyB = true;
+        } else if (lazy_slotB >= 0 && !st.slot_bases[lazy_slotB] && st.slots[lazy_slotB]) {
+          st.refresh_slot_base(lazy_slotB);
+        }
+
+        sh.dst_t = st.slots[g.target_slot].get();
+        sh.dst_base = const_cast<double*>(st.slot_bases[g.target_slot]);
+
+        // Mode 1: L3-aware free-index coalescing for cached 6-index Gamma steps
+        if (cached_gamma6 && g.nN == 1 && g.k_rank == 3 && g.nM == 3 && cg.out_tiles.size() > 1) {
+          const int nact = st.pindex[1]->size();
+          const size_t k_dim = static_cast<size_t>(nact) * nact * nact;
+          const size_t gamma_bytes = k_dim * k_dim * sizeof(double);
+          const int ext_ax = g.n_axes[0];
+          const IndexRange& ext_rng = *st.pindex[static_cast<size_t>(g.out_spaces[ext_ax])];
+          if (CASPT2::residual_gamma_coalesce_enabled(gamma_bytes) && ext_rng.nblock() > 1 && mpi__->size() == 1) {
+            const auto& ext_blocks = ext_rng.range();
+            const size_t nb = ext_blocks.size();
+            sh.g6_col_offs.resize(nb);
+            size_t total_ext = 0;
+            for (size_t i = 0; i < nb; ++i) {
+              sh.g6_col_offs[i] = total_ext;
+              total_ext += ext_blocks[i].size();
+            }
+            sh.g6_k_dim = k_dim;
+            sh.g6_total_ext = total_ext;
+            sh.g6_nb = nb;
+            sh.g6_ext_ax = ext_ax;
+            if (sh.g6_b_all.size() < k_dim * total_ext) sh.g6_b_all.resize(k_dim * total_ext);
+            if (sh.g6_c_all.size() < k_dim * total_ext) sh.g6_c_all.resize(k_dim * total_ext);
+            sh.gemm_mode = 1;
+            return;
+          }
+        }
+
+        if (!cg.run_serial_small &&
+            (cg.out_tiles.size() >= 4 ||
+             (cg.out_tiles.size() >= 2 &&
+              (cg.out_tiles.size() >= static_cast<size_t>(nteam) || cg.k_tiles.size() < 2)))) {
+          sh.gemm_mode = 2;
+        } else if (!cg.run_serial_small && cg.k_tiles.size() >= 2) {
+          size_t max_out_sz = 1;
+          for (size_t ti = 0; ti < cg.out_tiles.size(); ++ti) {
+            size_t osz = 1;
+            for (int i = 0; i < g.out_rank; ++i) osz *= cg.out_tiles[ti][i].size();
+            max_out_sz = std::max<size_t>(max_out_sz, osz);
+          }
+          sh.k_accum_ptr = auto_rt::AutoWorkspace::ensure(
+              st.k_red_accum, static_cast<size_t>(nteam) * max_out_sz);
+          sh.gemm_mode = 3;
+        } else {
+          for (size_t ti = 0; ti < cg.out_tiles.size(); ++ti) {
+            const Index* out_idx = cg.out_tiles[ti].data();
+            double* dst_block = locate_block_mut(sh.dst_t, sh.dst_base, g.out_rank, out_idx);
+            execute_gemm_out_tile(st, g, out_idx, cg.k_tiles, dst_block, ws, false, cached_gamma6);
+          }
+          if (sh.free_lazyA) { st.slots[lazy_slotA].reset(); st.slot_bases[lazy_slotA] = nullptr; sh.free_lazyA = false; }
+          if (sh.free_lazyB) { st.slots[lazy_slotB].reset(); st.slot_bases[lazy_slotB] = nullptr; sh.free_lazyB = false; }
+          sh.gemm_mode = 0;
+        }
+      });
+    }
+  }  // implicit barrier
+
+  if (sh.gemm_mode == 1) {
+    const Index x = st.pindex[1]->front();
+    const int ext_ax = sh.g6_ext_ax;
+    const auto& ext_blocks = st.pindex[static_cast<size_t>(g.out_spaces[ext_ax])]->range();
+    const size_t nb = sh.g6_nb;
+    const size_t k_dim = sh.g6_k_dim;
+    const size_t total_ext = sh.g6_total_ext;
+
+    #pragma omp for schedule(static)
+    for (size_t bi = 0; bi < nb; ++bi) {
+      if (pexc.has_exception()) continue;
+      pexc.run([&]() {
+        Index fake_out[8];
+        for (int mi = 0; mi < 3; ++mi) fake_out[g.m_axes[mi]] = x;
+        fake_out[ext_ax] = ext_blocks[bi];
+        Index fake_k[8];
+        for (int ki = 0; ki < 3; ++ki) fake_k[g.k_order[ki]] = x;
+        int m_b = 0, n_b = 0, k_b = 0, nA_b = 0, nB_b = 0;
+        int tA[8], tB[8];
+        size_t eA[8], oA[8], eB[8], oB[8], mn_b[8];
+        build_gemm_pack_descriptors(g, fake_out, fake_k, m_b, n_b, k_b, nA_b, tA, eA, oA, nB_b, tB, eB, oB, mn_b);
+        const double* ptrB = pack_operand_view(
+            st, g.opB, g.nB, g.opB_axes,
+            nB_b, tB, eB, oB, fake_out, fake_k,
+            false, 0, nullptr, g.k_order, ws.b1);
+        const size_t ne = ext_blocks[bi].size();
+        if (!g.transB) {
+          std::copy_n(ptrB, k_dim * ne, sh.g6_b_all.data() + sh.g6_col_offs[bi] * k_dim);
+        } else {
+          for (size_t ik = 0; ik < k_dim; ++ik) {
+            double* dst_row = sh.g6_b_all.data() + sh.g6_col_offs[bi] + ik * total_ext;
+            for (size_t ie = 0; ie < ne; ++ie) dst_row[ie] = ptrB[ie + ne * ik];
+          }
+        }
+      });
+    }
+
+    if (!pexc.has_exception()) {
+      const int K_int = static_cast<int>(k_dim);
+      const int M_int = static_cast<int>(k_dim);
+      const int N_tot = static_cast<int>(total_ext);
+      const int ldB = g.transB ? N_tot : K_int;
+      if (total_ext >= static_cast<size_t>(nteam)) {
+        const size_t c0 = (total_ext * static_cast<size_t>(tid)) / static_cast<size_t>(nteam);
+        const size_t c1 = (total_ext * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nteam);
+        if (c1 > c0) {
+          const double* b_slice = g.transB ? (sh.g6_b_all.data() + c0) : (sh.g6_b_all.data() + c0 * k_dim);
+          double* c_slice = sh.g6_c_all.data() + c0 * k_dim;
+          dgemm_(g.transA ? "T" : "N", g.transB ? "T" : "N",
+                 M_int, static_cast<int>(c1 - c0), K_int, 1.0,
+                 sh.cached_g6, K_int, b_slice, ldB, 0.0, c_slice, M_int);
+        }
+      } else {
+        const size_t r0 = (k_dim * static_cast<size_t>(tid)) / static_cast<size_t>(nteam);
+        const size_t r1 = (k_dim * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nteam);
+        if (r1 > r0) {
+          const double* a_slice = g.transA ? (sh.cached_g6 + r0 * k_dim) : (sh.cached_g6 + r0);
+          double* c_slice = sh.g6_c_all.data() + r0;
+          dgemm_(g.transA ? "T" : "N", g.transB ? "T" : "N",
+                 static_cast<int>(r1 - r0), N_tot, K_int, 1.0,
+                 a_slice, K_int, sh.g6_b_all.data(), ldB, 0.0, c_slice, M_int);
+        }
+      }
+    }
+    #pragma omp barrier
+
+    #pragma omp for schedule(static)
+    for (size_t bi = 0; bi < nb; ++bi) {
+      if (pexc.has_exception()) continue;
+      pexc.run([&]() {
+        Index out_idx[8];
+        for (int mi = 0; mi < 3; ++mi) out_idx[g.m_axes[mi]] = x;
+        out_idx[ext_ax] = ext_blocks[bi];
+        double* dst_block = locate_block_mut(sh.dst_t, sh.dst_base, g.out_rank, out_idx);
+        const size_t ne = ext_blocks[bi].size();
+        const double* c_slice = sh.g6_c_all.data() + sh.g6_col_offs[bi] * k_dim;
+        if (g.c_direct && !weight_has_eig(g.outer_weight)) {
+          const size_t n_el = k_dim * ne;
+          for (size_t p = 0; p < n_el; ++p) dst_block[p] += sh.scalar_alpha * c_slice[p];
+        } else {
+          size_t mn_e[8] = {static_cast<size_t>(x.size()), static_cast<size_t>(x.size()),
+                            static_cast<size_t>(x.size()), ne, 1, 1, 1, 1};
+          scatter_epilogue(st, g, out_idx, mn_e, c_slice, dst_block);
+        }
+      });
+    }
+  } else if (sh.gemm_mode == 2) {
+    #pragma omp for schedule(dynamic, 1)
+    for (size_t ti = 0; ti < cg.out_tiles.size(); ++ti) {
+      if (pexc.has_exception()) continue;
+      pexc.run([&]() {
+        const Index* out_idx = cg.out_tiles[ti].data();
+        double* dst_block = locate_block_mut(sh.dst_t, sh.dst_base, g.out_rank, out_idx);
+        execute_gemm_out_tile(st, g, out_idx, cg.k_tiles, dst_block, ws, false, sh.cached_g6);
+      });
+    }
+  } else if (sh.gemm_mode == 3) {
+    const bool need_epilogue = (!g.c_direct) || weight_has_eig(g.outer_weight);
+    for (size_t ti = 0; ti < cg.out_tiles.size(); ++ti) {
+      const Index* out_idx = cg.out_tiles[ti].data();
+      size_t out_sz = 1;
+      for (int i = 0; i < g.out_rank; ++i) out_sz *= out_idx[i].size();
+      double* tbuf = sh.k_accum_ptr + static_cast<size_t>(tid) * out_sz;
+      std::fill_n(tbuf, out_sz, 0.0);
+
+      #pragma omp for schedule(static)
+      for (size_t kt = 0; kt < cg.k_tiles.size(); ++kt) {
+        if (pexc.has_exception()) continue;
+        pexc.run([&]() {
+          Index k_idx_by_tag[8];
+          for (int ki = 0; ki < g.k_rank; ++ki) k_idx_by_tag[g.k_order[ki]] = cg.k_tiles[kt][ki];
+          int M = 1, N = 1, K = 1, n_tgtA = 0, n_tgtB = 0;
+          int tgtA_tags[8], tgtB_tags[8];
+          size_t tgtA_ext[8], tgtA_off[8], tgtB_ext[8], tgtB_off[8], mn_loc[8];
+          build_gemm_pack_descriptors(
+              g, out_idx, k_idx_by_tag, M, N, K,
+              n_tgtA, tgtA_tags, tgtA_ext, tgtA_off,
+              n_tgtB, tgtB_tags, tgtB_ext, tgtB_off, mn_loc);
+          const double* ptrA = sh.cached_g6;
+          if (!ptrA) {
+            ptrA = pack_operand_view(
+                st, g.opA, g.nA, g.opA_axes,
+                n_tgtA, tgtA_tags, tgtA_ext, tgtA_off,
+                out_idx, k_idx_by_tag,
+                true, g.n_keigs, g.k_eigs, g.k_order, ws.b0);
+          }
+          const double* ptrB = pack_operand_view(
+              st, g.opB, g.nB, g.opB_axes,
+              n_tgtB, tgtB_tags, tgtB_ext, tgtB_off,
+              out_idx, k_idx_by_tag,
+              false, 0, nullptr, g.k_order, ws.b1);
+          const int ldA = std::max<int>(1, g.transA ? K : M);
+          const int ldB = std::max<int>(1, g.transB ? N : K);
+          dgemm_(g.transA ? "T" : "N", g.transB ? "T" : "N",
+                 M, N, K, 1.0, ptrA, ldA, ptrB, ldB, 1.0, tbuf, std::max<int>(1, M));
+        });
+      }
+
+      #pragma omp single
+      {
+        if (!pexc.has_exception()) {
+          pexc.run([&]() {
+            double* dst_block = locate_block_mut(sh.dst_t, sh.dst_base, g.out_rank, out_idx);
+            double* red = auto_rt::AutoWorkspace::ensure(ws.obuf, out_sz);
+            std::copy_n(sh.k_accum_ptr, out_sz, red);
+            for (int t = 1; t < nteam; ++t) {
+              const double* tb = sh.k_accum_ptr + static_cast<size_t>(t) * out_sz;
+              for (size_t p = 0; p < out_sz; ++p) red[p] += tb[p];
+            }
+            if (need_epilogue) {
+              size_t mn_ext[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+              for (int mi = 0; mi < g.nM; ++mi) mn_ext[mi] = out_idx[g.m_axes[mi]].size();
+              for (int ni = 0; ni < g.nN; ++ni) mn_ext[g.nM + ni] = out_idx[g.n_axes[ni]].size();
+              scatter_epilogue(st, g, out_idx, mn_ext, red, dst_block);
+            } else {
+              for (size_t p = 0; p < out_sz; ++p) dst_block[p] += sh.scalar_alpha * red[p];
+            }
+          });
+        }
+      }
+    }
+  }
+
+  if (sh.free_lazyA || sh.free_lazyB) {
+    #pragma omp single
+    {
+      if (sh.free_lazyA) { st.slots[sh.lazy_slotA].reset(); st.slot_bases[sh.lazy_slotA] = nullptr; }
+      if (sh.free_lazyB) { st.slots[sh.lazy_slotB].reset(); st.slot_bases[sh.lazy_slotB] = nullptr; }
+    }
+  }
+}
+
+inline void run_linear_step_in_team(
+    ExecState& st,
+    const V2TopologyPlan& plan,
+    const int lidx,
+    ::bagel::thread_budget::ParallelExceptionSlot& pexc) {
+  const LinearSpec& ls = st.table.linears[lidx];
+  const CachedLinearTiles& cl = plan.linears[static_cast<size_t>(lidx)];
+  if (!cl.any_active_term) return;
+  if (ls.out_rank == 0 || cl.run_serial_small || cl.out_tiles.size() < 4) {
+    #pragma omp single
+    {
+      if (!pexc.has_exception()) {
+        pexc.run([&]() {
+          if (ls.out_rank == 0) {
+            run_linear_tile_into_buf(st, ls, nullptr, nullptr, true);
+          } else {
+            Tensor* dst_t = st.slots[ls.target_slot].get();
+            double* dst_base = const_cast<double*>(st.slot_bases[ls.target_slot]);
+            for (size_t ti = 0; ti < cl.out_tiles.size(); ++ti) {
+              const Index* out_idx = cl.out_tiles[ti].data();
+              double* dst_block = locate_block_mut(dst_t, dst_base, ls.out_rank, out_idx);
+              run_linear_tile_into_buf(st, ls, out_idx, dst_block, false);
+            }
+          }
+        });
+      }
+    }
+    return;
+  }
+  Tensor* dst_t = st.slots[ls.target_slot].get();
+  double* dst_base = const_cast<double*>(st.slot_bases[ls.target_slot]);
+  #pragma omp for schedule(dynamic, 1)
+  for (size_t ti = 0; ti < cl.out_tiles.size(); ++ti) {
+    if (pexc.has_exception()) continue;
+    pexc.run([&]() {
+      const Index* out_idx = cl.out_tiles[ti].data();
+      double* dst_block = locate_block_mut(dst_t, dst_base, ls.out_rank, out_idx);
+      run_linear_tile_into_buf(st, ls, out_idx, dst_block, false);
+    });
+  }
+}
+
+inline void run_ddot_step_in_team(
+    ExecState& st,
+    const V2TopologyPlan& plan,
+    const int didx,
+    PersistentTeamShared& sh,
+    ::bagel::thread_budget::ParallelExceptionSlot& pexc,
+    const int tid,
+    const int nteam,
+    auto_rt::AutoWorkspace& ws) {
+  const DdotSpec& d = st.table.ddots[didx];
+  const CachedDdotTiles& cd = plan.ddots[static_cast<size_t>(didx)];
+  if (!cd.eligible) return;
+
+  #pragma omp single
+  {
+    sh.ddot_active = false;
+    sh.ddot_alpha = 0.0;
+    if (!pexc.has_exception()) {
+      pexc.run([&]() {
+        sh.ddot_alpha = eval_weight_scalar(d.outer_weight, st.e0, st.scalar_vals.data());
+        sh.ddot_active = (sh.ddot_alpha != 0.0);
+      });
+    }
+  }
+  if (!sh.ddot_active) return;
+
+  const int K = d.k_rank;
+  int k_tags[8], k_id_list[8];
+  for (int ki = 0; ki < K; ++ki) { k_tags[ki] = -1 - ki; k_id_list[ki] = ki; }
+  double thread_total = 0.0;
+
+  #pragma omp for schedule(dynamic) nowait
+  for (size_t kt = 0; kt < cd.k_tiles.size(); ++kt) {
+    if (pexc.has_exception()) continue;
+    pexc.run([&]() {
+      Index k_idx[8];
+      size_t k_ext[8], k_off[8];
+      size_t n_el = 1;
+      for (int ki = 0; ki < K; ++ki) {
+        k_idx[ki] = cd.k_tiles[kt][ki];
+        k_ext[ki] = k_idx[ki].size();
+        k_off[ki] = k_idx[ki].offset();
+        n_el *= k_ext[ki];
+      }
+      if (!d.is_unary_trace) {
+        const double* ptrA = pack_operand_view(
+            st, d.opA, d.opA.rank, cd.opA_axes,
+            K, k_tags, k_ext, k_off,
+            nullptr, k_idx,
+            true, d.n_keigs, d.k_eigs, k_id_list, ws.b0);
+        const double* ptrB = pack_operand_view(
+            st, d.opB, d.opB.rank, cd.opB_axes,
+            K, k_tags, k_ext, k_off,
+            nullptr, k_idx,
+            false, 0, nullptr, k_id_list, ws.b1);
+        double loc = 0.0;
+        for (size_t i = 0; i < n_el; ++i) loc += ptrA[i] * ptrB[i];
+        thread_total += loc;
+      } else {
+        const bool need_keig = (d.n_keigs > 0);
+        const double* eig_ptr = st.eig ? st.eig->data() : nullptr;
+        Index src_idx[8];
+        for (int p = 0; p < d.opA.rank; ++p) src_idx[p] = k_idx[d.opA_perm_to_k[p]];
+        size_t src_ext[8], src_stride[8];
+        for (int p = 0; p < d.opA.rank; ++p) src_ext[p] = src_idx[p].size();
+        compute_strides(d.opA.rank, src_ext, src_stride);
+
+        size_t step_by_k[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int p = 0; p < d.opA.rank; ++p) step_by_k[d.opA_perm_to_k[p]] += src_stride[p];
+        size_t d_k[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+        for (int ki = 0; ki < K; ++ki) d_k[ki] = k_ext[ki];
+
+        if (!d.opA.is_linear_comb) {
+          const double* src = locate_block_const(
+              st.slots[d.opA.direct_slot].get(), st.slot_bases[d.opA.direct_slot], d.opA.rank, src_idx);
+          size_t kc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+          double loc = 0.0;
+          for (kc[7] = 0; kc[7] < d_k[7]; ++kc[7])
+            for (kc[6] = 0; kc[6] < d_k[6]; ++kc[6])
+              for (kc[5] = 0; kc[5] < d_k[5]; ++kc[5])
+                for (kc[4] = 0; kc[4] < d_k[4]; ++kc[4])
+                  for (kc[3] = 0; kc[3] < d_k[3]; ++kc[3])
+                    for (kc[2] = 0; kc[2] < d_k[2]; ++kc[2])
+                      for (kc[1] = 0; kc[1] < d_k[1]; ++kc[1]) {
+                        const size_t b1 = kc[1] * step_by_k[1] + kc[2] * step_by_k[2] +
+                                          kc[3] * step_by_k[3] + kc[4] * step_by_k[4] +
+                                          kc[5] * step_by_k[5] + kc[6] * step_by_k[6] +
+                                          kc[7] * step_by_k[7];
+                        for (kc[0] = 0; kc[0] < d_k[0]; ++kc[0]) {
+                          double kw = 1.0;
+                          if (need_keig) {
+                            for (int e = 0; e < d.n_keigs; ++e)
+                              kw *= eig_ptr[k_off[d.k_eigs[e].k_idx] + kc[d.k_eigs[e].k_idx]];
+                          }
+                          loc += kw * src[b1 + kc[0] * step_by_k[0]];
+                        }
+                      }
+          thread_total += loc;
+        } else {
+          for (int lti = 0; lti < d.opA.n_terms; ++lti) {
+            const LinearTermSpec& lt = d.opA.terms[lti];
+            if (!guard_active(lt.guard, st.diagonal, st.has_weight)) continue;
+            Index psrc_idx[8];
+            for (int p = 0; p < d.opA.rank; ++p) psrc_idx[lt.perm[p]] = src_idx[p];
+            size_t psrc_ext[8], psrc_stride[8], p_orb[8];
+            for (int p = 0; p < d.opA.rank; ++p) {
+              psrc_ext[p] = psrc_idx[p].size();
+              p_orb[p] = src_idx[p].offset();
+            }
+            compute_strides(d.opA.rank, psrc_ext, psrc_stride);
+            size_t pstep_by_k[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (int p = 0; p < d.opA.rank; ++p) pstep_by_k[d.opA_perm_to_k[p]] += psrc_stride[lt.perm[p]];
+            const double* src = locate_block_const(
+                st.slots[lt.tensor_slot].get(), st.slot_bases[lt.tensor_slot], d.opA.rank, psrc_idx);
+            size_t kc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            size_t ovc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            double loc = 0.0;
+            for (kc[7] = 0; kc[7] < d_k[7]; ++kc[7])
+              for (kc[6] = 0; kc[6] < d_k[6]; ++kc[6])
+                for (kc[5] = 0; kc[5] < d_k[5]; ++kc[5])
+                  for (kc[4] = 0; kc[4] < d_k[4]; ++kc[4])
+                    for (kc[3] = 0; kc[3] < d_k[3]; ++kc[3])
+                      for (kc[2] = 0; kc[2] < d_k[2]; ++kc[2])
+                        for (kc[1] = 0; kc[1] < d_k[1]; ++kc[1]) {
+                          const size_t b1 = kc[1] * pstep_by_k[1] + kc[2] * pstep_by_k[2] +
+                                            kc[3] * pstep_by_k[3] + kc[4] * pstep_by_k[4] +
+                                            kc[5] * pstep_by_k[5] + kc[6] * pstep_by_k[6] +
+                                            kc[7] * pstep_by_k[7];
+                          for (kc[0] = 0; kc[0] < d_k[0]; ++kc[0]) {
+                            for (int p = 0; p < d.opA.rank; ++p) ovc[p] = kc[d.opA_perm_to_k[p]];
+                            double w = eval_weight_elem(
+                                lt.weight, st.e0, st.scalar_vals.data(), eig_ptr, p_orb, ovc);
+                            if (need_keig) {
+                              for (int e = 0; e < d.n_keigs; ++e)
+                                w *= eig_ptr[k_off[d.k_eigs[e].k_idx] + kc[d.k_eigs[e].k_idx]];
+                            }
+                            loc += w * src[b1 + kc[0] * pstep_by_k[0]];
+                          }
+                        }
+            thread_total += loc;
+          }
+        }
+      }
+    });
+  }
+  sh.ddot_partials[static_cast<size_t>(tid)] = thread_total;
+  #pragma omp barrier
+  #pragma omp single
+  {
+    if (!pexc.has_exception()) {
+      pexc.run([&]() {
+        double total = 0.0;
+        for (int t = 0; t < nteam; ++t) total += sh.ddot_partials[static_cast<size_t>(t)];
+        st.add_rank0_delta(d.target_slot, sh.ddot_alpha * total);
+      });
+    }
+  }
+}
+
+inline void run_paired_step_in_team(
+    ExecState& st,
+    const V2TopologyPlan& plan,
+    const int pidx,
+    PersistentTeamShared& sh,
+    ::bagel::thread_budget::ParallelExceptionSlot& pexc,
+    const int tid,
+    const int nteam,
+    auto_rt::AutoWorkspace& ws) {
+  const PairedSpec& ps = st.table.paireds[pidx];
+  const CachedPairedTiles& cp = plan.paireds[static_cast<size_t>(pidx)];
+  if (cp.skip_out) return;
+  if (!cp.use_paired_fast) {
+    for (int i = 0; i < ps.fg_count; ++i)
+      run_gemm_step_in_team(st, plan, ps.fg_start + i, sh, pexc, tid, nteam, ws);
+    if (ps.fl_idx >= 0)
+      run_linear_step_in_team(st, plan, ps.fl_idx, pexc);
+    return;
+  }
+
+  Tensor* dst_t = st.slots[ps.target_slot].get();
+  double* dst_base = const_cast<double*>(st.slot_bases[ps.target_slot]);
+  const auto& bvec0 = st.pindex[static_cast<size_t>(ps.out_spaces[0])]->range();
+  const auto& bvec1 = st.pindex[static_cast<size_t>(ps.out_spaces[1])]->range();
+  const auto& bvec2 = st.pindex[static_cast<size_t>(ps.out_spaces[2])]->range();
+  const auto& bvec3 = st.pindex[static_cast<size_t>(ps.out_spaces[3])]->range();
+  const bool pair_direct = auto_rt::v2_pair_direct_enabled();
+  const bool force_ob = !pair_direct;
+
+  auto eval_half_into_buf = [&](const Index* oidx, double* acc_buf) {
+    const size_t P = oidx[0].size() * oidx[1].size();
+    const size_t Q = oidx[2].size() * oidx[3].size();
+    std::fill_n(acc_buf, P * Q, 0.0);
+    for (int hi = 0; hi < ps.hg_count; ++hi) {
+      const GemmSpec& hg = st.table.gemms[ps.hg_start + hi];
+      if (!guard_active(hg.guard, st.diagonal, st.has_weight)) continue;
+      execute_gemm_out_tile(st, hg, oidx, cp.half_ktiles[static_cast<size_t>(hi)], acc_buf, ws, force_ob, nullptr);
+    }
+    if (ps.hl_idx >= 0) {
+      run_linear_tile_into_buf(st, st.table.linears[ps.hl_idx], oidx, acc_buf, false);
+    }
+  };
+
+  #pragma omp for schedule(dynamic, 1)
+  for (size_t ji = 0; ji < cp.jobs.size(); ++ji) {
+    if (pexc.has_exception()) continue;
+    pexc.run([&]() {
+      const CachedPairJob& job = cp.jobs[ji];
+      const Index oidx_T[8] = {
+          bvec0[job.i0], bvec1[job.i1], bvec2[job.i2], bvec3[job.i3],
+          Index(), Index(), Index(), Index()};
+      const size_t P = oidx_T[0].size() * oidx_T[1].size();
+      const size_t Q = oidx_T[2].size() * oidx_T[3].size();
+      double* hbuf = auto_rt::AutoWorkspace::ensure(ws.b2, P * Q);
+      eval_half_into_buf(oidx_T, hbuf);
+      double* dst_T = locate_block_mut(dst_t, dst_base, 4, oidx_T);
+
+      if (job.diag) {
+        if (pair_direct) {
+          for (size_t q0 = 0; q0 < P; q0 += 32) {
+            const size_t q1 = std::min<size_t>(P, q0 + 32);
+            for (size_t p0 = 0; p0 < P; p0 += 32) {
+              const size_t p1 = std::min<size_t>(P, p0 + 32);
+              for (size_t q = q0; q < q1; ++q)
+                for (size_t p = p0; p < p1; ++p)
+                  dst_T[p + P * q] += hbuf[p + P * q] + hbuf[q + P * p];
+            }
+          }
+        } else {
+          for (size_t q = 0; q < P; ++q)
+            for (size_t p = 0; p < P; ++p)
+              dst_T[p + P * q] += hbuf[p + P * q] + hbuf[q + P * p];
+        }
+      } else {
+        const Index oidx_Tp[8] = {
+            bvec2[job.i2], bvec3[job.i3], bvec0[job.i0], bvec1[job.i1],
+            Index(), Index(), Index(), Index()};
+        double* dst_Tp = locate_block_mut(dst_t, dst_base, 4, oidx_Tp);
+        if (pair_direct) {
+          const size_t PQ = P * Q;
+          for (size_t idx = 0; idx < PQ; ++idx) dst_T[idx] += hbuf[idx];
+          for (size_t q0 = 0; q0 < Q; q0 += 32) {
+            const size_t q1 = std::min<size_t>(Q, q0 + 32);
+            for (size_t p0 = 0; p0 < P; p0 += 32) {
+              const size_t p1 = std::min<size_t>(P, p0 + 32);
+              for (size_t q = q0; q < q1; ++q)
+                for (size_t p = p0; p < p1; ++p)
+                  dst_Tp[q + Q * p] += hbuf[p + P * q];
+            }
+          }
+          eval_half_into_buf(oidx_Tp, hbuf);
+          for (size_t idx = 0; idx < PQ; ++idx) dst_Tp[idx] += hbuf[idx];
+          for (size_t p0 = 0; p0 < P; p0 += 32) {
+            const size_t p1 = std::min<size_t>(P, p0 + 32);
+            for (size_t q0 = 0; q0 < Q; q0 += 32) {
+              const size_t q1 = std::min<size_t>(Q, q0 + 32);
+              for (size_t p = p0; p < p1; ++p)
+                for (size_t q = q0; q < q1; ++q)
+                  dst_T[p + P * q] += hbuf[q + Q * p];
+            }
+          }
+        } else {
+          for (size_t q = 0; q < Q; ++q)
+            for (size_t p = 0; p < P; ++p) {
+              const double v = hbuf[p + P * q];
+              dst_T[p + P * q] += v;
+              dst_Tp[q + Q * p] += v;
+            }
+          eval_half_into_buf(oidx_Tp, hbuf);
+          for (size_t p = 0; p < P; ++p)
+            for (size_t q = 0; q < Q; ++q) {
+              const double v = hbuf[q + Q * p];
+              dst_Tp[q + Q * p] += v;
+              dst_T[p + P * q] += v;
+            }
+        }
+      }
+    });
+  }
+}
+
+inline void execute_step_in_team(
+    ExecState& st,
+    const V2TopologyPlan& plan,
+    const StepRef& sr,
+    PersistentTeamShared& sh,
+    ::bagel::thread_budget::ParallelExceptionSlot& pexc,
+    const int tid,
+    const int nteam,
+    auto_rt::AutoWorkspace& ws,
+    std::vector<size_t>& toff1,
+    std::vector<size_t>& toff2,
+    std::vector<std::array<Index, 8>>& tmp_ktiles);
+
+inline void run_stream_step_in_team(
+    ExecState& st,
+    const V2TopologyPlan& plan,
+    const int sidx,
+    PersistentTeamShared& sh,
+    ::bagel::thread_budget::ParallelExceptionSlot& pexc,
+    const int tid,
+    const int nteam,
+    auto_rt::AutoWorkspace& ws,
+    std::vector<size_t>& toff1,
+    std::vector<size_t>& toff2,
+    std::vector<std::array<Index, 8>>& tmp_ktiles) {
+  const StreamChainSpec& sc = st.table.streams[sidx];
+  const CachedStreamTiles& cs = plan.streams[static_cast<size_t>(sidx)];
+  if (!cs.use_stream) {
+    for (int fi = 0; fi < sc.fb_count; ++fi) {
+      execute_step_in_team(
+          st, plan, st.table.fallback_steps[sc.fb_start + fi],
+          sh, pexc, tid, nteam, ws, toff1, toff2, tmp_ktiles);
+    }
+    return;
+  }
+
+  #pragma omp single
+  {
+    sh.stream_active = false;
+    sh.stream_lazy_slots.clear();
+    if (!pexc.has_exception()) {
+      pexc.run([&]() {
+        auto resolve_ov_lazy = [&](const OperandViewDesc& ov) {
+          if (!ov.is_linear_comb && ov.direct_slot >= 0) {
+            const int sl = ov.direct_slot;
+            if (st.lazy_large_gamma[sl] && !st.slots[sl]) {
+              const int gid = parse_gamma_id(st.table.tensor_names[sl]);
+              st.slots[sl] = st.resolve_gamma(gid);
+              st.refresh_slot_base(sl);
+              sh.stream_lazy_slots.push_back(sl);
+            } else if (!st.slot_bases[sl] && st.slots[sl]) {
+              st.refresh_slot_base(sl);
+            }
+          } else if (ov.is_linear_comb) {
+            for (int i = 0; i < ov.n_terms; ++i) {
+              const int sl = ov.terms[i].tensor_slot;
+              if (st.lazy_large_gamma[sl] && !st.slots[sl]) {
+                const int gid = parse_gamma_id(st.table.tensor_names[sl]);
+                st.slots[sl] = st.resolve_gamma(gid);
+                st.refresh_slot_base(sl);
+                sh.stream_lazy_slots.push_back(sl);
+              } else if (!st.slot_bases[sl] && st.slots[sl]) {
+                st.refresh_slot_base(sl);
+              }
+            }
+          }
+        };
+        for (int pi = 0; pi < sc.prod_count; ++pi) {
+          const StreamProdSpec& pr = st.table.stream_prods[sc.prod_start + pi];
+          if (pr.kind == 0) {
+            const GemmSpec& g = st.table.gemms[pr.op_idx];
+            if (!guard_active(g.guard, st.diagonal, st.has_weight)) continue;
+            resolve_ov_lazy(g.opA);
+            resolve_ov_lazy(g.opB);
+          } else {
+            const LinearSpec& ls = st.table.linears[pr.op_idx];
+            for (int i = 0; i < ls.n_terms; ++i) {
+              const int sl = ls.terms[i].tensor_slot;
+              if (!st.slot_bases[sl] && st.slots[sl]) st.refresh_slot_base(sl);
+            }
+          }
+        }
+        for (int si = 0; si < sc.sink_count; ++si) {
+          const StreamSinkSpec& sk = st.table.stream_sinks[sc.sink_start + si];
+          if (sk.target_slot >= 0 && !st.slot_bases[sk.target_slot] && st.slots[sk.target_slot])
+            st.refresh_slot_base(sk.target_slot);
+          if (sk.kind == 0) {
+            const GemmSpec& g = st.table.gemms[sk.op_idx];
+            if (!guard_active(g.guard, st.diagonal, st.has_weight)) continue;
+            resolve_ov_lazy(g.opA);
+            resolve_ov_lazy(g.opB);
+          }
+        }
+        sh.stream_priv_bufs.resize(static_cast<size_t>(sc.n_priv_groups));
+        for (int pg = 0; pg < sc.n_priv_groups; ++pg) {
+          const size_t need = static_cast<size_t>(nteam) * cs.pmetas[static_cast<size_t>(pg)].total_elems;
+          sh.stream_priv_bufs[static_cast<size_t>(pg)].assign(need, 0.0);
+        }
+        sh.stream_active = true;
+      });
+    }
+  }
+  if (!sh.stream_active) return;
+
+  const IndexRange* ns_rng[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+  for (int d = 0; d < cs.n_nonstream; ++d) ns_rng[d] = st.pindex[cs.ns_spaces[d]].get();
+
+  auto eval_slab = [&](const Index* fixed_stream_idx,
+                       std::vector<double>& slab_vec,
+                       std::vector<size_t>& tile_offsets) -> SlabOverride {
+    const size_t n_ns = cs.nonstream_tiles.size();
+    tile_offsets.resize(n_ns);
+    size_t cursor = 0;
+    size_t stream_el = 1;
+    for (int s = 0; s < cs.n_stream; ++s) stream_el *= fixed_stream_idx[s].size();
+    for (size_t nt = 0; nt < n_ns; ++nt) {
+      tile_offsets[nt] = cursor;
+      size_t ns_el = 1;
+      for (int d = 0; d < cs.n_nonstream; ++d) ns_el *= cs.nonstream_tiles[nt][d].size();
+      cursor += stream_el * ns_el;
+    }
+    double* sptr = auto_rt::AutoWorkspace::ensure(slab_vec, cursor);
+    std::fill_n(sptr, cursor, 0.0);
+    for (size_t nt = 0; nt < n_ns; ++nt) {
+      Index full_T[8];
+      for (int s = 0; s < cs.n_stream; ++s) full_T[cs.stream_axes[s]] = fixed_stream_idx[s];
+      for (int d = 0; d < cs.n_nonstream; ++d) full_T[cs.nonstream_axes[d]] = cs.nonstream_tiles[nt][d];
+      double* dst = sptr + tile_offsets[nt];
+      for (int pi = 0; pi < sc.prod_count; ++pi) {
+        const StreamProdSpec& pr = st.table.stream_prods[sc.prod_start + pi];
+        if (pr.kind == 0) {
+          const GemmSpec& pg = st.table.gemms[pr.op_idx];
+          if (!guard_active(pg.guard, st.diagonal, st.has_weight)) continue;
+          execute_gemm_out_tile(st, pg, full_T, cs.prod_ktiles[static_cast<size_t>(pi)], dst, ws, false, nullptr, nullptr);
+        } else {
+          const LinearSpec& pls = st.table.linears[pr.op_idx];
+          run_linear_tile_into_buf(st, pls, full_T, dst, false, nullptr);
+        }
+      }
+    }
+    SlabOverride ov;
+    ov.temp_slot = sc.temp_slot;
+    ov.rank = sc.temp_rank;
+    ov.n_nonstream = cs.n_nonstream;
+    for (int d = 0; d < cs.n_nonstream; ++d) {
+      ov.nonstream_axes[d] = cs.nonstream_axes[d];
+      ov.ns_nblk[d] = cs.ns_nblk[d];
+      ov.ns_rng[d] = ns_rng[d];
+    }
+    ov.tile_offsets = tile_offsets.data();
+    ov.data = sptr;
+    return ov;
+  };
+
+  auto eval_sink = [&](int ski, const Index* fixed_stream_idx, const SlabOverride& ov) {
+    const StreamSinkSpec& sk = st.table.stream_sinks[sc.sink_start + ski];
+    double* priv_base = sk.use_private
+        ? (sh.stream_priv_bufs[static_cast<size_t>(sk.private_group)].data() +
+           static_cast<size_t>(tid) * cs.pmetas[static_cast<size_t>(sk.private_group)].total_elems)
+        : nullptr;
+    Tensor* tgt_t = sk.use_private ? nullptr : st.slots[sk.target_slot].get();
+    double* tgt_base = sk.use_private ? nullptr : const_cast<double*>(st.slot_bases[sk.target_slot]);
+    auto get_dst = [&](int rank, const Index* out_idx) -> double* {
+      if (sk.use_private) return priv_base + cs.pmetas[static_cast<size_t>(sk.private_group)].offset_of(out_idx);
+      return locate_block_mut(tgt_t, tgt_base, rank, out_idx);
+    };
+    if (sk.kind == 0) {
+      const GemmSpec& g = st.table.gemms[sk.op_idx];
+      if (!guard_active(g.guard, st.diagonal, st.has_weight)) return;
+      if (!operand_view_has_active_term(g.opA, st.diagonal, st.has_weight) ||
+          !operand_view_has_active_term(g.opB, st.diagonal, st.has_weight)) return;
+      if (!weight_has_eig(g.outer_weight) &&
+          eval_weight_scalar(g.outer_weight, st.e0, st.scalar_vals.data()) == 0.0) return;
+
+      const int* opT_axes = sk.temp_is_opA ? g.opA_axes : g.opB_axes;
+      bool out_pinned[8] = {false, false, false, false, false, false, false, false};
+      Index out_pin_val[8];
+      bool k_pinned[8] = {false, false, false, false, false, false, false, false};
+      Index k_pin_val[8];
+      for (int s = 0; s < cs.n_stream; ++s) {
+        const int tag = opT_axes[cs.stream_axes[s]];
+        if (tag >= 0) {
+          if (out_pinned[tag] && out_pin_val[tag].key() != fixed_stream_idx[s].key()) return;
+          out_pinned[tag] = true;
+          out_pin_val[tag] = fixed_stream_idx[s];
+        } else if (tag < 0) {
+          const int ko = -1 - tag;
+          if (k_pinned[ko] && k_pin_val[ko].key() != fixed_stream_idx[s].key()) return;
+          k_pinned[ko] = true;
+          k_pin_val[ko] = fixed_stream_idx[s];
+        }
+      }
+      tmp_ktiles.clear();
+      if (g.k_rank == 0) {
+        tmp_ktiles.push_back(std::array<Index, 8>{});
+      } else {
+        std::array<Index, 8> cur_k{};
+        std::function<void(int)> dfs_k = [&](int ki) {
+          if (ki == g.k_rank) { tmp_ktiles.push_back(cur_k); return; }
+          const int k_orig = g.k_order[ki];
+          if (k_pinned[k_orig]) {
+            cur_k[ki] = k_pin_val[k_orig];
+            dfs_k(ki + 1);
+          } else {
+            for (const auto& idx : *st.pindex[g.k_spaces[ki]]) {
+              cur_k[ki] = idx;
+              dfs_k(ki + 1);
+            }
+          }
+        };
+        dfs_k(0);
+      }
+      std::array<Index, 8> cur_o{};
+      std::function<void(int)> dfs_o = [&](int d) {
+        if (d == g.out_rank) {
+          double* dst_block = get_dst(g.out_rank, cur_o.data());
+          execute_gemm_out_tile(st, g, cur_o.data(), tmp_ktiles, dst_block, ws, false, nullptr, &ov);
+          return;
+        }
+        if (out_pinned[d]) {
+          cur_o[d] = out_pin_val[d];
+          dfs_o(d + 1);
+        } else {
+          for (const auto& idx : *st.pindex[g.out_spaces[d]]) {
+            cur_o[d] = idx;
+            dfs_o(d + 1);
+          }
+        }
+      };
+      dfs_o(0);
+    } else {
+      const LinearSpec& ls = st.table.linears[sk.op_idx];
+      const LinearTermSpec& lt = ls.terms[0];
+      if (!guard_active(lt.guard, st.diagonal, st.has_weight)) return;
+      if (!weight_has_eig(lt.weight) &&
+          eval_weight_scalar(lt.weight, st.e0, st.scalar_vals.data()) == 0.0) return;
+
+      bool out_pinned[8] = {false, false, false, false, false, false, false, false};
+      Index out_pin_val[8];
+      for (int ax = 0; ax < ls.out_rank; ++ax) {
+        for (int s = 0; s < cs.n_stream; ++s) {
+          if (lt.perm[ax] == cs.stream_axes[s]) {
+            out_pinned[ax] = true;
+            out_pin_val[ax] = fixed_stream_idx[s];
+            break;
+          }
+        }
+      }
+      std::array<Index, 8> cur_o{};
+      std::function<void(int)> dfs_o = [&](int d) {
+        if (d == ls.out_rank) {
+          double* dst_block = get_dst(ls.out_rank, cur_o.data());
+          run_linear_tile_into_buf(st, ls, cur_o.data(), dst_block, false, &ov);
+          return;
+        }
+        if (out_pinned[d]) {
+          cur_o[d] = out_pin_val[d];
+          dfs_o(d + 1);
+        } else {
+          for (const auto& idx : *st.pindex[ls.out_spaces[d]]) {
+            cur_o[d] = idx;
+            dfs_o(d + 1);
+          }
+        }
+      };
+      dfs_o(0);
+    }
+  };
+
+  #pragma omp for schedule(dynamic, 1)
+  for (size_t ji = 0; ji < cs.jobs.size(); ++ji) {
+    if (pexc.has_exception()) continue;
+    pexc.run([&]() {
+      const CachedStreamOuterJob& jb = cs.jobs[ji];
+      if (jb.is_swap) {
+        Index fixed1[8];
+        for (int i = 0; i < sc.n_outer; ++i) fixed1[i] = jb.tup1[i];
+        SlabOverride ov1 = eval_slab(fixed1, ws.stream_slab, toff1);
+        if (jb.same_uv) {
+          for (int ski = 0; ski < sc.sink_count; ++ski) eval_sink(ski, fixed1, ov1);
+        } else {
+          Index fixed2[8];
+          for (int i = 0; i < sc.n_outer; ++i) fixed2[i] = jb.tup2[i];
+          SlabOverride ov2 = eval_slab(fixed2, ws.stream_slab2, toff2);
+          for (int ski = 0; ski < sc.sink_count; ++ski) {
+            eval_sink(ski, fixed1, ov1);
+            eval_sink(ski, fixed2, ov2);
+          }
+        }
+      } else {
+        for (size_t ii = 0; ii < cs.inner_tuples.size(); ++ii) {
+          Index fixed1[8];
+          for (int i = 0; i < sc.n_outer; ++i) fixed1[i] = jb.tup1[i];
+          for (int i = 0; i < sc.n_inner; ++i) fixed1[sc.n_outer + i] = cs.inner_tuples[ii][i];
+          SlabOverride ov1 = eval_slab(fixed1, ws.stream_slab, toff1);
+          for (int ski = 0; ski < sc.sink_count; ++ski) eval_sink(ski, fixed1, ov1);
+        }
+      }
+    });
+  }
+
+  #pragma omp single
+  {
+    if (!pexc.has_exception()) {
+      pexc.run([&]() {
+        for (int pg = 0; pg < sc.n_priv_groups; ++pg) {
+          const CachedPrivGroupMeta& pm = cs.pmetas[static_cast<size_t>(pg)];
+          Tensor* tgt_t = st.slots[pm.slot].get();
+          double* tgt_base = const_cast<double*>(st.slot_bases[pm.slot]);
+          const double* pdata = sh.stream_priv_bufs[static_cast<size_t>(pg)].data();
+          for (int t = 0; t < nteam; ++t) {
+            const double* tbuf = pdata + static_cast<size_t>(t) * pm.total_elems;
+            for (size_t bi = 0; bi < pm.tiles.size(); ++bi) {
+              double* dst_block = locate_block_mut(tgt_t, tgt_base, pm.rank, pm.tiles[bi].data());
+              const double* src_block = tbuf + pm.offsets[bi];
+              size_t blk_el = 1;
+              for (int d = 0; d < pm.rank; ++d) blk_el *= pm.tiles[bi][d].size();
+              for (size_t e = 0; e < blk_el; ++e) dst_block[e] += src_block[e];
+            }
+          }
+        }
+      });
+    }
+    for (int sl : sh.stream_lazy_slots) {
+      st.slots[sl].reset();
+      st.slot_bases[sl] = nullptr;
+    }
+    sh.stream_lazy_slots.clear();
+  }
+}
+
+inline void execute_step_in_team(
+    ExecState& st,
+    const V2TopologyPlan& plan,
+    const StepRef& sr,
+    PersistentTeamShared& sh,
+    ::bagel::thread_budget::ParallelExceptionSlot& pexc,
+    const int tid,
+    const int nteam,
+    auto_rt::AutoWorkspace& ws,
+    std::vector<size_t>& toff1,
+    std::vector<size_t>& toff2,
+    std::vector<std::array<Index, 8>>& tmp_ktiles) {
+  switch (sr.kind) {
+    case 0: {
+      #pragma omp single
+      {
+        if (!pexc.has_exception()) {
+          pexc.run([&]() {
+            const int slot = sr.sub_idx;
+            const int tidx = slot - st.table.first_temp;
+            const TempSpec& ts = st.table.temps[tidx];
+            std::vector<IndexRange> rngs;
+            rngs.reserve(static_cast<size_t>(ts.rank));
+            for (int d = 0; d < ts.rank; ++d) rngs.push_back(*st.pindex[static_cast<size_t>(ts.spaces[d])]);
+            st.slots[slot] = std::make_shared<Tensor>(rngs);
+            st.slots[slot]->allocate();
+            if (!auto_rt::v2_single_zero_enabled()) st.slots[slot]->zero();
+            st.refresh_slot_base(slot);
+          });
+        }
+      }
+      break;
+    }
+    case 1: {
+      #pragma omp single
+      {
+        st.slots[sr.sub_idx].reset();
+        st.slot_bases[sr.sub_idx] = nullptr;
+      }
+      break;
+    }
+    case 2:
+      run_gemm_step_in_team(st, plan, sr.sub_idx, sh, pexc, tid, nteam, ws);
+      break;
+    case 3:
+      run_linear_step_in_team(st, plan, sr.sub_idx, pexc);
+      break;
+    case 4:
+      run_ddot_step_in_team(st, plan, sr.sub_idx, sh, pexc, tid, nteam, ws);
+      break;
+    case 5:
+      run_paired_step_in_team(st, plan, sr.sub_idx, sh, pexc, tid, nteam, ws);
+      break;
+    case 7:
+      run_stream_step_in_team(st, plan, sr.sub_idx, sh, pexc, tid, nteam, ws, toff1, toff2, tmp_ktiles);
+      break;
+    default:
+      #pragma omp single
+      {
+        pexc.run([&]() { throw std::runtime_error("Unknown v2 StepRef kind in persistent team"); });
+      }
+      break;
+  }
+}
+
+inline void execute_plan_persistent_omp(ExecState& st, const V2TopologyPlan& plan, const int wth) {
+  const int nth = std::max<int>(1, wth);
+  ::bagel::thread_budget::ParallelExceptionSlot pexc;
+  PersistentTeamShared sh;
+  sh.ddot_partials.assign(static_cast<size_t>(nth), 0.0);
+
+  #pragma omp parallel num_threads(nth) proc_bind(close) if(nth > 1)
+  {
+    ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(1);
+    const int tid = (nth > 1) ? omp_get_thread_num() : 0;
+    const int nteam = (nth > 1) ? omp_get_num_threads() : 1;
+    auto_rt::AutoWorkspace& ws = st.thread_ws();
+    std::vector<size_t> toff1, toff2;
+    std::vector<std::array<Index, 8>> tmp_ktiles;
+
+    for (int si = 0; si < st.table.num_steps; ++si) {
+      if (plan.use_schur_filter && !plan.schur_step_live[static_cast<size_t>(si)]) continue;
+      execute_step_in_team(
+          st, plan, st.table.steps[si], sh, pexc, tid, nteam, ws, toff1, toff2, tmp_ktiles);
+    }
+  }
+  pexc.rethrow_if_any();
+}
+#endif
+
 class V2QueueTask final : public Task {
   PlanTable table_;
   bool reset_;
@@ -3283,8 +5110,7 @@ class V2QueueTask final : public Task {
   bool pair_k40_;
   bool has_weight_;
   OpaqueCallback opaque_cb_;
-  std::vector<bool> lazy_large_gamma_;
-  std::vector<bool> used_any_;
+  std::shared_ptr<const V2SlotMeta> slot_meta_;
 
   void compute_() override {
     ExecState st(table_);
@@ -3299,8 +5125,8 @@ class V2QueueTask final : public Task {
     st.gamma_cache = gamma_cache_;
     st.pair_k40 = pair_k40_;
     st.opaque_cb = opaque_cb_;
-    st.lazy_large_gamma = lazy_large_gamma_;
-    st.used_any = used_any_;
+    st.lazy_large_gamma = slot_meta_->lazy_large_gamma;
+    st.used_any = slot_meta_->used_any;
 
 #ifdef SMITH_V2_MOCK_TENSOR
 #ifdef _OPENMP
@@ -3331,15 +5157,44 @@ class V2QueueTask final : public Task {
       st.refresh_slot_base(i);
     }
 
-    std::vector<uint8_t> schur_step_live;
-    std::vector<uint8_t> schur_ext_needed;
-    const bool use_schur_filter = build_schur_active_plan(
-        table_, st.diagonal, st.has_weight, st.pair_k40, schur_step_live, schur_ext_needed);
+    const bool do_prof = auto_rt::v2_profile_enabled();
+#ifdef SMITH_V2_MOCK_TENSOR
+    const bool do_trace = false;
+    const bool use_plan_cache = false;
+    const bool use_persistent_omp = false;
+    const int wth = 1;
+#else
+    const auto& v2_cfg = ::bagel::smith_opt::active_config();
+    const bool do_trace = v2_cfg.v2_trace;
+    const bool use_plan_cache = v2_cfg.v2_plan_cache && v2_cfg.v2_stream_allow.empty();
+    const int wth = ::bagel::thread_budget::worker_threads();
+    const bool use_persistent_omp =
+        use_plan_cache && (v2_cfg.v2_persistent_omp || wth <= 1) && !do_prof && !do_trace;
+#endif
+
+    std::shared_ptr<const V2TopologyPlan> cached_plan;
+    std::vector<uint8_t> local_step_live;
+    std::vector<uint8_t> local_ext_needed;
+    bool use_schur_filter = false;
+    const std::vector<uint8_t>* step_live_ptr = nullptr;
+    const std::vector<uint8_t>* ext_needed_ptr = nullptr;
+    if (use_plan_cache) {
+      cached_plan = V2TopologyPlanCache::instance().get_or_build(
+          table_, st.pindex, st.diagonal, st.has_weight, st.pair_k40);
+      use_schur_filter = cached_plan->use_schur_filter;
+      step_live_ptr = &cached_plan->schur_step_live;
+      ext_needed_ptr = &cached_plan->schur_ext_needed;
+    } else {
+      use_schur_filter = build_schur_active_plan(
+          table_, st.diagonal, st.has_weight, st.pair_k40, local_step_live, local_ext_needed);
+      step_live_ptr = &local_step_live;
+      ext_needed_ptr = &local_ext_needed;
+    }
 
     // Eagerly resolve active non-lazy external slots & refresh bases
     for (int i = table_.first_ext; i < table_.first_ext + table_.num_ext; ++i) {
       if (!st.used_any[i]) continue;
-      if (use_schur_filter && !schur_ext_needed[static_cast<size_t>(i)]) continue;
+      if (use_schur_filter && !(*ext_needed_ptr)[static_cast<size_t>(i)]) continue;
       if (!st.slots[i] && !st.lazy_large_gamma[i]) {
         const int gid = parse_gamma_id(table_.tensor_names[i]);
         if (gid >= 0 && st.resolve_gamma) {
@@ -3354,12 +5209,13 @@ class V2QueueTask final : public Task {
       }
     }
 
-    const bool do_prof = auto_rt::v2_profile_enabled();
-#ifdef SMITH_V2_MOCK_TENSOR
-    const bool do_trace = false;
-#else
-    const bool do_trace = ::bagel::smith_opt::active_config().v2_trace;
+#if defined(_OPENMP) && !defined(SMITH_V2_MOCK_TENSOR)
+    if (use_persistent_omp && cached_plan && !cached_plan->has_active_opaque) {
+      execute_plan_persistent_omp(st, *cached_plan, wth);
+      return;
+    }
 #endif
+
     if (do_trace) {
       std::cerr << "[V2_TRACE] enter " << table_.queue_name
                 << " steps=" << table_.num_steps
@@ -3368,7 +5224,7 @@ class V2QueueTask final : public Task {
     }
 
     for (int si = 0; si < table_.num_steps; ++si) {
-      if (use_schur_filter && !schur_step_live[static_cast<size_t>(si)]) continue;
+      if (use_schur_filter && !(*step_live_ptr)[static_cast<size_t>(si)]) continue;
       const StepRef& sr = table_.steps[si];
       if (do_trace) {
         std::cerr << "[V2_TRACE] step " << si << " kind=" << sr.kind << " sub=" << sr.sub_idx
@@ -3400,8 +5256,7 @@ class V2QueueTask final : public Task {
               bool pair_k40,
               bool has_weight,
               OpaqueCallback opaque_cb,
-              std::vector<bool> lazy_large_gamma,
-              std::vector<bool> used_any)
+              std::shared_ptr<const V2SlotMeta> slot_meta)
       : table_(table),
         reset_(reset),
         diagonal_(diagonal),
@@ -3414,8 +5269,7 @@ class V2QueueTask final : public Task {
         pair_k40_(pair_k40),
         has_weight_(has_weight),
         opaque_cb_(std::move(opaque_cb)),
-        lazy_large_gamma_(std::move(lazy_large_gamma)),
-        used_any_(std::move(used_any)) {}
+        slot_meta_(std::move(slot_meta)) {}
 };
 
 template <class TensorMapT, class GammaFnT>
@@ -3433,109 +5287,7 @@ inline std::shared_ptr<Queue> build_v2_queue(
     bool has_weight = false,
     const OpaqueCallback& opaque_cb = OpaqueCallback()) {
   std::vector<std::shared_ptr<Tensor>> slots(static_cast<size_t>(table.num_slots));
-  std::vector<bool> used_any(static_cast<size_t>(table.num_slots), false);
-  std::vector<bool> used_small(static_cast<size_t>(table.num_slots), false);
-  std::vector<bool> used_large(static_cast<size_t>(table.num_slots), false);
-
-  auto mark_weight = [&](const WeightExpr& w) {
-    for (int ti = 0; ti < w.n_terms; ++ti) {
-      for (int ai = 0; ai < w.terms[ti].n_atoms; ++ai) {
-        if (w.terms[ti].atoms[ai].kind == 2) {
-          const int sid = w.terms[ti].atoms[ai].id;
-          used_any[sid] = true;
-          used_small[sid] = true;
-        }
-      }
-    }
-  };
-  auto mark_ov = [&](const OperandViewDesc& ov) {
-    if (!ov.is_linear_comb) {
-      if (ov.direct_slot >= 0) {
-        used_any[ov.direct_slot] = true;
-        if (ov.rank >= 6) used_large[ov.direct_slot] = true;
-        else used_small[ov.direct_slot] = true;
-      }
-    } else {
-      for (int i = 0; i < ov.n_terms; ++i) {
-        const LinearTermSpec& lt = ov.terms[i];
-        if (!guard_active(lt.guard, diagonal, has_weight)) continue;
-        used_any[lt.tensor_slot] = true;
-        if (ov.rank >= 6) used_large[lt.tensor_slot] = true;
-        else used_small[lt.tensor_slot] = true;
-        mark_weight(lt.weight);
-      }
-    }
-  };
-  auto mark_gemm = [&](const GemmSpec& g) {
-    if (!guard_active(g.guard, diagonal, has_weight)) return;
-    if (!operand_view_has_active_term(g.opA, diagonal, has_weight) ||
-        !operand_view_has_active_term(g.opB, diagonal, has_weight)) {
-      return;
-    }
-    mark_ov(g.opA);
-    mark_ov(g.opB);
-    mark_weight(g.outer_weight);
-  };
-  auto mark_linear = [&](const LinearSpec& ls) {
-    for (int i = 0; i < ls.n_terms; ++i) {
-      if (!guard_active(ls.terms[i].guard, diagonal, has_weight)) continue;
-      used_any[ls.terms[i].tensor_slot] = true;
-      used_small[ls.terms[i].tensor_slot] = true;
-      mark_weight(ls.terms[i].weight);
-    }
-  };
-
-  for (int si = 0; si < table.num_steps; ++si) {
-    const StepRef& sr = table.steps[si];
-    if (sr.kind == 2) {
-      mark_gemm(table.gemms[sr.sub_idx]);
-    } else if (sr.kind == 3) {
-      mark_linear(table.linears[sr.sub_idx]);
-    } else if (sr.kind == 4) {
-      const DdotSpec& d = table.ddots[sr.sub_idx];
-      if (!guard_active(d.guard, diagonal, has_weight)) continue;
-      if (!operand_view_has_active_term(d.opA, diagonal, has_weight) ||
-          (!d.is_unary_trace && !operand_view_has_active_term(d.opB, diagonal, has_weight))) {
-        continue;
-      }
-      mark_ov(d.opA);
-      if (!d.is_unary_trace) mark_ov(d.opB);
-      mark_weight(d.outer_weight);
-    } else if (sr.kind == 5) {
-      const PairedSpec& ps = table.paireds[sr.sub_idx];
-      if (pair_k40) {
-        for (int i = 0; i < ps.hg_count; ++i) mark_gemm(table.gemms[ps.hg_start + i]);
-        if (ps.hl_idx >= 0) mark_linear(table.linears[ps.hl_idx]);
-      } else {
-        for (int i = 0; i < ps.fg_count; ++i) mark_gemm(table.gemms[ps.fg_start + i]);
-        if (ps.fl_idx >= 0) mark_linear(table.linears[ps.fl_idx]);
-      }
-    } else if (sr.kind == 6) {
-      const OpaqueSpec& op = table.opaques[sr.sub_idx];
-      if (!guard_active(op.guard, diagonal, has_weight)) continue;
-      for (int i = 0; i < op.n_inputs; ++i) {
-        used_any[op.input_slots[i]] = true;
-        used_small[op.input_slots[i]] = true;
-      }
-    } else if (sr.kind == 7) {
-      const StreamChainSpec& sc = table.streams[sr.sub_idx];
-      for (int pi = 0; pi < sc.prod_count; ++pi) {
-        const StreamProdSpec& pr = table.stream_prods[sc.prod_start + pi];
-        if (pr.kind == 0) mark_gemm(table.gemms[pr.op_idx]);
-        else mark_linear(table.linears[pr.op_idx]);
-      }
-      for (int ski = 0; ski < sc.sink_count; ++ski) {
-        const StreamSinkSpec& sk = table.stream_sinks[sc.sink_start + ski];
-        if (sk.kind == 0) mark_gemm(table.gemms[sk.op_idx]);
-        else mark_linear(table.linears[sk.op_idx]);
-      }
-    }
-  }
-
-  std::vector<bool> lazy_large_gamma(static_cast<size_t>(table.num_slots), false);
-  for (int i = table.first_ext; i < table.first_ext + table.num_ext; ++i) {
-    lazy_large_gamma[i] = used_large[i] && !used_small[i] && (parse_gamma_id(table.tensor_names[i]) >= 0);
-  }
+  auto slot_meta = V2SlotMetaCache::instance().get_or_build(table, diagonal, has_weight, pair_k40);
 
   for (int i = 0; i < table.first_temp; ++i) {
     auto it = tensors.find(table.tensor_names[i]);
@@ -3548,7 +5300,7 @@ inline std::shared_ptr<Queue> build_v2_queue(
       table, reset, diagonal, e0, eig, pindex,
       std::move(slots), std::move(res_fn), gamma_cache,
       pair_k40, has_weight, opaque_cb,
-      std::move(lazy_large_gamma), std::move(used_any));
+      std::move(slot_meta));
   q->add_task(task);
   return q;
 }

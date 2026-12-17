@@ -162,7 +162,7 @@ void RMAWindow<DataType>::initialize(const bool zero_data) {
     if (nbytes == 0) {
       win_base_ = nullptr;
       storage_kind_ = StorageKind::LocalHeap;
-    } else if (rma_scratch::try_allocate(nbytes, scratch_base)) {
+    } else if (rma_scratch::try_allocate(nbytes, scratch_base, /*allow_anon=*/true)) {
       win_base_ = static_cast<DataType*>(scratch_base);
       storage_kind_ = StorageKind::LocalScratch;
     } else {

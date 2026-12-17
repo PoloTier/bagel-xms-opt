@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -54,6 +55,25 @@ struct DenomSectorDesc {
   std::vector<DenomBlockDesc> blocks;
 };
 
+struct SectorRetainedMeta {
+  size_t full_dim = 0;
+  size_t retained_rank = 0;
+  size_t null_begin = 0;
+  size_t null_count = 0;
+  double min_retained_ovlp = 1.0;
+  double max_retained_ovlp = 1.0;
+
+  bool is_retained(const size_t idx) const noexcept {
+    return (idx < full_dim) && !(null_count > 0 && idx >= null_begin && idx < null_begin + null_count);
+  }
+  double ovlp_cond() const noexcept {
+    if (retained_rank == 0) return 1.0;
+    return (min_retained_ovlp > 0.0)
+        ? (max_retained_ovlp / min_retained_ovlp)
+        : std::numeric_limits<double>::infinity();
+  }
+};
+
 class DenominatorView {
  public:
   enum SectorId : int {
@@ -75,6 +95,8 @@ class DenominatorView {
   int nstates_ = 0;
   // phi_[istate][iext] for iext = 0..6
   std::vector<std::array<std::vector<double>, 7>> phi_;
+  // retained_[istate][iext] for iext = 0..6 (retained active eigenspace & overlap conditioning)
+  std::vector<std::array<SectorRetainedMeta, 7>> retained_;
   // sectors_[istate][iext] for iext = 0..7
   std::vector<std::array<DenomSectorDesc, 8>> sectors_;
 
@@ -192,6 +214,20 @@ class DenominatorView {
     eig_ = std::move(eig);
     e0all_ = std::move(e0all);
     phi_ = std::move(phi);
+    retained_.resize(static_cast<size_t>(nstates_));
+    for (int istate = 0; istate < nstates_; ++istate) {
+      for (int iext = 0; iext < 7; ++iext) {
+        const size_t nd = phi_[static_cast<size_t>(istate)][static_cast<size_t>(iext)].size();
+        SectorRetainedMeta m;
+        m.full_dim = nd;
+        m.retained_rank = nd;
+        m.null_begin = nd;
+        m.null_count = 0;
+        m.min_retained_ovlp = 1.0;
+        m.max_retained_ovlp = 1.0;
+        retained_[static_cast<size_t>(istate)][static_cast<size_t>(iext)] = m;
+      }
+    }
     sectors_.resize(static_cast<size_t>(nstates_));
 
     for (int istate = 0; istate < nstates_; ++istate) {
@@ -222,6 +258,24 @@ class DenominatorView {
   }
   const DenomSectorDesc& sector(int istate, int iext) const {
     return sectors_.at(static_cast<size_t>(istate)).at(static_cast<size_t>(iext));
+  }
+  const SectorRetainedMeta& retained_meta(int istate, int iext) const {
+    return retained_.at(static_cast<size_t>(istate)).at(static_cast<size_t>(iext));
+  }
+  bool state_has_nullspace(int istate) const {
+    for (int iext = 0; iext < 7; ++iext) {
+      if (retained_.at(static_cast<size_t>(istate))[static_cast<size_t>(iext)].null_count > 0)
+        return true;
+    }
+    return false;
+  }
+  double max_state_ovlp_cond(int istate) const {
+    double cmax = 1.0;
+    for (int iext = 0; iext < 7; ++iext) {
+      const double c = retained_.at(static_cast<size_t>(istate))[static_cast<size_t>(iext)].ovlp_cond();
+      if (c > cmax) cmax = c;
+    }
+    return cmax;
   }
 
   size_t total_elements(int istate) const {
@@ -372,6 +426,50 @@ class DenominatorView {
       }
     }
     init_from_simple(nstates, sssr, eig, e0all, s_closed, s_virt, s_interm, std::move(phi));
+    for (int istate = 0; istate < nstates; ++istate) {
+      for (int iext = 0; iext < 7; ++iext) {
+        const size_t ndim = d.shalf(tags[iext], istate).ndim();
+        SectorRetainedMeta m;
+        m.full_dim = ndim;
+        m.retained_rank = d.retained_rank(tags[iext], istate);
+        m.null_begin = d.null_begin(tags[iext], istate);
+        m.null_count = d.null_count(tags[iext], istate);
+        m.min_retained_ovlp = d.min_retained_ovlp(tags[iext], istate);
+        m.max_retained_ovlp = d.max_retained_ovlp(tags[iext], istate);
+        retained_[static_cast<size_t>(istate)][static_cast<size_t>(iext)] = m;
+      }
+    }
+  }
+
+  // Zero out discarded overlap-nullspace coordinates [null_begin, null_begin + null_count) along axis 0.
+  void zero_nullspace_sector(int istate, int iext, Tensor_<double>& ten) const {
+    if (iext < 0 || iext >= 7) return;
+    const SectorRetainedMeta& meta = retained_meta(istate, iext);
+    if (meta.null_count == 0) return;
+    const DenomSectorDesc& sec = sector(istate, iext);
+    if (sec.empty_dummy) return;
+    const size_t nbeg = meta.null_begin;
+    const size_t nend = meta.null_begin + meta.null_count;
+    auto& win = ten.storage_window();
+    RMAWindow<double>::visit_local({&win}, {&win},
+        [&](size_t, const std::vector<const double*>&, const std::vector<double*>& outp) {
+          double* base = outp[0];
+          for (const auto& blk : sec.blocks) {
+            if (blk.empty_dummy) continue;
+            const size_t o0 = blk.off[0];
+            const size_t n0 = blk.n[0];
+            const size_t lo = std::max<size_t>(o0, nbeg);
+            const size_t hi = std::min<size_t>(o0 + n0, nend);
+            if (lo >= hi) continue;
+            const size_t outer = blk.bsz / n0;
+            const size_t rel_lo = lo - o0;
+            const size_t len = hi - lo;
+            double* bptr = base + blk.phys_off;
+            for (size_t col = 0; col < outer; ++col) {
+              std::fill_n(bptr + col * n0 + rel_lo, len, 0.0);
+            }
+          }
+        });
   }
 
   double verify_against_tensor(int istate, int iext, const Tensor_<double>& dten, double tol = 1e-14) const {

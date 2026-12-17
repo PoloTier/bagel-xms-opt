@@ -50,6 +50,7 @@
 #include <src/smith/caspt2/CASPT2.h>
 #include <src/smith/caspt2/residual_gamma.h>
 #include <src/util/archive.h>
+#include <src/util/parallel/rma_scratch_pool.h>
 #include <src/util/parallel/thread_budget.h>
 #include <src/smith/caspt2/smith_opt_runtime.h>
 #include <src/smith/smith_opt_config.h>
@@ -58,6 +59,13 @@
 #include <src/smith/caspt2/generated_v2/auto_v2_builder_caspt2_sourceq.h>
 #include <src/smith/caspt2/denominator_view.h>
 #include <src/smith/caspt2/subspace_products.h>
+#include <src/util/namd/namd_session.h>
+#if defined(__has_include)
+#if __has_include(<src/smith/caspt2/fast_density_deci.h>)
+#include <src/smith/caspt2/fast_density_deci.h>
+#define BAGEL_HAVE_FAST_DENSITY_DECI 1
+#endif
+#endif
 #include <src/smith/caspt2/MSCASPT2.h>
 
 using namespace std;
@@ -1386,15 +1394,17 @@ CASPT2::CASPT2::CASPT2(shared_ptr<const SMITH_Info<double>> ref) : SpinFreeMetho
   eig_ = f1_->diag();
   nstates_ = info_->nact() ? ref->ciwfn()->nstates() : 1;
 
-  const bool defer_rall = solver_mem_opt_enabled() && mpi__->size() == 1 && info_->sssr()
-                       && info_->orthogonal_basis() && projected_residual_enabled(*info_);
+  const bool defer_t2all = solver_mem_opt_enabled() && mpi__->size() == 1 && info_->sssr()
+                        && info_->orthogonal_basis();
+  const bool defer_rall = defer_t2all && projected_residual_enabled(*info_);
   // MS-CASPT2: t2 and s as MultiTensor (t2all, sall)
   for (int i = 0; i != nstates_; ++i) {
     auto tmp = make_shared<MultiTensor>(nstates_);
     auto tmp2 = make_shared<MultiTensor>(nstates_);
     for (int j = 0; j != nstates_; ++j)
       if (!info_->sssr() || i == j) {
-        (*tmp)[j] = init_amplitude();
+        if (!defer_t2all)
+          (*tmp)[j] = init_amplitude();
         (*tmp2)[j] = init_residual();
       }
     t2all_.push_back(tmp);
@@ -1738,6 +1748,24 @@ void CASPT2::CASPT2::solve() {
     n.reset();
     t2.reset();
     r.reset();
+    // Once all SS-SR states converged with cached projected_diag, diagonal sall_[i]->at(i)
+    // is never read again (Heff only checks off-diagonal ist != jst, property copy skips sall_,
+    // and solve_gradient rebuilds compact lambda sources directly). Release early to preserve RAM residency.
+    if (mpi__->size() == 1 && info_->sssr() && info_->orthogonal_basis() &&
+        mixed_lambda_source(*info_, nstates_) && projected_residual_enabled(*info_) &&
+        t_orthogonal_ &&
+        static_cast<int>(lookup_projected_diag(t_orthogonal_.get()).size()) == nstates_) {
+      for (int ist = 0; ist != nstates_; ++ist) {
+        if (sall_[ist]) sall_[ist]->at(ist).reset();
+      }
+      if (solve_opt_cfg.memory_residency != "off" && red_bytes_est >= 64ull * 1024 * 1024) {
+        const auto post_plan = ::bagel::thread_budget::query_residency_plan(
+            solve_opt_cfg.rma_scratch_enabled ? solve_opt_cfg.rma_scratch_dir : std::string(),
+            ::bagel::smith_opt::residency_limit_bytes(solve_opt_cfg), /*force_refresh=*/true);
+        if (post_plan.tight)
+          ::bagel::rma_scratch::trim_idle(0);
+      }
+    }
   }
   const double tn1 = iprof ? steady_now_sec() : 0.0;
   double t_heff_src = 0.0, t_heff_dot = 0.0;
@@ -1754,19 +1782,52 @@ void CASPT2::CASPT2::solve() {
         shared_local_src &&
         ::bagel::smith_opt::multitensor_vec_windows_are_local(t2all_);
     const int n_heff_pairs = nstates_ * (nstates_ - 1);
-    bool sssr_heff_fast =
-        info_->sssr() &&
-        ::bagel::smith_opt::can_parallel_smith_states(solve_opt_cfg, shared_local_heff, n_heff_pairs);
-    if (sssr_heff_fast) {
-      for (int jst = 0; jst != nstates_ && sssr_heff_fast; ++jst) {
-        if (!t2all_[jst] || !t2all_[jst]->at(jst)) sssr_heff_fast = false;
-        for (int k = 0; k != nstates_ && sssr_heff_fast; ++k) {
-          if (k != jst && t2all_[jst]->at(k)) sssr_heff_fast = false;
+    bool sssr_heff_diag_t2_ok = info_->sssr();
+    if (sssr_heff_diag_t2_ok) {
+      for (int jst = 0; jst != nstates_ && sssr_heff_diag_t2_ok; ++jst) {
+        if (!t2all_[jst] || !t2all_[jst]->at(jst)) sssr_heff_diag_t2_ok = false;
+        for (int k = 0; k != nstates_ && sssr_heff_diag_t2_ok; ++k) {
+          if (k != jst && t2all_[jst]->at(k)) sssr_heff_diag_t2_ok = false;
         }
       }
     }
+    bool fused_heff_done = false;
+    bool fused_heff_check_pending = false;
+    shared_ptr<Matrix> heff_fused_audit;
+#ifdef BAGEL_HAVE_FAST_DENSITY_DECI
+    if (solve_opt_cfg.heff_deci3_fusion && sssr_heff_diag_t2_ok &&
+        mpi__->size() == 1 && shared_local_heff && info_->nact() > 0) {
+      bool no_offdiag_sall = true;
+      for (int ist = 0; ist != nstates_ && no_offdiag_sall; ++ist)
+        for (int jst = 0; jst != nstates_ && no_offdiag_sall; ++jst)
+          if (ist != jst && sall_[ist] && sall_[ist]->at(jst)) no_offdiag_sall = false;
+      if (no_offdiag_sall) {
+        for (int ist = 0; ist != nstates_; ++ist)
+          (*heff_)(ist, ist) = pt2energy_[ist];
+        const double thf0 = iprof ? steady_now_sec() : 0.0;
+        const bool ok = ::bagel::SMITH::MSCASPT2::fast_dd::compute_heff_offdiag_via_deci3(
+            info_, v2_, h1_, f1_, t2all_,
+            rdm0all_, rdm1all_, rdm2all_, rdm3all_,
+            closed_, active_, virt_, *eref_, pt2energy_, *heff_,
+            /*populate_deci_cache=*/info_->grad());
+        if (ok) {
+          if (iprof) t_heff_src += steady_now_sec() - thf0;
+          if (solve_opt_cfg.heff_deci3_check) {
+            heff_fused_audit = heff_->copy();
+            heff_->zero();
+            fused_heff_check_pending = true;
+          } else {
+            fused_heff_done = true;
+          }
+        }
+      }
+    }
+#endif
+    bool sssr_heff_fast =
+        !fused_heff_done && sssr_heff_diag_t2_ok &&
+        ::bagel::smith_opt::can_parallel_smith_states(solve_opt_cfg, shared_local_heff, n_heff_pairs);
     const bool fast_heff_offdiag =
-        info_->sssr() && mpi__->size() == 1 && shared_local_heff &&
+        !fused_heff_done && info_->sssr() && mpi__->size() == 1 && shared_local_heff &&
         ::bagel::SMITH::auto_rt::auto_codegen_v2_enabled();
     const size_t heff_wbytes = fast_heff_offdiag
         ? std::max<size_t>(32ull * 1024 * 1024, red_bytes_est / 2)
@@ -1779,7 +1840,9 @@ void CASPT2::CASPT2::solve() {
               heff_wbytes, heff_budget_bytes,
               solve_opt_cfg.state_teams, solve_opt_cfg.state_inner_threads)
         : ::bagel::thread_budget::StateSchedule{1, ::bagel::thread_budget::total_threads()};
-    if (sssr_heff_fast && heff_sched.outer_teams > 1) {
+    if (fused_heff_done) {
+      // Off-diagonal Heff and DeciTCache populated by compute_heff_offdiag_via_deci3.
+    } else if (sssr_heff_fast && heff_sched.outer_teams > 1) {
       for (int ist = 0; ist != nstates_; ++ist)
         (*heff_)(ist, ist) = pt2energy_[ist];
       vector<pair<int, int>> pairs;
@@ -1912,6 +1975,27 @@ void CASPT2::CASPT2::solve() {
         }
       }
     }
+    if (fused_heff_check_pending && heff_fused_audit) {
+      double max_diff = 0.0;
+      double max_ref = 0.0;
+      for (int i = 0; i < nstates_; ++i) {
+        for (int j = 0; j < nstates_; ++j) {
+          const double rv = (*heff_)(i, j);
+          const double fv = (*heff_fused_audit)(i, j);
+          max_ref = std::max(max_ref, std::abs(rv));
+          max_diff = std::max(max_diff, std::abs(fv - rv));
+        }
+      }
+      const double tol = 1.0e-11 * std::max(1.0, max_ref);
+      cout << "HEFF_DECI3_CHECK max_diff=" << scientific << setprecision(3) << max_diff
+           << " tol=" << tol << defaultfloat << endl;
+      if (!std::isfinite(max_diff) || max_diff > tol) {
+        std::ostringstream oss;
+        oss << "HEFF_DECI3_CHECK failed: max_diff=" << max_diff << " tol=" << tol;
+        throw std::runtime_error(oss.str());
+      }
+      heff_ = heff_fused_audit;
+    }
     if (solver_mem_opt_enabled())
       s.reset();
     heff_->symmetrize();
@@ -1958,6 +2042,11 @@ void CASPT2::CASPT2::solve() {
   } else {
     heff_ = make_shared<Matrix>(1,1);
     heff_->element(0,0) = 1.0;
+  }
+  if (auto* namd_ctx = ::bagel::namd::active_context()) {
+    ::bagel::namd::record_pt2_energy_from_smith(
+        *namd_ctx, info_->geom(), coeff_, xmsmat_, heff_, info_->ciwfn(),
+        t2all_, closed_, active_, virt_, info_->ncore(), pt2energy_);
   }
   if (iprof) {
     std::clog << std::fixed << std::setprecision(3)
@@ -2227,8 +2316,18 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
                           closed_.size() > 0 && active_.size() > 0 && virt_.size() > 0)
       ? dagopt::inspect_diag_fock(f1_, closed_, virt_)
       : nullptr;
+  // Universal FLOP/bandwidth-based auto gate for exact aibj Schur elimination:
+  // paired_r_caca (aibj) has low AI (~0.5 F/B, DRAM-BW bound) and dominates memory traffic &
+  // Krylov storage even at ~15-20% of the ortho vector (e.g., Oxazole 20.1% -> 23.1% of exec_q,
+  // Stilbene SA5 40.4%, Stilbene TZ 78.5%, TPE 70-85%).
+  const double aibj_pct = (ortho_elems > 0)
+      ? (100.0 * static_cast<double>(aibj_elems) / static_cast<double>(ortho_elems))
+      : 0.0;
+  const size_t aibj_bytes = aibj_elems * sizeof(double);
   const bool aibj_schur_size_ok = (opt_cfg.aibj_schur == "auto")
-      ? (aibj_elems >= 131072 && ortho_elems > 0 && aibj_elems * 100 >= 40 * ortho_elems)
+      ? (aibj_elems >= opt_cfg.aibj_schur_min_elems && ortho_elems > 0 &&
+         (aibj_pct >= opt_cfg.aibj_schur_min_pct ||
+          (aibj_bytes >= 32ull * 1024 * 1024 && aibj_pct >= 10.0)))
       : (aibj_elems > 0);
   const bool use_aibj_schur =
       opt_cfg.aibj_schur != "off" && phase2_eligible && !opt_cfg.smith_iter_energy &&
@@ -2237,14 +2336,63 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
       closed_.size() > 0 && active_.size() > 0 && virt_.size() > 0 &&
       static_cast<bool>(diag_fock_schur) && diag_fock_schur->is_diagonal && aibj_schur_size_ok;
 
-  const size_t sub_mult = static_cast<size_t>(std::max(info_->davidson_subspace(), 1));
   const size_t eff_ortho_elems =
       (use_aibj_schur && ortho_elems > aibj_elems) ? (ortho_elems - aibj_elems) : ortho_elems;
-  const size_t schur_extra_bytes = use_aibj_schur ? (2 * aibj_elems * sizeof(double)) : 0;
+  const size_t eff_ortho_bytes = eff_ortho_elems * sizeof(double);
+  const size_t red_bytes = red_elems * sizeof(double);
+  const bool est_compact_work =
+      use_aibj_schur && !check_aibj_schur &&
+      ::bagel::SMITH::auto_rt::auto_codegen_v2_enabled() && mpi__->size() == 1;
+  const size_t work_red_bytes = (est_compact_work && red_bytes > aibj_bytes)
+      ? (red_bytes - aibj_bytes) : red_bytes;
+  // During Schur iteration, b_d is moved out of source (1x aibj); amp_aibj is allocated only after LinearRM finishes.
+  const size_t schur_extra_bytes = use_aibj_schur ? aibj_bytes : 0;
+
+  // Process-wide hard memory-residency planner: keep single-worker Krylov subspace RAM-resident
+  // (avoiding SATA /tmp paging on 700+ AO systems) by reclaiming idle pools and, only if still
+  // exceeding RAM headroom, clamping LinearRM restart dimension cleanly (>= 4, exact convergence).
+  int eff_subspace = std::max<int>(info_->davidson_subspace(), 1);
+  const std::string res_scratch_dir =
+      (opt_cfg.rma_scratch_enabled) ? opt_cfg.rma_scratch_dir : std::string();
+  ::bagel::thread_budget::ResidencyPlan res_plan;
+  if (opt_cfg.memory_residency != "off" && mem_opt && eff_ortho_bytes > 0) {
+    res_plan = ::bagel::thread_budget::query_residency_plan(
+        res_scratch_dir, ::bagel::smith_opt::residency_limit_bytes(opt_cfg),
+        /*force_refresh=*/(eff_ortho_bytes >= 64ull * 1024 * 1024));
+    if (res_plan.hard_limit_bytes > 0) {
+      const size_t single_base_bytes =
+          (use_aibj_schur ? 4 : 3) * eff_ortho_bytes + schur_extra_bytes + red_bytes + work_red_bytes;
+      const size_t single_full_bytes =
+          single_base_bytes + 2 * static_cast<size_t>(eff_subspace) * eff_ortho_bytes;
+      if (single_full_bytes > res_plan.headroom_bytes) {
+        ::bagel::rma_scratch::trim_idle(0);
+        res_plan = ::bagel::thread_budget::query_residency_plan(
+            res_scratch_dir, ::bagel::smith_opt::residency_limit_bytes(opt_cfg),
+            /*force_refresh=*/true);
+      }
+      if (single_full_bytes > res_plan.headroom_bytes && eff_subspace > 4) {
+        const size_t avail_for_sub = (res_plan.headroom_bytes > single_base_bytes)
+            ? (res_plan.headroom_bytes - single_base_bytes) : 0;
+        const size_t fit_sub = avail_for_sub / (2 * eff_ortho_bytes);
+        const int min_sub = std::min<int>(4, info_->davidson_subspace());
+        const int clamped = static_cast<int>(std::max<size_t>(
+            static_cast<size_t>(min_sub),
+            std::min<size_t>(static_cast<size_t>(eff_subspace), fit_sub)));
+        if (clamped < eff_subspace) {
+          cout << "    * RESIDENCY_PLANNER: clamped PT2 LinearRM subspace " << eff_subspace
+               << " -> " << clamped << " (headroom=" << (res_plan.headroom_bytes >> 20)
+               << " MiB, vec=" << (eff_ortho_bytes >> 20) << " MiB)" << endl;
+          eff_subspace = clamped;
+        }
+      }
+    }
+  }
+
+  const size_t sub_mult = static_cast<size_t>(eff_subspace);
   const size_t worker_bytes =
-      (use_aibj_schur ? (4 + 2 * sub_mult) : (3 + 2 * sub_mult)) * eff_ortho_elems * sizeof(double)
+      (use_aibj_schur ? (4 + 2 * sub_mult) : (3 + 2 * sub_mult)) * eff_ortho_bytes
       + schur_extra_bytes
-      + 2 * red_elems * sizeof(double);
+      + red_bytes + work_red_bytes;
   const size_t state_budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
       opt_cfg, ::bagel::smith_opt::StateMemoryPhase::PT2Solver, worker_bytes);
   const auto pt2_sched = can_state_par
@@ -2257,7 +2405,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
   int effective_max_recycle = 0;
   if (opt_cfg.lambda_recycle && opt_cfg.lambda_recycle_max_vecs > 0 && phase2_eligible &&
       fuse_upd_all && fused_rm_all && opt_cfg.subspace_batch && eff_ortho_elems > 0) {
-    const size_t pair_bytes = 2 * eff_ortho_elems * sizeof(double);
+    const size_t pair_bytes = 2 * eff_ortho_bytes;
     size_t recycle_cap_bytes = 0;
     if (opt_cfg.lambda_recycle_mb_set) {
       recycle_cap_bytes = ::bagel::smith_opt::mib_to_bytes_clamped(opt_cfg.lambda_recycle_mb);
@@ -2265,14 +2413,20 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
       recycle_cap_bytes = ::bagel::smith_opt::mib_to_bytes_clamped(opt_cfg.state_memory_mb) / 4;
     } else {
       const size_t active_workers_bytes =
-          static_cast<size_t>(std::max(pt2_sched.outer_teams, 1)) * worker_bytes;
-      const std::string scratch_dir =
-          (opt_cfg.local_rma && opt_cfg.rma_scratch_enabled) ? opt_cfg.rma_scratch_dir : std::string();
-      const size_t extra_avail = ::bagel::thread_budget::available_extra_worker_bytes(
-          active_workers_bytes, 2ull * 1024 * 1024 * 1024, scratch_dir);
+          static_cast<size_t>(std::max<int>(pt2_sched.outer_teams, 1)) * worker_bytes;
+      size_t extra_avail = 0;
+      if (opt_cfg.memory_residency != "off" && res_plan.hard_limit_bytes > 0) {
+        extra_avail = (res_plan.headroom_bytes > active_workers_bytes)
+            ? (res_plan.headroom_bytes - active_workers_bytes) : 0;
+      } else {
+        const std::string scratch_dir =
+            (opt_cfg.local_rma && opt_cfg.rma_scratch_enabled) ? opt_cfg.rma_scratch_dir : std::string();
+        extra_avail = ::bagel::thread_budget::available_extra_worker_bytes(
+            active_workers_bytes, 2ull * 1024 * 1024 * 1024, scratch_dir);
+      }
       recycle_cap_bytes = std::min<size_t>(extra_avail / 4, 8ull * 1024 * 1024 * 1024);
     }
-    const size_t denom_bytes = static_cast<size_t>(std::max(nstates_, 1)) * pair_bytes;
+    const size_t denom_bytes = static_cast<size_t>(std::max<int>(nstates_, 1)) * pair_bytes;
     const size_t per_state_max = denom_bytes ? (recycle_cap_bytes / denom_bytes) : 0;
     effective_max_recycle = static_cast<int>(std::min<size_t>(
         static_cast<size_t>(opt_cfg.lambda_recycle_max_vecs), per_state_max));
@@ -2712,9 +2866,96 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
       }
     }
 
+    if (!seeded_krylov && !zero_iter_done && phase2_eligible && static_cast<bool>(dv_all) &&
+        info_->sssr() && mpi__->size() == 1 && !opt_cfg.smith_iter_energy && info_->maxiter() > 0) {
+      if (auto* namd_ctx = ::bagel::namd::active_context()) {
+        auto init_amp_fn = [&]() -> std::shared_ptr<Tensor_<double>> {
+          return obj.init_amplitude();
+        };
+        auto normq_fn = [&](const std::shared_ptr<Tensor_<double>>& t_red_in)
+            -> std::shared_ptr<MultiTensor_<double>> {
+          auto n_mt = std::make_shared<MultiTensor_<double>>(nstates_);
+          auto n_ten = obj.init_residual();
+          obj.set_rdm(i, i);
+          obj.n = n_ten;
+          obj.t2 = t_red_in;
+          std::shared_ptr<Queue> nq = obj.make_normq(true, true);
+          while (!nq->done())
+            nq->next_compute();
+          obj.n.reset();
+          obj.t2.reset();
+          n_mt->at(i) = std::move(n_ten);
+          return n_mt;
+        };
+        auto eval_op_fn = [&](const MultiTensor_<double>& x_cand, MultiTensor_<double>& mx_out) {
+          struct DetachGuard {
+            Orthogonal_Basis* amp_ob;
+            Orthogonal_Basis* res_ob;
+            CASPT2* w;
+            int st_idx;
+            bool res_attached;
+            DetachGuard(Orthogonal_Basis* a, Orthogonal_Basis* r, CASPT2* wp, int idx)
+                : amp_ob(a), res_ob(r), w(wp), st_idx(idx), res_attached(false) {}
+            ~DetachGuard() {
+              if (res_attached) res_ob->detach_state_data(st_idx);
+              amp_ob->detach_state_data(st_idx);
+              w->t2.reset();
+              w->r.reset();
+            }
+          } dg(amplitude.get(), residual.get(), &obj, i);
+          amplitude->attach_state_data(
+              i, std::shared_ptr<MultiTensor_<double>>(
+                     const_cast<MultiTensor_<double>*>(&x_cand), [](MultiTensor_<double>*) {}));
+          t[i] = fuse_red_b05
+              ? amplitude->scale_and_transform_to_redundant_reuse(i, 1.0, std::move(t[i]))
+              : (fused_rm ? amplitude->transform_to_redundant_reuse(i, std::move(t[i]))
+                          : amplitude->transform_to_redundant(i));
+          if (state_use_schur)
+            schur_ctx.eval_aibj_adr_fused(*t[i]->at(i));
+          parallel_zero_multitensor(*work);
+          obj.set_rdm(i, i);
+          gamma_cache.set_state_pair(i, i);
+          obj.t2 = t[i]->at(i);
+          obj.r = work->at(i);
+          obj.e0_ = e0all_[i];
+          {
+            v2_rt::ScopedSkipAibjOutput skip_aibj(state_use_schur);
+            shared_ptr<Queue> rqueue = obj.make_residualq(false, true, &gamma_cache);
+            while (!rqueue->done())
+              rqueue->next_compute();
+          }
+          if (!fuse_orth_b06)
+            obj.diagonal(obj.r, obj.t2, true);
+          obj.t2.reset();
+          obj.r.reset();
+          residual->attach_state_data(
+              i, std::shared_ptr<MultiTensor_<double>>(&mx_out, [](MultiTensor_<double>*) {}));
+          dg.res_attached = true;
+          if (fuse_orth_b06) {
+            residual->transform_to_orthogonal_fused(work, t[i]->at(i), amplitude, i, e0loc_diag);
+          } else {
+            residual->transform_to_orthogonal(work, i);
+            if (info_->shift() != 0.0)
+              residual->add_shift(amplitude, i);
+          }
+        };
+        if (::bagel::namd::try_warmstart_pt2_state_from_smith(
+                *namd_ctx, static_cast<bool>(t_orthogonal_), i,
+                info_->geom(), coeff_, xmsmat_, heff_, info_->ciwfn(),
+                closed_, active_, virt_, info_->ncore(), nstates_,
+                info_->shift_imag(), info_->shift(), state_use_schur,
+                *source, dv_all.get(), *rhs_mt,
+                init_amp_fn, normq_fn, eval_op_fn,
+                x0_shift, r0_shift, rhs_scale, seeded_krylov)) {
+          solver_rhs = r0_shift;
+          ++prof.pt_recycle_seeded;
+        }
+      }
+    }
+
     auto solver = zero_iter_done
         ? shared_ptr<RecyclingCASPT2LinearRM>()
-        : make_shared<RecyclingCASPT2LinearRM>(info_->davidson_subspace(), solver_rhs);
+        : make_shared<RecyclingCASPT2LinearRM>(eff_subspace, solver_rhs);
     const bool fuse_upd_b08 =
         !zero_iter_done && fuse_upd_all && fused_rm && solver->is_fused_batch();
     shared_ptr<const bagel::SMITH::CASPT2::DenominatorView> dview_b08 =
@@ -2902,11 +3143,20 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
                 ws.release_multitensor(std::move(step.next_amp));
             }
             if (conv) capture_recycle_from_solver(false);
-            if (use_ws)
+            // On large-basis systems (aibj >= 256 MiB), release finished LinearRM subspace tensors
+            // BEFORE finalize_schur_end allocates amp_aibj so peak RAM stays resident without spill.
+            const bool release_ws_before_aibj =
+                (opt_cfg.memory_residency != "off") && (aibj_bytes >= 256ull * 1024 * 1024);
+            if (use_ws && !release_ws_before_aibj)
               amplitude->data(i) = solver->take_civec_and_release(
                   [&](std::shared_ptr<const MultiTensor_<double>> m) { ws.release_multitensor(std::move(m)); });
             else
               amplitude->data(i) = solver->take_civec();
+            if (release_ws_before_aibj) {
+              solver.reset();
+              if (use_ws) ws = bagel::SMITH::CASPT2::SolverWorkspace(eff_subspace);
+              ::bagel::rma_scratch::trim_idle(0);
+            }
             unscale_and_shift_solution();
             state_conv[i] = conv ? 1 : 0;
             finalize_schur_end(iter);
@@ -3175,7 +3425,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
       std::unique_ptr<bagel::SMITH::CASPT2::SolverWorkspace> worker_ws;
       exc.run([&]() {
         worker.reset(new CASPT2(*this, StateWorkerTag{}));
-        worker_ws.reset(new bagel::SMITH::CASPT2::SolverWorkspace(info_->davidson_subspace()));
+        worker_ws.reset(new bagel::SMITH::CASPT2::SolverWorkspace(eff_subspace));
       });
       shared_ptr<MultiTensor_<double>> worker_shared_work;
 #ifdef _OPENMP
@@ -3202,7 +3452,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
       if (iter_profile) total_prof.add_from(state_profs[i]);
     }
   } else {
-    bagel::SMITH::CASPT2::SolverWorkspace ws(info_->davidson_subspace());
+    bagel::SMITH::CASPT2::SolverWorkspace ws(eff_subspace);
     shared_ptr<MultiTensor_<double>> shared_work;
     for (int i = 0; i != nstates_; ++i) {
       bool ok = false;
@@ -3210,6 +3460,12 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
       converged &= ok;
     }
     shared_work.reset();
+  }
+  if (opt_cfg.memory_residency != "off" && eff_ortho_bytes >= 64ull * 1024 * 1024) {
+    const auto post_plan = ::bagel::thread_budget::query_residency_plan(
+        res_scratch_dir, ::bagel::smith_opt::residency_limit_bytes(opt_cfg), /*force_refresh=*/true);
+    if (post_plan.tight)
+      ::bagel::rma_scratch::trim_idle(0);
   }
   energy_ = std::move(solved_energy);
   if (iter_profile) {
@@ -3274,6 +3530,7 @@ void CASPT2::CASPT2::solve_gradient(const int targetJ, const int targetI, shared
 
   const bool iprof = caspt2_iter_profile_enabled();
   const bool mem_opt = solver_mem_opt_enabled() && info_->sssr() && mpi__->size() == 1;
+  ::bagel::namd::ScopedTargetKey namd_lam_tgt(targetJ == targetI ? "force" : "nacme", targetJ, targetI);
   if ((info_->do_ms() && nstates_ > 1) || info_->shift() != 0.0) {
     const double tl0 = iprof ? steady_now_sec() : 0.0;
     // Lambda equation solver
@@ -3705,6 +3962,10 @@ void CASPT2::CASPT2::solve_gradient(const int targetJ, const int targetI, shared
       }
     } else {
       lall_ = solve_linear(sall_, lall_);
+    }
+
+    if (auto* namd_ctx = ::bagel::namd::active_context()) {
+      ::bagel::namd::record_pt2_lambda_from_smith(*namd_ctx, targetJ, targetI, lall_, closed_, active_, virt_);
     }
 
     timer.tick_print("CASPT2 lambda equation");

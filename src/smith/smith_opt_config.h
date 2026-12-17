@@ -73,6 +73,10 @@ struct SmithOptConfig {
   // RDM / direct 4-RDM / CI-derivative
   bool direct_rdm4 = false;
   std::string sssr_offdiag_rdm4 = "f";  // "f" | "full" | "check"
+  std::string sssr_offdiag_rdm4f = "full";  // "diag_only" | "full" | "check" (default "diag_only" when enabled)
+  bool fast_density_deci = false;       // zero-temp parallel BLAS-3 density1q/2q/deci2q/3q (default true when enabled)
+  bool heff_deci3_fusion = false;       // fuse Heff(i!=j) via deci3(T_j) + populate DeciTCache (default true when enabled)
+  bool heff_deci3_check = false;        // audit fused Heff(i!=j) against reference sourceq
   bool rdm_bra_batch = false;
   int rdm_bra_max_kets = 0;
   int rdm_gram_panel = 0;
@@ -108,7 +112,7 @@ struct SmithOptConfig {
   bool casa_gamma_cache = false;
   std::string smith_executor = "omp";   // "omp" | "std"
 
-  // Native RMA scratch pool
+  // Native RMA scratch pool & Wave 5 anonymous THP / memory residency planner
   bool rma_scratch_enabled = false;
   std::string rma_scratch_dir = "/dev/shm";
   size_t rma_scratch_min_bytes = 8388608;
@@ -116,6 +120,11 @@ struct SmithOptConfig {
   size_t rma_scratch_pool_max_mb = 2048;
   bool rma_scratch_pool_max_mb_set = false;
   bool rma_scratch_stats_detail = false;
+  std::string rma_scratch_anon_thp = "off";  // "off" | "auto" | "on" (default "auto" when enabled)
+  size_t rma_scratch_anon_max_mb = 256;      // prefer anon 2MB THP pool below this size (and larger when RAM headroom fits)
+  std::string memory_residency = "off";      // "off" | "auto" | "strict" (default "auto" when enabled)
+  size_t memory_residency_mb = 0;            // 0 = auto (~82% of job_limit); explicit > 0 caps RAM residency (MiB)
+  bool memory_residency_mb_set = false;
 
   // General multi-module optimizations (pure-JSON controls)
   bool local_rma = false;
@@ -138,12 +147,18 @@ struct SmithOptConfig {
   bool dshift_state_memory_mb_set = false;
   bool state_check = false;
 
-  // Wave 3 Phase 2: PT2 Lambda Krylov subspace recycling & exact aibj Schur elimination
+  // Wave 3 Phase 2 & Wave 5: PT2 Lambda Krylov recycling, exact aibj Schur, V2 runtime & A1 orth residual
   bool lambda_recycle = false;          // default true when enabled
   int lambda_recycle_max_vecs = 6;      // max orthonormal (U_l, A_l U_l) pairs per state
   size_t lambda_recycle_mb = 0;         // 0 = auto; explicit > 0 caps total recycle cache (MiB)
   bool lambda_recycle_mb_set = false;
   std::string aibj_schur = "off";       // "off" | "auto" | "on" | "check"
+  double aibj_schur_min_pct = 15.0;     // universal auto gate: min aibj % of ortho vector (default 15%)
+  size_t aibj_schur_min_elems = 262144; // universal auto gate: min aibj elems (2 MiB)
+  bool v2_plan_cache = false;           // cache V2 tile enumerations & Schur active plans (default true when enabled)
+  bool v2_persistent_omp = false;       // single inner OMP region across V2 steps (default true when enabled)
+  std::string orth_residual = "off";    // Phase 5B A1: "off" | "auto" | "on" | "check"
+  bool orth_residual_verify = true;     // exact FP64 residual check when metric conditioning is poor
 };
 
 enum class StateMemoryPhase {
@@ -289,6 +304,12 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
   cfg.sssr_offdiag_rdm4 = sub->get<std::string>("sssr_offdiag_rdm4", "f");
   if (cfg.sssr_offdiag_rdm4 != "f" && cfg.sssr_offdiag_rdm4 != "full" && cfg.sssr_offdiag_rdm4 != "check")
     throw std::invalid_argument("smith_opt.sssr_offdiag_rdm4 must be f, full, or check");
+  cfg.sssr_offdiag_rdm4f = sub->get<std::string>("sssr_offdiag_rdm4f", "diag_only");
+  if (cfg.sssr_offdiag_rdm4f != "diag_only" && cfg.sssr_offdiag_rdm4f != "full" && cfg.sssr_offdiag_rdm4f != "check")
+    throw std::invalid_argument("smith_opt.sssr_offdiag_rdm4f must be diag_only, full, or check");
+  cfg.fast_density_deci = sub->get<bool>("fast_density_deci", true);
+  cfg.heff_deci3_fusion = sub->get<bool>("heff_deci3_fusion", true);
+  cfg.heff_deci3_check = sub->get<bool>("heff_deci3_check", false);
   cfg.rdm_bra_batch = sub->get<bool>("rdm_bra_batch", true);
   cfg.rdm_bra_max_kets = sub->get<int>("rdm_bra_max_kets", 0);
   if (cfg.rdm_bra_max_kets < 0)
@@ -375,6 +396,13 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
       cfg.rma_scratch_pool_max_mb_set = false;
     }
     cfg.rma_scratch_stats_detail = rma->get<bool>("stats_detail", false);
+    cfg.rma_scratch_anon_thp = rma->get<std::string>("anon_thp", "auto");
+    if (cfg.rma_scratch_anon_thp != "off" && cfg.rma_scratch_anon_thp != "auto" && cfg.rma_scratch_anon_thp != "on")
+      throw std::invalid_argument("smith_opt.rma_scratch.anon_thp must be off, auto, or on");
+    const long long anon_mb = rma->get<long long>("anon_max_mb", 256LL);
+    if (anon_mb < 0)
+      throw std::invalid_argument("smith_opt.rma_scratch.anon_max_mb must be >= 0");
+    cfg.rma_scratch_anon_max_mb = static_cast<size_t>(anon_mb);
   } else {
     cfg.rma_scratch_enabled = true;
     cfg.rma_scratch_dir = "/dev/shm";
@@ -383,6 +411,18 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
     cfg.rma_scratch_pool_max_mb = 2048;
     cfg.rma_scratch_pool_max_mb_set = false;
     cfg.rma_scratch_stats_detail = false;
+    cfg.rma_scratch_anon_thp = "auto";
+    cfg.rma_scratch_anon_max_mb = 256;
+  }
+  cfg.memory_residency = sub->get<std::string>("memory_residency", "auto");
+  if (cfg.memory_residency != "off" && cfg.memory_residency != "auto" && cfg.memory_residency != "strict")
+    throw std::invalid_argument("smith_opt.memory_residency must be off, auto, or strict");
+  if (sub->get_child_optional("memory_residency_mb")) {
+    const long long res_mb = sub->get<long long>("memory_residency_mb", 0LL);
+    if (res_mb < 0)
+      throw std::invalid_argument("smith_opt.memory_residency_mb must be >= 0");
+    cfg.memory_residency_mb = static_cast<size_t>(res_mb);
+    cfg.memory_residency_mb_set = true;
   }
 
   cfg.local_rma = sub->get<bool>("local_rma", true);
@@ -438,6 +478,20 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
   if (cfg.aibj_schur != "off" && cfg.aibj_schur != "auto" &&
       cfg.aibj_schur != "on" && cfg.aibj_schur != "check")
     throw std::invalid_argument("smith_opt.aibj_schur must be off, auto, on, or check");
+  cfg.aibj_schur_min_pct = sub->get<double>("aibj_schur_min_pct", 15.0);
+  if (!std::isfinite(cfg.aibj_schur_min_pct) || cfg.aibj_schur_min_pct < 0.0 || cfg.aibj_schur_min_pct > 100.0)
+    throw std::invalid_argument("smith_opt.aibj_schur_min_pct must be in [0, 100]");
+  const long long schur_min_el = sub->get<long long>("aibj_schur_min_elems", 262144LL);
+  if (schur_min_el < 0)
+    throw std::invalid_argument("smith_opt.aibj_schur_min_elems must be >= 0");
+  cfg.aibj_schur_min_elems = static_cast<size_t>(schur_min_el);
+  cfg.v2_plan_cache = sub->get<bool>("v2_plan_cache", true);
+  cfg.v2_persistent_omp = sub->get<bool>("v2_persistent_omp", true);
+  cfg.orth_residual = sub->get<std::string>("orth_residual", "off");
+  if (cfg.orth_residual != "off" && cfg.orth_residual != "auto" &&
+      cfg.orth_residual != "on" && cfg.orth_residual != "check")
+    throw std::invalid_argument("smith_opt.orth_residual must be off, auto, on, or check");
+  cfg.orth_residual_verify = sub->get<bool>("orth_residual_verify", true);
 
   return cfg;
 }
@@ -502,7 +556,11 @@ inline bool tensor_map_windows_are_local(const TensorMapPtr& map_ptr) {
   return true;
 }
 
-// Phase-specific extra-worker memory budget (B9 / P1-2 / P1-4):
+inline size_t residency_limit_bytes(const SmithOptConfig& cfg) noexcept {
+  return cfg.memory_residency_mb_set ? mib_to_bytes_clamped(cfg.memory_residency_mb) : 0;
+}
+
+// Phase-specific extra-worker memory budget (B9 / P1-2 / P1-4 / Wave 5 residency planner):
 // 1. Explicit per-phase JSON override (*_state_memory_mb) wins if set.
 // 2. Explicit global state_memory_mb wins if set (0 => strictly 0 extra worker bytes).
 // 3. Otherwise, when enabled && state_memory_auto, uses kernel cgroup/host memory headroom
@@ -513,31 +571,51 @@ inline size_t state_memory_budget_bytes(const SmithOptConfig& cfg,
                                         const StateMemoryPhase phase,
                                         const size_t worker_bytes = 0,
                                         const size_t extra_reserved_bytes = 0) noexcept {
+  const size_t reserved = (worker_bytes > std::numeric_limits<size_t>::max() - extra_reserved_bytes)
+      ? std::numeric_limits<size_t>::max()
+      : (worker_bytes + extra_reserved_bytes);
+  auto clamp_strict = [&](const size_t explicit_bytes) noexcept -> size_t {
+    if (!cfg.enabled || cfg.memory_residency != "strict") return explicit_bytes;
+    const auto plan = ::bagel::thread_budget::query_residency_plan(
+        cfg.rma_scratch_enabled ? cfg.rma_scratch_dir : std::string(),
+        residency_limit_bytes(cfg), /*force_refresh=*/false);
+    if (plan.hard_limit_bytes == 0) return explicit_bytes;
+    const size_t safe_extra = (plan.headroom_bytes > reserved) ? (plan.headroom_bytes - reserved) : 0;
+    return std::min<size_t>(explicit_bytes, safe_extra);
+  };
+
   if (phase == StateMemoryPhase::PT2Solver && cfg.pt2_state_memory_mb_set)
-    return mib_to_bytes_clamped(cfg.pt2_state_memory_mb);
+    return clamp_strict(mib_to_bytes_clamped(cfg.pt2_state_memory_mb));
   if (phase == StateMemoryPhase::Deci && cfg.deci_state_memory_mb_set)
-    return mib_to_bytes_clamped(cfg.deci_state_memory_mb);
+    return clamp_strict(mib_to_bytes_clamped(cfg.deci_state_memory_mb));
   if (phase == StateMemoryPhase::PT2Density && cfg.density_state_memory_mb_set)
-    return mib_to_bytes_clamped(cfg.density_state_memory_mb);
+    return clamp_strict(mib_to_bytes_clamped(cfg.density_state_memory_mb));
   if (phase == StateMemoryPhase::DShift && cfg.dshift_state_memory_mb_set)
-    return mib_to_bytes_clamped(cfg.dshift_state_memory_mb);
+    return clamp_strict(mib_to_bytes_clamped(cfg.dshift_state_memory_mb));
 
   if (cfg.state_memory_mb_set)
-    return mib_to_bytes_clamped(cfg.state_memory_mb);
+    return clamp_strict(mib_to_bytes_clamped(cfg.state_memory_mb));
 
   const size_t fallback_bytes = mib_to_bytes_clamped(cfg.state_memory_mb);
   if (!cfg.enabled || !cfg.state_memory_auto)
     return fallback_bytes;
 
-  const size_t reserved = (worker_bytes > std::numeric_limits<size_t>::max() - extra_reserved_bytes)
-      ? std::numeric_limits<size_t>::max()
-      : (worker_bytes + extra_reserved_bytes);
   const bool rma_phase =
       (phase == StateMemoryPhase::General || phase == StateMemoryPhase::Source ||
        phase == StateMemoryPhase::Heff || phase == StateMemoryPhase::PT2Solver ||
        phase == StateMemoryPhase::PT2Density || phase == StateMemoryPhase::Deci);
+  const bool uses_anon_thp =
+      rma_phase && local_rma_active(cfg) && cfg.rma_scratch_enabled && (cfg.rma_scratch_anon_thp != "off");
+  if (cfg.memory_residency != "off" && (uses_anon_thp || !rma_phase)) {
+    const auto plan = ::bagel::thread_budget::query_residency_plan(
+        (rma_phase && cfg.rma_scratch_enabled) ? cfg.rma_scratch_dir : std::string(),
+        residency_limit_bytes(cfg), /*force_refresh=*/false);
+    if (plan.hard_limit_bytes > 0) {
+      return (plan.headroom_bytes > reserved) ? (plan.headroom_bytes - reserved) : 0;
+    }
+  }
   const std::string scratch_dir =
-      (rma_phase && cfg.rma_scratch_enabled) ? cfg.rma_scratch_dir : std::string();
+      (rma_phase && cfg.rma_scratch_enabled && !uses_anon_thp) ? cfg.rma_scratch_dir : std::string();
   return ::bagel::thread_budget::available_extra_worker_bytes(reserved, fallback_bytes, scratch_dir);
 }
 

@@ -14,8 +14,10 @@
 #include <atomic>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <exception>
 #include <fstream>
 #include <limits>
@@ -24,6 +26,7 @@
 #include <string>
 #ifdef __linux__
 #include <sys/statvfs.h>
+#include <sys/vfs.h>
 #endif
 #ifdef _OPENMP
 #include <omp.h>
@@ -369,6 +372,152 @@ inline size_t available_extra_worker_bytes(
     headroom = std::min(headroom, shm_headroom);
   }
   return headroom;
+}
+
+// Lightweight CLOCK_MONOTONIC helper for exclusive wall-time stage accounting.
+inline double monotonic_now_sec() noexcept {
+#ifdef __linux__
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1.0e-9;
+  }
+#endif
+  return 0.0;
+}
+
+inline bool is_tmpfs_path(const std::string& dir) noexcept {
+#ifdef __linux__
+  if (dir.empty()) return false;
+  struct statfs sfs;
+  if (statfs(dir.c_str(), &sfs) == 0) {
+    const unsigned long long ftype = static_cast<unsigned long long>(sfs.f_type);
+    // TMPFS_MAGIC = 0x01021994, RAMFS_MAGIC = 0x858458f6
+    return (ftype == 0x01021994ull) || (ftype == 0x858458f6ull);
+  }
+#else
+  (void)dir;
+#endif
+  return false;
+}
+
+// Process-wide hard memory-residency snapshot shared across RMA scratch pool,
+// PT2 state scheduling, Krylov subspace sizing, and derivative caches.
+struct ResidencyPlan {
+  size_t job_limit_bytes = 0;        // min(cgroup memory limit, host MemTotal)
+  size_t hard_limit_bytes = 0;       // safe RAM residency ceiling (job_limit - safety reserve)
+  size_t current_rss_bytes = 0;      // current process/cgroup resident memory
+  size_t headroom_bytes = 0;         // safe remaining RAM before hitting hard_limit_bytes
+  size_t scratch_total_bytes = 0;
+  size_t scratch_avail_bytes = 0;
+  bool scratch_is_tmpfs = false;     // true when scratch_dir is RAM-backed tmpfs/ramfs
+  bool tight = false;                // true when headroom < 15% of hard_limit_bytes
+};
+
+namespace detail {
+
+struct ResidencyCache {
+  std::mutex mu;
+  double last_ts = -1.0;
+  std::string last_dir;
+  MemorySnapshot last_snap;
+  bool last_is_tmpfs = false;
+  std::atomic<long long> pending_delta{0};
+};
+
+inline ResidencyCache& residency_cache() {
+  static ResidencyCache c;
+  return c;
+}
+
+}  // namespace detail
+
+// Track incremental anonymous/heap residency changes between throttled kernel refreshes.
+inline void note_residency_delta(const long long delta_bytes) noexcept {
+  if (delta_bytes == 0) return;
+  detail::residency_cache().pending_delta.fetch_add(delta_bytes, std::memory_order_relaxed);
+}
+
+inline ResidencyPlan query_residency_plan(
+    const std::string& scratch_dir = std::string(),
+    const size_t explicit_limit_bytes = 0,
+    const bool force_refresh = false) noexcept {
+  ResidencyPlan plan;
+  try {
+    auto& cache = detail::residency_cache();
+    MemorySnapshot snap;
+    bool is_tmpfs = false;
+    long long delta = 0;
+    const double now = monotonic_now_sec();
+    {
+      std::lock_guard<std::mutex> lock(cache.mu);
+      const bool stale = force_refresh || (cache.last_ts < 0.0) ||
+                         (cache.last_dir != scratch_dir) ||
+                         ((now - cache.last_ts) >= 0.025);
+      if (stale) {
+        cache.last_snap = query_memory_snapshot(scratch_dir);
+        cache.last_is_tmpfs = is_tmpfs_path(scratch_dir);
+        cache.last_dir = scratch_dir;
+        cache.last_ts = now;
+        cache.pending_delta.store(0, std::memory_order_relaxed);
+      } else {
+        delta = cache.pending_delta.load(std::memory_order_relaxed);
+      }
+      snap = cache.last_snap;
+      is_tmpfs = cache.last_is_tmpfs;
+    }
+
+    plan.job_limit_bytes = snap.job_limit_bytes;
+    plan.scratch_total_bytes = snap.scratch_total_bytes;
+    plan.scratch_avail_bytes = snap.scratch_avail_bytes;
+    plan.scratch_is_tmpfs = is_tmpfs;
+
+    size_t rss = snap.live_bytes;
+    if (delta > 0) {
+      const size_t d = static_cast<size_t>(delta);
+      rss = (rss <= std::numeric_limits<size_t>::max() - d)
+          ? (rss + d) : std::numeric_limits<size_t>::max();
+    } else if (delta < 0) {
+      const size_t d = static_cast<size_t>(-delta);
+      rss = (rss > d) ? (rss - d) : 0;
+    }
+    plan.current_rss_bytes = rss;
+
+    if (snap.job_limit_bytes > 0) {
+      const size_t two_gib = 2ull * 1024ull * 1024ull * 1024ull;
+      // Reserve max(18% of job_limit, min(50% of job_limit, 2 GiB)) so OOM killer and OS page cache stay safe.
+      const size_t safety = std::max<size_t>(
+          (snap.job_limit_bytes / 100ull) * 18ull,
+          std::min<size_t>(snap.job_limit_bytes / 2ull, two_gib));
+      size_t auto_hard = (snap.job_limit_bytes > safety) ? (snap.job_limit_bytes - safety) : 0;
+      if (explicit_limit_bytes > 0) {
+        const size_t max_safe = (snap.job_limit_bytes / 10ull) * 9ull;
+        plan.hard_limit_bytes = std::min<size_t>(explicit_limit_bytes, max_safe);
+      } else {
+        plan.hard_limit_bytes = auto_hard;
+      }
+
+      size_t by_hard = (plan.hard_limit_bytes > rss) ? (plan.hard_limit_bytes - rss) : 0;
+      size_t avail_adj = snap.available_bytes;
+      if (delta > 0) {
+        const size_t d = static_cast<size_t>(delta);
+        avail_adj = (avail_adj > d) ? (avail_adj - d) : 0;
+      }
+      const size_t avail_safety = std::max<size_t>(
+          (snap.job_limit_bytes / 100ull) * 12ull,
+          std::min<size_t>(snap.job_limit_bytes / 2ull, two_gib));
+      size_t by_avail = (avail_adj > avail_safety) ? (avail_adj - avail_safety) : 0;
+      plan.headroom_bytes = std::min<size_t>(by_hard, by_avail);
+      plan.tight = (plan.hard_limit_bytes > 0) &&
+                   (plan.headroom_bytes < (plan.hard_limit_bytes / 100ull) * 15ull);
+    } else if (explicit_limit_bytes > 0) {
+      plan.hard_limit_bytes = explicit_limit_bytes;
+      plan.headroom_bytes = (explicit_limit_bytes > rss) ? (explicit_limit_bytes - rss) : 0;
+      plan.tight = (plan.headroom_bytes < (explicit_limit_bytes / 100ull) * 15ull);
+    }
+  } catch (...) {
+    plan = ResidencyPlan{};
+  }
+  return plan;
 }
 
 struct StateSchedule {
