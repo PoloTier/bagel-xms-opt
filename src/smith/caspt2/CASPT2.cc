@@ -58,6 +58,7 @@
 #include <src/smith/caspt2/smith_v2_runtime.h>
 #include <src/smith/caspt2/generated_v2/auto_v2_builder_caspt2_sourceq.h>
 #include <src/smith/caspt2/denominator_view.h>
+#include <src/smith/caspt2/orthogonal_residual.h>
 #include <src/smith/caspt2/subspace_products.h>
 #include <src/util/namd/namd_session.h>
 #if defined(__has_include)
@@ -2336,6 +2337,14 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
       closed_.size() > 0 && active_.size() > 0 && virt_.size() > 0 &&
       static_cast<bool>(diag_fock_schur) && diag_fock_schur->is_diagonal && aibj_schur_size_ok;
 
+  const bool check_orth_residual = (opt_cfg.orth_residual == "check");
+  const bool orth_res_global_ok =
+      opt_cfg.orth_residual != "off" && phase2_eligible && static_cast<bool>(dv_all) &&
+      opt_cfg.local_rma && shared_local_pt2 && !retain_energy_action &&
+      info_->maxiter() > 0 &&
+      closed_.size() > 0 && active_.size() > 0 && virt_.size() > 0 &&
+      static_cast<size_t>(active_.size()) <= 16;
+
   const size_t eff_ortho_elems =
       (use_aibj_schur && ortho_elems > aibj_elems) ? (ortho_elems - aibj_elems) : ortho_elems;
   const size_t eff_ortho_bytes = eff_ortho_elems * sizeof(double);
@@ -2343,8 +2352,17 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
   const bool est_compact_work =
       use_aibj_schur && !check_aibj_schur &&
       ::bagel::SMITH::auto_rt::auto_codegen_v2_enabled() && mpi__->size() == 1;
-  const size_t work_red_bytes = (est_compact_work && red_bytes > aibj_bytes)
-      ? (red_bytes - aibj_bytes) : red_bytes;
+  const size_t a1_ws_bytes = orth_res_global_ok
+      ? bagel::SMITH::CASPT2::OrthogonalResidualContext::estimate_workspace_bytes(
+            static_cast<size_t>(closed_.size()),
+            static_cast<size_t>(active_.size()),
+            static_cast<size_t>(virt_.size()))
+      : 0;
+  const bool est_pure_a1 = orth_res_global_ok && !check_orth_residual && !check_aibj_schur;
+  const size_t work_red_bytes = est_pure_a1
+      ? 0
+      : ((est_compact_work && red_bytes > aibj_bytes) ? (red_bytes - aibj_bytes) : red_bytes);
+  const size_t iter_red_bytes = est_pure_a1 ? std::max<size_t>(red_bytes, a1_ws_bytes) : red_bytes;
   // During Schur iteration, b_d is moved out of source (1x aibj); amp_aibj is allocated only after LinearRM finishes.
   const size_t schur_extra_bytes = use_aibj_schur ? aibj_bytes : 0;
 
@@ -2361,7 +2379,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
         /*force_refresh=*/(eff_ortho_bytes >= 64ull * 1024 * 1024));
     if (res_plan.hard_limit_bytes > 0) {
       const size_t single_base_bytes =
-          (use_aibj_schur ? 4 : 3) * eff_ortho_bytes + schur_extra_bytes + red_bytes + work_red_bytes;
+          (use_aibj_schur ? 4 : 3) * eff_ortho_bytes + schur_extra_bytes + iter_red_bytes + work_red_bytes;
       const size_t single_full_bytes =
           single_base_bytes + 2 * static_cast<size_t>(eff_subspace) * eff_ortho_bytes;
       if (single_full_bytes > res_plan.headroom_bytes) {
@@ -2392,7 +2410,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
   const size_t worker_bytes =
       (use_aibj_schur ? (4 + 2 * sub_mult) : (3 + 2 * sub_mult)) * eff_ortho_bytes
       + schur_extra_bytes
-      + red_bytes + work_red_bytes;
+      + iter_red_bytes + work_red_bytes;
   const size_t state_budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
       opt_cfg, ::bagel::smith_opt::StateMemoryPhase::PT2Solver, worker_bytes);
   const auto pt2_sched = can_state_par
@@ -2442,6 +2460,11 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
          << ", aibj=" << fixed << setprecision(1) << pct << "% of ortho vector)" << endl;
     cout.flags(saved_flags);
     cout.precision(saved_prec);
+  }
+  if (orth_res_global_ok) {
+    cout << "    * CASPT2 A1 pure-orthogonal inter-sector residual active (mode="
+         << opt_cfg.orth_residual << ", verify=" << (opt_cfg.orth_residual_verify ? "on" : "off")
+         << ")" << endl;
   }
   if (pt2_sched.outer_teams > 1) {
     if (!use_dview_all) {
@@ -2566,7 +2589,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
     // The rotated reference and its RDMs are fixed throughout this SS-SR solve.
     ResidualGammaCache gamma_cache(info_->sssr());
     double e0loc_diag = 0.0;
-    if (fuse_orth_b06) {
+    if (fuse_orth_b06 || orth_res_global_ok) {
       obj.set_rdm(i, i);
       double sum = 0.0;
       for (const auto& i1 : obj.active_) {
@@ -2609,40 +2632,67 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
       state_use_schur = std::isfinite(min_add) && (min_add > 1.0e-8);
     }
 
+    // Phase 5B A1: exact pure-orthogonal inter-sector-only residual context (zero rdm4f/Gammas/to_red/to_orth).
+    bagel::SMITH::CASPT2::OrthogonalResidualContext a1_ctx;
+    bool state_use_a1 = false;
+    if (orth_res_global_ok && obj.f1_ && denom_) {
+      obj.set_rdm(i, i);
+      if (obj.rdm1_ && obj.rdm2_ && obj.rdm3_) {
+        state_use_a1 = a1_ctx.init(i, *obj.f1_, *obj.rdm1_, *obj.rdm2_, *obj.rdm3_,
+                                   *denom_, *dv_all, closed_, active_, virt_,
+                                   e0loc_diag, shift2);
+      }
+    }
+    if (state_use_a1)
+      a1_ctx.zero_nullspace_mt(*source->data(i));
+
     const bool want_no_aibj_work =
-        state_use_schur && !check_aibj_schur &&
+        state_use_schur && !check_aibj_schur && !check_orth_residual &&
         ::bagel::SMITH::auto_rt::auto_codegen_v2_enabled() && mpi__->size() == 1 &&
         obj.v2_ && obj.v2_->storage_window().is_local_storage() &&
         !obj.active_.range().empty() && !obj.closed_.range().empty() && !obj.virt_.range().empty();
-    auto alloc_work_tensor = [&]() -> shared_ptr<Tensor_<double>> {
-      if (want_no_aibj_work) {
-        auto compact = make_residual_no_aibj(*obj.v2_, obj.closed_, obj.active_, obj.virt_);
-        if (compact) return compact;
-      }
-      return obj.init_residual();
-    };
     shared_ptr<MultiTensor_<double>> work;
-    if (use_shared_work) {
-      if (!shared_work) {
-        shared_work = make_shared<MultiTensor_<double>>(nstates_);
-        shared_work->at(i) = alloc_work_tensor();
-      } else {
-        // Move the single reusable residual tensor into slot i if its aibj layout matches.
-        shared_ptr<Tensor_<double>> buf;
-        for (size_t k = 0; k < shared_work->nref(); ++k) {
-          if (shared_work->at(k)) { buf = shared_work->at(k); shared_work->at(k).reset(); break; }
+    auto ensure_work = [&](const bool force_full_aibj = false) {
+      const bool no_aibj = want_no_aibj_work && !force_full_aibj;
+      auto alloc_buf = [&]() -> shared_ptr<Tensor_<double>> {
+        if (no_aibj) {
+          auto compact = make_residual_no_aibj(*obj.v2_, obj.closed_, obj.active_, obj.virt_);
+          if (compact) return compact;
         }
-        if (buf && !obj.closed_.range().empty() && !obj.virt_.range().empty()) {
-          const bool has_aibj = buf->exists(obj.closed_.front(), obj.virt_.front(), obj.closed_.front(), obj.virt_.front());
-          if (has_aibj == want_no_aibj_work)
-            buf.reset();
-        }
-        shared_work->at(i) = buf ? std::move(buf) : alloc_work_tensor();
+        return obj.init_residual();
+      };
+      if (work && work->at(i)) {
+        if (!force_full_aibj) return;
+        const bool has_aibj = !obj.closed_.range().empty() && !obj.virt_.range().empty() &&
+            work->at(i)->exists(obj.closed_.front(), obj.virt_.front(), obj.closed_.front(), obj.virt_.front());
+        if (has_aibj) return;
+        work->at(i) = obj.init_residual();
+        return;
       }
-      work = shared_work;
-    } else {
-      work = retain_energy_action ? rall_[i]->clone() : rall_[i];
-    }
+      if (use_shared_work) {
+        if (!shared_work) {
+          shared_work = make_shared<MultiTensor_<double>>(nstates_);
+          shared_work->at(i) = alloc_buf();
+        } else {
+          // Move the single reusable residual tensor into slot i if its aibj layout matches.
+          shared_ptr<Tensor_<double>> buf;
+          for (size_t k = 0; k < shared_work->nref(); ++k) {
+            if (shared_work->at(k)) { buf = shared_work->at(k); shared_work->at(k).reset(); break; }
+          }
+          if (buf && !obj.closed_.range().empty() && !obj.virt_.range().empty()) {
+            const bool has_aibj = buf->exists(obj.closed_.front(), obj.virt_.front(), obj.closed_.front(), obj.virt_.front());
+            if (has_aibj == no_aibj)
+              buf.reset();
+          }
+          shared_work->at(i) = buf ? std::move(buf) : alloc_buf();
+        }
+        work = shared_work;
+      } else {
+        work = retain_energy_action ? rall_[i]->clone() : rall_[i];
+      }
+    };
+    if (!state_use_a1)
+      ensure_work(false);
 
     ScopedKrylovRestore krylov_guard;
     if (t_orthogonal_ && effective_max_recycle > 0 && fuse_upd_all && fused_rm && opt_cfg.subspace_batch)
@@ -2652,48 +2702,115 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
     shared_ptr<Tensor_<double>> b_d;
     shared_ptr<MultiTensor_<double>> schur_source;
     if (state_use_schur) {
-      obj.set_rdm(i, i);
-      gamma_cache.set_state_pair(i, i);
-      auto g16 = gamma_cache.small_gamma(16, [&]() -> std::shared_ptr<Tensor_<double>> { return obj.Gamma16_(); });
-      auto g38 = gamma_cache.small_gamma(38, [&]() -> std::shared_ptr<Tensor_<double>> { return obj.Gamma38_(); });
-      schur_ctx.init(*obj.f1_, *g16, *g38, closed_, active_, virt_, eig_.data(), e0loc_diag, shift2);
-
       b_d = std::move(source->data(i)->at(Excitations::aibj));
-      if (!t[i]->at(i)) t[i]->at(i) = obj.init_amplitude();
-      const bool v2_only_aibj = ::bagel::SMITH::auto_rt::auto_codegen_v2_enabled() && mpi__->size() == 1;
-      if (!v2_only_aibj)
-        parallel_zero_multitensor(*t[i]);
-      schur_ctx.write_xd_from_bd(*t[i]->at(i), *b_d);
-
-      parallel_zero_multitensor(*work);
-      obj.t2 = t[i]->at(i);
-      obj.r = work->at(i);
-      obj.e0_ = e0all_[i];
-      {
-        v2_rt::ScopedSkipAibjOutput skip_aibj(true);
-        v2_rt::ScopedOnlyAibjInput only_aibj(v2_only_aibj);
-        shared_ptr<Queue> rqueue = obj.make_residualq(false, true, &gamma_cache);
-        while (!rqueue->done())
-          rqueue->next_compute();
+      const bool need_v2_schur_ctx = !state_use_a1 || check_orth_residual || check_aibj_schur;
+      if (need_v2_schur_ctx) {
+        obj.set_rdm(i, i);
+        gamma_cache.set_state_pair(i, i);
+        auto g16 = gamma_cache.small_gamma(16, [&]() -> std::shared_ptr<Tensor_<double>> { return obj.Gamma16_(); });
+        auto g38 = gamma_cache.small_gamma(38, [&]() -> std::shared_ptr<Tensor_<double>> { return obj.Gamma38_(); });
+        schur_ctx.init(*obj.f1_, *g16, *g38, closed_, active_, virt_, eig_.data(), e0loc_diag, shift2);
       }
-      obj.t2.reset();
-      obj.r.reset();
 
-      schur_source = use_ws ? ws.acquire_matching(*source->data(i), /*zero_it=*/false) : source->data(i)->clone();
-      residual->attach_state_data(i, std::move(schur_source));
-      residual->transform_to_orthogonal(work, i);
-      schur_source = residual->detach_state_data(i);
-      mt_axpy_parallel(1.0, *source->data(i), *schur_source);
+      if (state_use_a1) {
+        schur_source = use_ws ? ws.acquire_matching(*source->data(i), /*zero_it=*/false) : source->data(i)->clone();
+        a1_ctx.eval_schur_rhs_from_bd(*b_d, *source->data(i), *schur_source);
+        if (check_orth_residual) {
+          ensure_work(false);
+          if (!t[i]->at(i)) t[i]->at(i) = obj.init_amplitude();
+          const bool v2_only_aibj = ::bagel::SMITH::auto_rt::auto_codegen_v2_enabled() && mpi__->size() == 1;
+          if (!v2_only_aibj)
+            parallel_zero_multitensor(*t[i]);
+          schur_ctx.write_xd_from_bd(*t[i]->at(i), *b_d);
+          parallel_zero_multitensor(*work);
+          obj.set_rdm(i, i);
+          gamma_cache.set_state_pair(i, i);
+          obj.t2 = t[i]->at(i);
+          obj.r = work->at(i);
+          obj.e0_ = e0all_[i];
+          {
+            v2_rt::ScopedSkipAibjOutput skip_aibj(true);
+            v2_rt::ScopedOnlyAibjInput only_aibj(v2_only_aibj);
+            shared_ptr<Queue> rqueue = obj.make_residualq(false, true, &gamma_cache);
+            while (!rqueue->done())
+              rqueue->next_compute();
+          }
+          obj.t2.reset();
+          obj.r.reset();
+          auto ref_schur = source->data(i)->clone();
+          residual->attach_state_data(i, std::move(ref_schur));
+          residual->transform_to_orthogonal(work, i);
+          ref_schur = residual->detach_state_data(i);
+          mt_axpy_parallel(1.0, *source->data(i), *ref_schur);
+          double max_diff = 0.0, ref_max = 0.0;
+          for (int iext = 0; iext < 7; ++iext) {
+            auto ta = schur_source->at(iext);
+            auto tb = ref_schur->at(iext);
+            if (!ta || !tb) continue;
+            const double* pa = ta->storage_window().local_data();
+            const double* pb = tb->storage_window().local_data();
+            const size_t n = ta->storage_window().localsize();
+            for (size_t k = 0; k < n; ++k) {
+              max_diff = std::max(max_diff, std::abs(pa[k] - pb[k]));
+              ref_max = std::max(ref_max, std::abs(pb[k]));
+            }
+          }
+          const double cond = a1_ctx.max_ovlp_cond();
+          const double rhs_tol = std::max(1.0e-10, 1.0e-12 * cond * std::max(1.0, ref_max));
+          if (!std::isfinite(max_diff) || max_diff > rhs_tol) {
+            std::ostringstream oss;
+            oss << "orth_residual check failed (Schur RHS state=" << i << "): max_diff="
+                << max_diff << " (tol=" << rhs_tol << ", cond=" << cond << ")";
+            throw std::runtime_error(oss.str());
+          }
+        }
+      } else {
+        if (!t[i]->at(i)) t[i]->at(i) = obj.init_amplitude();
+        const bool v2_only_aibj = ::bagel::SMITH::auto_rt::auto_codegen_v2_enabled() && mpi__->size() == 1;
+        if (!v2_only_aibj)
+          parallel_zero_multitensor(*t[i]);
+        schur_ctx.write_xd_from_bd(*t[i]->at(i), *b_d);
+
+        parallel_zero_multitensor(*work);
+        obj.t2 = t[i]->at(i);
+        obj.r = work->at(i);
+        obj.e0_ = e0all_[i];
+        {
+          v2_rt::ScopedSkipAibjOutput skip_aibj(true);
+          v2_rt::ScopedOnlyAibjInput only_aibj(v2_only_aibj);
+          shared_ptr<Queue> rqueue = obj.make_residualq(false, true, &gamma_cache);
+          while (!rqueue->done())
+            rqueue->next_compute();
+        }
+        obj.t2.reset();
+        obj.r.reset();
+
+        schur_source = use_ws ? ws.acquire_matching(*source->data(i), /*zero_it=*/false) : source->data(i)->clone();
+        residual->attach_state_data(i, std::move(schur_source));
+        residual->transform_to_orthogonal(work, i);
+        schur_source = residual->detach_state_data(i);
+        mt_axpy_parallel(1.0, *source->data(i), *schur_source);
+      }
 
       if (schur_source->rms() < 1.0e-15) {
         auto amp7 = use_ws ? ws.acquire_matching(*schur_source, /*zero_it=*/true) : schur_source->clone();
         auto amp_aibj = b_d->clone();
-        if (v2_only_aibj)
-          parallel_zero_multitensor(*t[i]);
-        schur_ctx.write_xd_from_bd(*t[i]->at(i), *b_d, amp_aibj.get());
-        amp7->at(Excitations::aibj) = std::move(amp_aibj);
-        amplitude->attach_state_data(i, std::move(amp7));
-        source->data(i)->at(Excitations::aibj) = std::move(b_d);
+        if (state_use_a1) {
+          a1_ctx.release_workspace();
+          a1_ctx.recover_aibj(*amp7, *b_d, *amp_aibj);
+          amp7->at(Excitations::aibj) = std::move(amp_aibj);
+          amplitude->attach_state_data(i, std::move(amp7));
+          source->data(i)->at(Excitations::aibj) = std::move(b_d);
+          t[i] = amplitude->scale_and_transform_to_redundant_reuse(i, 1.0, std::move(t[i]));
+        } else {
+          const bool v2_only_aibj = ::bagel::SMITH::auto_rt::auto_codegen_v2_enabled() && mpi__->size() == 1;
+          if (v2_only_aibj)
+            parallel_zero_multitensor(*t[i]);
+          schur_ctx.write_xd_from_bd(*t[i]->at(i), *b_d, amp_aibj.get());
+          amp7->at(Excitations::aibj) = std::move(amp_aibj);
+          amplitude->attach_state_data(i, std::move(amp7));
+          source->data(i)->at(Excitations::aibj) = std::move(b_d);
+        }
         auto res7 = use_ws ? ws.acquire_matching(*schur_source, /*zero_it=*/true) : schur_source->clone();
         residual->attach_state_data(i, std::move(res7));
         energy_out = amplitude->print_convergence(source, residual, i, 0, 0.0, stimer.tick(), &log_out);
@@ -2730,51 +2847,106 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
         ? std::min(info_->thresh(), std::max(1.0e-13, 0.1 * info_->thresh()))
         : info_->thresh();
 
-    auto finalize_schur_end = [&](const int iter_num) {
-      const double tf0 = iter_profile ? now_sec() : 0.0;
-      t[i] = amplitude->scale_and_transform_to_redundant_reuse(i, 1.0, std::move(t[i]));
-      auto amp_aibj = b_d->clone();
-      schur_ctx.eval_aibj_adr_fused(*t[i]->at(i), b_d.get(), amp_aibj.get());
-      amplitude->data(i)->at(Excitations::aibj) = std::move(amp_aibj);
-      source->data(i)->at(Excitations::aibj) = std::move(b_d);
-      const double tf1 = iter_profile ? now_sec() : 0.0;
-
-      if (check_aibj_schur) {
-        parallel_zero_multitensor(*work);
-        obj.set_rdm(i, i);
-        gamma_cache.set_state_pair(i, i);
-        obj.t2 = t[i]->at(i);
-        obj.r = work->at(i);
-        obj.e0_ = e0all_[i];
-        {
-          v2_rt::ScopedSkipAibjOutput no_skip(false);
-          shared_ptr<Queue> cqueue = obj.make_residualq(false, true, &gamma_cache);
-          while (!cqueue->done())
-            cqueue->next_compute();
-        }
-        obj.t2.reset();
-        obj.r.reset();
-        auto saved_res7 = residual->detach_state_data(i);
-        auto chk_res = source->data(i)->clone();
-        residual->attach_state_data(i, std::move(chk_res));
+    // Exact full 8-sector FP64 V2 verification helper (runs on check modes or high metric conditioning).
+    auto verify_full_v2_residual = [&](const bool is_schur_end) {
+      ensure_work(/*force_full_aibj=*/true);
+      parallel_zero_multitensor(*work);
+      obj.set_rdm(i, i);
+      gamma_cache.set_state_pair(i, i);
+      obj.t2 = t[i]->at(i);
+      obj.r = work->at(i);
+      obj.e0_ = e0all_[i];
+      {
+        v2_rt::ScopedSkipAibjOutput no_skip(false);
+        v2_rt::ScopedOnlyAibjInput no_only(false);
+        shared_ptr<Queue> cqueue = obj.make_residualq(false, true, &gamma_cache);
+        while (!cqueue->done())
+          cqueue->next_compute();
+      }
+      if (!fuse_orth_b06)
+        obj.diagonal(obj.r, obj.t2, true);
+      obj.t2.reset();
+      obj.r.reset();
+      auto saved_res = residual->detach_state_data(i);
+      auto chk_res = source->data(i)->clone();
+      residual->attach_state_data(i, std::move(chk_res));
+      if (fuse_orth_b06) {
         residual->transform_to_orthogonal_fused(work, t[i]->at(i), amplitude, i, e0loc_diag);
-        chk_res = residual->detach_state_data(i);
-        residual->attach_state_data(i, std::move(saved_res7));
-        mt_axpy_parallel(1.0, *source->data(i), *chk_res);
+      } else {
+        residual->transform_to_orthogonal(work, i);
+        if (info_->shift() != 0.0)
+          residual->add_shift(amplitude, i);
+      }
+      chk_res = residual->detach_state_data(i);
+      residual->attach_state_data(i, std::move(saved_res));
+      mt_axpy_parallel(1.0, *source->data(i), *chk_res);
+      const double full_err = chk_res->norm() / std::pow(full_ortho_size, 0.25);
+      const double cond = state_use_a1 ? a1_ctx.max_ovlp_cond() : 1.0;
+      const double amp_norm = parallel_norm_multitensor(*amplitude->data(i));
+
+      if (is_schur_end && (check_aibj_schur || check_orth_residual)) {
         const double rd_norm = chk_res->at(Excitations::aibj)->norm();
         const double bd_norm = source->data(i)->at(Excitations::aibj)->norm();
-        const double full_err = chk_res->norm() / std::pow(full_ortho_size, 0.25);
         const double rd_tol = 1.0e-10 * std::max(1.0, bd_norm);
-        const double err_tol = 1.0e-10 * std::max(1.0, error);
+        const double err_tol = std::max(1.0e-10, 1.0e-11 * cond * std::max(1.0, std::max(error, amp_norm)));
         if (!std::isfinite(rd_norm) || rd_norm > rd_tol ||
             !std::isfinite(full_err) || std::abs(full_err - error) > err_tol) {
           std::ostringstream oss;
-          oss << "aibj_schur check failed (full 8-sector audit): rd_norm=" << rd_norm
+          oss << (check_orth_residual ? "orth_residual" : "aibj_schur")
+              << " check failed (full 8-sector audit state=" << i << "): rd_norm=" << rd_norm
               << " (tol=" << rd_tol << ") full_err=" << full_err
-              << " schur_err=" << error << " (tol=" << err_tol << ")";
+              << " err=" << error << " (tol=" << err_tol << ", cond=" << cond << ")";
+          throw std::runtime_error(oss.str());
+        }
+      } else if (check_orth_residual) {
+        const double err_tol = std::max(1.0e-10, 1.0e-11 * cond * std::max(1.0, std::max(error, amp_norm)));
+        if (!std::isfinite(full_err) || std::abs(full_err - error) > err_tol) {
+          std::ostringstream oss;
+          oss << "orth_residual check failed (full 8-sector audit state=" << i
+              << "): full_err=" << full_err << " a1_err=" << error
+              << " (tol=" << err_tol << ", cond=" << cond << ")";
+          throw std::runtime_error(oss.str());
+        }
+      } else if (state_use_a1 && opt_cfg.orth_residual_verify) {
+        const double verify_tol = std::max(1.0e-7, std::max(10.0 * conv_thresh, 1.0e-9 * cond * std::max(1.0, amp_norm)));
+        const auto saved_flags = log_out.flags();
+        const auto saved_prec = log_out.precision();
+        log_out << "    * ORTH_RESIDUAL_VERIFY state=" << i << " cond=" << scientific << setprecision(2) << cond
+                << " a1_err=" << error << " v2_err=" << full_err << endl;
+        log_out.flags(saved_flags);
+        log_out.precision(saved_prec);
+        if (!std::isfinite(full_err) || full_err > verify_tol) {
+          std::ostringstream oss;
+          oss << "orth_residual final V2 verify failed (state=" << i << ", cond=" << cond
+              << "): v2_err=" << full_err << " a1_err=" << error << " (tol=" << verify_tol << ")";
           throw std::runtime_error(oss.str());
         }
       }
+    };
+
+    auto finalize_schur_end = [&](const int iter_num) {
+      const double tf0 = iter_profile ? now_sec() : 0.0;
+      if (state_use_a1) {
+        a1_ctx.release_workspace();
+        auto amp_aibj = b_d->clone();
+        a1_ctx.recover_aibj(*amplitude->data(i), *b_d, *amp_aibj);
+        amplitude->data(i)->at(Excitations::aibj) = std::move(amp_aibj);
+        source->data(i)->at(Excitations::aibj) = std::move(b_d);
+        t[i] = amplitude->scale_and_transform_to_redundant_reuse(i, 1.0, std::move(t[i]));
+      } else {
+        t[i] = amplitude->scale_and_transform_to_redundant_reuse(i, 1.0, std::move(t[i]));
+        auto amp_aibj = b_d->clone();
+        schur_ctx.eval_aibj_adr_fused(*t[i]->at(i), b_d.get(), amp_aibj.get());
+        amplitude->data(i)->at(Excitations::aibj) = std::move(amp_aibj);
+        source->data(i)->at(Excitations::aibj) = std::move(b_d);
+      }
+      const double tf1 = iter_profile ? now_sec() : 0.0;
+
+      const bool run_v2_verify =
+          check_aibj_schur ||
+          (state_use_a1 && (check_orth_residual || (conv && opt_cfg.orth_residual_verify && a1_ctx.max_ovlp_cond() > 1.0e5)));
+      if (run_v2_verify)
+        verify_full_v2_residual(/*is_schur_end=*/true);
 
       energy_out = amplitude->print_convergence(source, residual, i, iter_num, error, stimer.tick(), &log_out);
       const double tf2 = iter_profile ? now_sec() : 0.0;
@@ -2888,6 +3060,10 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
           return n_mt;
         };
         auto eval_op_fn = [&](const MultiTensor_<double>& x_cand, MultiTensor_<double>& mx_out) {
+          if (state_use_a1) {
+            a1_ctx.apply(const_cast<MultiTensor_<double>&>(x_cand), mx_out, state_use_schur, 1.0);
+            return;
+          }
           struct DetachGuard {
             Orthogonal_Basis* amp_ob;
             Orthogonal_Basis* res_ob;
@@ -3027,88 +3203,191 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
     for (int iter = 0; iter != info_->maxiter(); ++iter) {
       ++prof.pt_iters;
       const double t0 = iter_profile ? now_sec() : 0.0;
+      double t1 = t0, t2_ts = t0, t3 = t0, t4 = t0, t5 = t0;
       double inv_norm = 1.0;
-      if (fuse_red_b05) {
-        parallel_zero_multitensor(*work);
+      if (state_use_a1) {
         const double norm = (carried_amp_norm >= 0.0)
             ? carried_amp_norm
             : parallel_norm_multitensor(*amplitude->data(i));
         carried_amp_norm = -1.0;
         inv_norm = 1.0 / norm;
-      } else if (fused_rm) {
-        parallel_zero_multitensor(*work);
-        parallel_norm_and_scale_multitensor(*amplitude->data(i));
-      } else {
-        work->zero();
-        const double norm = amplitude->data(i)->norm();
-        amplitude->data(i)->scale(1.0/norm);
-      }
-      const double t1 = iter_profile ? now_sec() : 0.0;
-      t[i] = fuse_red_b05
-          ? amplitude->scale_and_transform_to_redundant_reuse(i, inv_norm, std::move(t[i]))
-          : (fused_rm ? amplitude->transform_to_redundant_reuse(i, std::move(t[i]))
-                      : amplitude->transform_to_redundant(i));
-      if (state_use_schur)
-        schur_ctx.eval_aibj_adr_fused(*t[i]->at(i));
-      const double t2_ts = iter_profile ? now_sec() : 0.0;
-
-      // compute residuals named r for each K
-      const bool run_schur_check_w = state_use_schur && check_aibj_schur && (iter == 0);
-      for (int jst = 0; jst != nstates_; ++jst) { // jst bra vector
-        for (int ist = 0; ist != nstates_; ++ist) { // ist ket vector
-          if (info_->sssr() && (jst != i || ist != i))
-            continue;
-          // first term <proj_jst| H0 - E0_K |1_ist>
-          obj.set_rdm(jst, ist);
-          gamma_cache.set_state_pair(jst, ist);
-          obj.t2 = t[i]->at(ist);
-          obj.r = work->at(jst);
-
-          // compute residuals named r for each K
+        t1 = iter_profile ? now_sec() : 0.0;
+        t2_ts = t1;
+        if (!residual->data(i)) {
+          auto rbuf = solver->take_recycled_or_empty();
+          if (!rbuf && use_ws)
+            rbuf = ws.acquire_matching(*solver_rhs, /*zero_it=*/false);
+          if (!rbuf)
+            rbuf = solver->take_recycled_or_clone(*solver_rhs, /*zero_it=*/false);
+          residual->attach_state_data(i, std::move(rbuf));
+        }
+        const double tq1 = iter_profile ? now_sec() : 0.0;
+        a1_ctx.apply(*amplitude->data(i), *residual->data(i), state_use_schur, inv_norm);
+        const double tq2 = iter_profile ? now_sec() : 0.0;
+        if (iter_profile)
+          prof.pt_exec_q += tq2 - tq1;
+        if (check_orth_residual && iter == 0) {
+          // Full V2 operator equivalence + exact adjoint <y|GD|Mx> == <My|GD|x> + nullspace hygiene audit!
+          ensure_work(false);
+          parallel_zero_multitensor(*work);
+          t[i] = amplitude->scale_and_transform_to_redundant_reuse(i, 1.0, std::move(t[i]));
+          if (state_use_schur)
+            schur_ctx.eval_aibj_adr_fused(*t[i]->at(i));
+          obj.set_rdm(i, i);
+          gamma_cache.set_state_pair(i, i);
+          obj.t2 = t[i]->at(i);
+          obj.r = work->at(i);
           obj.e0_ = e0all_[i];
-          const double tq0 = iter_profile ? now_sec() : 0.0;
-          shared_ptr<Queue> queue = obj.make_residualq(false, jst == ist, &gamma_cache);
-          const double tq1 = iter_profile ? now_sec() : 0.0;
           {
-            v2_rt::ScopedSkipAibjOutput skip_aibj(state_use_schur && !run_schur_check_w);
-            while (!queue->done())
-              queue->next_compute();
+            v2_rt::ScopedSkipAibjOutput skip_aibj(state_use_schur);
+            shared_ptr<Queue> cqueue = obj.make_residualq(false, true, &gamma_cache);
+            while (!cqueue->done())
+              cqueue->next_compute();
           }
-          const double tq2 = iter_profile ? now_sec() : 0.0;
-
-          if (run_schur_check_w)
-            schur_ctx.check_adr_against_w_ref(*t[i]->at(ist), *work->at(jst));
           if (!fuse_orth_b06)
-            obj.diagonal(obj.r, obj.t2, jst == ist);
-          if (iter_profile) {
-            const double tq3 = now_sec();
-            prof.pt_make_q += tq1 - tq0;
-            prof.pt_exec_q += tq2 - tq1;
-            prof.pt_diag += tq3 - tq2;
+            obj.diagonal(obj.r, obj.t2, true);
+          obj.t2.reset();
+          obj.r.reset();
+          auto saved_res = residual->detach_state_data(i);
+          auto chk_res = saved_res->clone();
+          residual->attach_state_data(i, std::move(chk_res));
+          if (fuse_orth_b06) {
+            residual->transform_to_orthogonal_fused(work, t[i]->at(i), amplitude, i, e0loc_diag);
+          } else {
+            residual->transform_to_orthogonal(work, i);
+            if (info_->shift() != 0.0)
+              residual->add_shift(amplitude, i);
+          }
+          chk_res = residual->detach_state_data(i);
+          residual->attach_state_data(i, std::move(saved_res));
+
+          const int nsec_chk = state_use_schur ? 7 : 8;
+          double max_diff = 0.0, ref_max = 0.0;
+          for (int iext = 0; iext < nsec_chk; ++iext) {
+            auto ta = residual->data(i)->at(iext);
+            auto tb = chk_res->at(iext);
+            if (!ta || !tb) continue;
+            const double* pa = ta->storage_window().local_data();
+            const double* pb = tb->storage_window().local_data();
+            const size_t n = ta->storage_window().localsize();
+            for (size_t k = 0; k < n; ++k) {
+              max_diff = std::max(max_diff, std::abs(pa[k] - pb[k]));
+              ref_max = std::max(ref_max, std::abs(pb[k]));
+            }
+          }
+          const double cond = a1_ctx.max_ovlp_cond();
+          const double op_tol = std::max(1.0e-10, 1.0e-12 * cond * std::max(1.0, ref_max));
+          auto my_buf = residual->data(i)->clone();
+          a1_ctx.apply(*solver_rhs, *my_buf, state_use_schur, 1.0);
+          const double lhs_adj = a1_ctx.gd_dot(*solver_rhs, *residual->data(i), state_use_schur);
+          const double rhs_adj = a1_ctx.gd_dot(*my_buf, *amplitude->data(i), state_use_schur);
+          const double adj_diff = std::abs(lhs_adj - rhs_adj);
+          const double adj_tol = 1.0e-10 * std::max(1.0, std::max(std::abs(lhs_adj), std::abs(rhs_adj)));
+          const double null_abs = a1_ctx.max_nullspace_abs(*residual->data(i));
+          const auto saved_flags = log_out.flags();
+          const auto saved_prec = log_out.precision();
+          log_out << "    * ORTH_RESIDUAL_CHECK state=" << i << " schur=" << (state_use_schur ? 1 : 0)
+                  << " max_diff=" << scientific << setprecision(3) << max_diff
+                  << " (tol=" << op_tol << ", cond=" << cond << ")"
+                  << " adj_diff=" << adj_diff << " null_abs=" << null_abs << endl;
+          log_out.flags(saved_flags);
+          log_out.precision(saved_prec);
+          if (!std::isfinite(max_diff) || max_diff > op_tol ||
+              !std::isfinite(adj_diff) || adj_diff > adj_tol ||
+              !std::isfinite(null_abs) || null_abs > 0.0) {
+            std::ostringstream oss;
+            oss << "orth_residual check failed (state=" << i << ", schur=" << (state_use_schur ? 1 : 0)
+                << "): max_diff=" << max_diff << " (tol=" << op_tol << ", cond=" << cond
+                << ") adj_diff=" << adj_diff << " (tol=" << adj_tol << ") null_abs=" << null_abs;
+            throw std::runtime_error(oss.str());
           }
         }
+        t3 = iter_profile ? now_sec() : 0.0;
+        t4 = t3;
+        t5 = t3;
+      } else {
+        if (fuse_red_b05) {
+          parallel_zero_multitensor(*work);
+          const double norm = (carried_amp_norm >= 0.0)
+              ? carried_amp_norm
+              : parallel_norm_multitensor(*amplitude->data(i));
+          carried_amp_norm = -1.0;
+          inv_norm = 1.0 / norm;
+        } else if (fused_rm) {
+          parallel_zero_multitensor(*work);
+          parallel_norm_and_scale_multitensor(*amplitude->data(i));
+        } else {
+          work->zero();
+          const double norm = amplitude->data(i)->norm();
+          amplitude->data(i)->scale(1.0/norm);
+        }
+        t1 = iter_profile ? now_sec() : 0.0;
+        t[i] = fuse_red_b05
+            ? amplitude->scale_and_transform_to_redundant_reuse(i, inv_norm, std::move(t[i]))
+            : (fused_rm ? amplitude->transform_to_redundant_reuse(i, std::move(t[i]))
+                        : amplitude->transform_to_redundant(i));
+        if (state_use_schur)
+          schur_ctx.eval_aibj_adr_fused(*t[i]->at(i));
+        t2_ts = iter_profile ? now_sec() : 0.0;
+
+        // compute residuals named r for each K
+        const bool run_schur_check_w = state_use_schur && check_aibj_schur && (iter == 0);
+        for (int jst = 0; jst != nstates_; ++jst) { // jst bra vector
+          for (int ist = 0; ist != nstates_; ++ist) { // ist ket vector
+            if (info_->sssr() && (jst != i || ist != i))
+              continue;
+            // first term <proj_jst| H0 - E0_K |1_ist>
+            obj.set_rdm(jst, ist);
+            gamma_cache.set_state_pair(jst, ist);
+            obj.t2 = t[i]->at(ist);
+            obj.r = work->at(jst);
+
+            // compute residuals named r for each K
+            obj.e0_ = e0all_[i];
+            const double tq0 = iter_profile ? now_sec() : 0.0;
+            shared_ptr<Queue> queue = obj.make_residualq(false, jst == ist, &gamma_cache);
+            const double tq1 = iter_profile ? now_sec() : 0.0;
+            {
+              v2_rt::ScopedSkipAibjOutput skip_aibj(state_use_schur && !run_schur_check_w);
+              while (!queue->done())
+                queue->next_compute();
+            }
+            const double tq2 = iter_profile ? now_sec() : 0.0;
+
+            if (run_schur_check_w)
+              schur_ctx.check_adr_against_w_ref(*t[i]->at(ist), *work->at(jst));
+            if (!fuse_orth_b06)
+              obj.diagonal(obj.r, obj.t2, jst == ist);
+            if (iter_profile) {
+              const double tq3 = now_sec();
+              prof.pt_make_q += tq1 - tq0;
+              prof.pt_exec_q += tq2 - tq1;
+              prof.pt_diag += tq3 - tq2;
+            }
+          }
+        }
+        if (fused_rm) {
+          obj.t2.reset();
+          obj.r.reset();
+        }
+        t3 = iter_profile ? now_sec() : 0.0;
+        if (!residual->data(i)) {
+          auto rbuf = solver->take_recycled_or_empty();
+          if (!rbuf && use_ws)
+            rbuf = ws.acquire_matching(*solver_rhs, /*zero_it=*/false);
+          if (!rbuf)
+            rbuf = solver->take_recycled_or_clone(*solver_rhs, /*zero_it=*/false);
+          residual->attach_state_data(i, std::move(rbuf));
+        }
+        if (fuse_orth_b06)
+          residual->transform_to_orthogonal_fused(work, t[i]->at(i), amplitude, i, e0loc_diag);
+        else
+          residual->transform_to_orthogonal(work, i);
+        t4 = iter_profile ? now_sec() : 0.0;
+        if (info_->shift() != 0.0 && !fuse_orth_b06)
+          residual->add_shift(amplitude, i);
+        t5 = iter_profile ? now_sec() : 0.0;
       }
-      if (fused_rm) {
-        obj.t2.reset();
-        obj.r.reset();
-      }
-      const double t3 = iter_profile ? now_sec() : 0.0;
-      if (!residual->data(i)) {
-        auto rbuf = solver->take_recycled_or_empty();
-        if (!rbuf && use_ws)
-          rbuf = ws.acquire_matching(*solver_rhs, /*zero_it=*/false);
-        if (!rbuf)
-          rbuf = solver->take_recycled_or_clone(*solver_rhs, /*zero_it=*/false);
-        residual->attach_state_data(i, std::move(rbuf));
-      }
-      if (fuse_orth_b06)
-        residual->transform_to_orthogonal_fused(work, t[i]->at(i), amplitude, i, e0loc_diag);
-      else
-        residual->transform_to_orthogonal(work, i);
-      const double t4 = iter_profile ? now_sec() : 0.0;
-      if (info_->shift() != 0.0 && !fuse_orth_b06)
-        residual->add_shift(amplitude, i);
-      const double t5 = iter_profile ? now_sec() : 0.0;
       const bool every_iter_energy = opt_cfg.smith_iter_energy;
       double t6 = t5, t6_pc = t5, t6_upd = t5;
       if (fuse_upd_b08) {
@@ -3338,10 +3617,14 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
       // P1-7: finalize redundant amplitude from the last variational civec both on convergence
       // and on the final iteration when nonconverged (convergence_throw=false).
       if (conv || iter + 1 == info_->maxiter()) {
+        if (state_use_a1)
+          a1_ctx.release_workspace();
         t[i] = fuse_red_b05
             ? amplitude->scale_and_transform_to_redundant_reuse(i, 1.0, std::move(t[i]))
             : (fused_rm ? amplitude->transform_to_redundant_reuse(i, std::move(t[i]))
                         : amplitude->transform_to_redundant(i));
+        if (state_use_a1 && (check_orth_residual || (conv && opt_cfg.orth_residual_verify && a1_ctx.max_ovlp_cond() > 1.0e5)))
+          verify_full_v2_residual(/*is_schur_end=*/false);
         if (iter_profile) {
           const double t7 = now_sec();
           prof.pt_zero_norm += t1 - t0;

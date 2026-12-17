@@ -157,7 +157,7 @@ struct SmithOptConfig {
   size_t aibj_schur_min_elems = 262144; // universal auto gate: min aibj elems (2 MiB)
   bool v2_plan_cache = false;           // cache V2 tile enumerations & Schur active plans (default true when enabled)
   bool v2_persistent_omp = false;       // single inner OMP region across V2 steps (default true when enabled)
-  std::string orth_residual = "off";    // Phase 5B A1: "off" | "auto" | "on" | "check"
+  std::string orth_residual = "off";    // Phase 5B A1: "off" | "auto" | "on" | "check" (default "auto" when enabled)
   bool orth_residual_verify = true;     // exact FP64 residual check when metric conditioning is poor
 };
 
@@ -487,7 +487,7 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
   cfg.aibj_schur_min_elems = static_cast<size_t>(schur_min_el);
   cfg.v2_plan_cache = sub->get<bool>("v2_plan_cache", true);
   cfg.v2_persistent_omp = sub->get<bool>("v2_persistent_omp", true);
-  cfg.orth_residual = sub->get<std::string>("orth_residual", "off");
+  cfg.orth_residual = sub->get<std::string>("orth_residual", "auto");
   if (cfg.orth_residual != "off" && cfg.orth_residual != "auto" &&
       cfg.orth_residual != "on" && cfg.orth_residual != "check")
     throw std::invalid_argument("smith_opt.orth_residual must be off, auto, on, or check");
