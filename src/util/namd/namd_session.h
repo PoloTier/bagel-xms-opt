@@ -992,9 +992,17 @@ inline void run_namd_self_test(const std::shared_ptr<const PTree>& itree) {
         std::make_shared<Matrix>(Q0)};
     const auto p_swap = predict_orbitals_atomic_following(q_hist_swap, t_hist, 1.5, metric_id, part, cfg_3);
     swap_smin = p_swap.sigma_min_all;
+    // Across distinct time steps tau=1->2 (||genA||_F=0.06), a swapped active/virtual orbital has
+    // residual inter-block overlap O(||genA||) ~ 0.01-0.05 << 0.90 (NOT < 1e-10!).
     if (!p_swap.success || p_swap.used_frames != 1 || p_swap.method_used != "one_step_lowdin" ||
-        !(swap_smin < 1.0e-10))
-      fail("Active/virtual swap did NOT trip sigma_min < 0.90 safety guard!");
+        p_swap.fallback_reason.find("sigma_min_guard") != 0 ||
+        !(swap_smin < 0.25)) {
+      std::ostringstream oss;
+      oss << "Active/virtual swap did NOT trip sigma_min < 0.90 safety guard! "
+          << "(used_frames=" << p_swap.used_frames << ", method=" << p_swap.method_used
+          << ", fallback=" << p_swap.fallback_reason << ", sigma_min=" << swap_smin << ")";
+      fail(oss.str());
+    }
   }
 
   // --- Test 4: Contiguous BLAS-3 4-Mode Tensor Rotation Exactness + Automatic FLOP Guard ---
