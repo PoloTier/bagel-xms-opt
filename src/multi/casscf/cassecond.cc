@@ -696,16 +696,21 @@ void CASSecond::compute() {
     }
     const bool try_coupled_schur = fci_exact_this_iter &&
         (want_relaxed_ah || (want_auto_opt && basin_locked && !auto_schur_disabled));
-    const bool allow_csf_schur_here = want_relaxed_ah || (gradient >= 20.0 * thresh_);
+    // Only skip CsfRelaxedCISchur at the very end when 1 orbital step is already about to finish
+    // (avoid blocking linear-creep tails like 0.57x/macro at 5e-9..1e-10 where 1 quadratic Schur step
+    // replaces 5-9 uncoupled macros and converges tightly to ~1e-12!).
+    const bool allow_csf_schur_here = want_relaxed_ah ||
+        (gradient >= 2.0 * thresh_) || (orb_rho1 > 0.65 && gradient > thresh_);
     casopt::RelaxedCISchur ci_schur;
     casopt::CsfRelaxedCISchur csf_ci_schur;
     bool use_ci_schur = false;
     bool use_csf_ci_schur = false;
     if (try_coupled_schur) {
       // Contraction-rate online cost model for CsfRelaxedCISchur in "auto" mode:
-      // Estimates remaining linear orbital macros N_orb from smoothed 2-step contraction ratio
-      // rho = clamp(g_k / g_{k-1}, 0.10, 0.95) vs quadratic ~3 coupled Schur macros using
-      // actual measured multi-lane NativeCSF sigma wall time.
+      // Compares estimated remaining linear orbital macros N_orb (using deceleration-aware
+      // contraction ratio rho = clamp(max(rho1, sqrt(rho1*rho2)), 0.10, 0.95)) against exact
+      // quadratic Schur steps n_schur in [1, 3] (assuming g_{k+1} ~ 10 * g_k^2) using actual
+      // measured multi-lane NativeCSF sigma wall time.
       auto eval_csf_schur_cost_ok = [&](const double sigma_sec) -> bool {
         if (!want_auto_opt || want_relaxed_ah || orb_macro_count <= 0 || orb_micro_count <= 0)
           return true;
@@ -714,20 +719,31 @@ void CASSecond::compute() {
         if (!(avg_orb_macro > 0.0)) return true;
         double rho_eff = 0.70;
         if (orb_rho1 > 0.0 && orb_rho2 > 0.0) {
-          rho_eff = min(0.95, max(0.10, sqrt(orb_rho1 * orb_rho2)));
+          rho_eff = min(0.95, max(0.10, max(orb_rho1, sqrt(orb_rho1 * orb_rho2))));
         } else if (orb_rho1 > 0.0) {
           rho_eff = min(0.95, max(0.10, orb_rho1));
         }
-        double n_orb_est = 2.0;
+        double n_orb_est = 1.0;
         if (gradient > thresh_ && thresh_ > 0.0) {
           const double raw_n = ceil(log(thresh_ / gradient) / log(rho_eff));
-          n_orb_est = min(35.0, max(2.0, raw_n));
+          n_orb_est = min(35.0, max(1.0, raw_n));
         }
-        const double est_schur_macro = 10.0 * (avg_orb_micro + 6.0 * sigma_sec) + last_fci_rdm_sec;
-        const bool ok = (3.0 * est_schur_macro < n_orb_est * avg_orb_macro);
+        double n_schur_est = 3.0;
+        if (gradient > thresh_ && thresh_ > 0.0) {
+          double g_sim = gradient;
+          int k_q = 0;
+          while (g_sim > thresh_ && k_q < 3) {
+            g_sim = 10.0 * g_sim * g_sim;
+            ++k_q;
+          }
+          n_schur_est = static_cast<double>(max(1, k_q));
+        }
+        const double est_micros = (n_schur_est <= 1.0) ? 6.0 : 10.0;
+        const double est_schur_macro = est_micros * (avg_orb_micro + 6.0 * sigma_sec) + last_fci_rdm_sec;
+        const bool ok = (n_schur_est * est_schur_macro < n_orb_est * avg_orb_macro);
         if (!ok && mpi__->rank() == 0 && do_prof) {
-          cout << "    * CASOPT auto skipped CsfRelaxedCISchur (3*est_schur="
-               << fixed << setprecision(3) << (3.0 * est_schur_macro)
+          cout << "    * CASOPT auto skipped CsfRelaxedCISchur (" << static_cast<int>(n_schur_est)
+               << "*est_schur=" << fixed << setprecision(3) << (n_schur_est * est_schur_macro)
                << "s >= N_orb(" << static_cast<int>(n_orb_est) << ", rho=" << setprecision(2) << rho_eff
                << ")*orb_macro=" << setprecision(3) << (n_orb_est * avg_orb_macro)
                << "s, sigma=" << sigma_sec << "s)" << endl;
