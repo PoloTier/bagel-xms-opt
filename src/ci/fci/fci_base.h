@@ -187,6 +187,8 @@ class FCI_base : public Method {
       (void)jop_ptr; (void)res_limit; return false;
     }
     virtual double last_csf_audit_max_rms() const { return 1.0e9; }
+    virtual bool has_fci_max_rms() const { return false; }
+    virtual double last_fci_max_rms() const { return 0.0; }
     virtual double last_csf_sigma_sec() const { return 0.0; }
     virtual size_t last_fci_davidson_sigma_calls() const { return 0; }
     virtual size_t last_fci_audit_sigma_calls() const { return 0; }

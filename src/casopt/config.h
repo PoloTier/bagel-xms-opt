@@ -47,6 +47,7 @@ struct CasOptConfig {
   int ci_krylov_maxiter = 16;
   int ci_krylov_recycle = 48;
   bool exact_final = true;
+  bool adaptive_fci_thresh = false;
 
   // ISDF/THC micro-Hessian & Z-preconditioner settings
   int thc_rank = 5;
@@ -60,6 +61,7 @@ struct CasOptConfig {
   // Z-CASSCF (CPCASSCF) settings — strictly JSON-controlled, zero getenv()!
   std::string z_operator = "native";          // "native" | "df_cached"
   std::string z_solver = "linear_rm";         // "linear_rm" | "fgmres"
+  std::string z_batch = "off";                // "auto" | "on" | "off" | "check"
   std::string z_preconditioner = "diagonal";  // "diagonal" | "thc"
   int z_restart = 16;
   int z_inner_maxiter = 20;
@@ -129,6 +131,7 @@ inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idat
   cfg.ci_krylov_maxiter = std::max(4, sub->get<int>("ci_krylov_maxiter", 16));
   cfg.ci_krylov_recycle = std::max(0, sub->get<int>("ci_krylov_recycle", 48));
   cfg.exact_final = sub->get<bool>("exact_final", true);
+  cfg.adaptive_fci_thresh = sub->get<bool>("adaptive_fci_thresh", true);
 
   cfg.thc_rank = std::max(1, sub->get<int>("thc_rank", 5));
   cfg.thc_fit_rcond = sub->get<double>("thc_fit_rcond", 1.0e-10);
@@ -140,6 +143,7 @@ inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idat
 
   cfg.z_operator = sub->get<std::string>("z_operator", "df_cached");
   cfg.z_solver = sub->get<std::string>("z_solver", "linear_rm");
+  cfg.z_batch = sub->get<std::string>("z_batch", "auto");
   cfg.z_preconditioner = sub->get<std::string>("z_preconditioner", "diagonal");
   cfg.z_restart = std::max(2, sub->get<int>("z_restart", 16));
   cfg.z_inner_maxiter = std::max(1, sub->get<int>("z_inner_maxiter", 20));
@@ -186,6 +190,8 @@ inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idat
     throw std::invalid_argument("casscf_opt.z_operator invalid: " + cfg.z_operator);
   if (cfg.z_solver != "linear_rm" && cfg.z_solver != "fgmres")
     throw std::invalid_argument("casscf_opt.z_solver invalid: " + cfg.z_solver);
+  if (cfg.z_batch != "auto" && cfg.z_batch != "on" && cfg.z_batch != "off" && cfg.z_batch != "check")
+    throw std::invalid_argument("casscf_opt.z_batch invalid: " + cfg.z_batch);
   if (cfg.z_preconditioner != "diagonal" && cfg.z_preconditioner != "thc")
     throw std::invalid_argument("casscf_opt.z_preconditioner invalid: " + cfg.z_preconditioner);
   if (cfg.z_trial_reuse != "auto" && cfg.z_trial_reuse != "on" && cfg.z_trial_reuse != "off")

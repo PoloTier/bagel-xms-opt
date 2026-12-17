@@ -382,6 +382,8 @@ bool FCI::try_accept_rotated_roots(const vector<double>& prev_energies, const do
   next_guess_.reset();
   last_csf_jop_ptr_ = jop_.get();
   last_csf_audit_max_rms_ = audit.max_rms;
+  last_fci_max_rms_ = audit.max_rms;
+  last_fci_max_rms_valid_ = true;
   last_csf_sigma_sec_ = audit.sigma_sec;
   last_dav_sigma_calls_ = 0;
   last_audit_sigma_calls_ = audit.sigma_calls;
@@ -423,6 +425,8 @@ void FCI::compute() {
   csf_roots_.reset();
   last_csf_jop_ptr_ = nullptr;
   last_csf_audit_max_rms_ = 1.0e9;
+  last_fci_max_rms_ = 1.0e9;
+  last_fci_max_rms_valid_ = false;
   last_csf_sigma_sec_ = 0.0;
   last_dav_sigma_calls_ = 0;
   last_audit_sigma_calls_ = 0;
@@ -492,6 +496,8 @@ void FCI::compute() {
     csf_roots_=roots.coefficients;
     last_csf_jop_ptr_ = jop_.get();
     last_csf_audit_max_rms_ = roots.audit_max_rms;
+    last_fci_max_rms_ = roots.audit_max_rms;
+    last_fci_max_rms_valid_ = true;
     last_csf_sigma_sec_ = roots.audit_sigma_sec;
     last_dav_sigma_calls_ = roots.davidson_sigma_calls;
     last_audit_sigma_calls_ = roots.audit_sigma_calls;
@@ -603,10 +609,14 @@ void FCI::compute() {
 
     // compute errors
     vector<double> errors;
+    double max_err = 0.0;
     for (int i = 0; i != nstate_; ++i) {
       errors.push_back(errvec[i]->rms());
+      if (errors[i] > max_err) max_err = errors[i];
       conv[i] = static_cast<int>(errors[i] < thresh_);
     }
+    last_fci_max_rms_ = max_err;
+    last_fci_max_rms_valid_ = true;
     pdebug.tick_print("error");
 
     if (!*min_element(conv.begin(), conv.end())) {

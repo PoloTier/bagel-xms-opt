@@ -43,6 +43,8 @@ class FCI : public FCI_base {
     std::shared_ptr<const Matrix> csf_roots_;
     const MOFile* last_csf_jop_ptr_ = nullptr;
     double last_csf_audit_max_rms_ = 1.0e9;
+    double last_fci_max_rms_ = 1.0e9;
+    bool last_fci_max_rms_valid_ = false;
     double last_csf_sigma_sec_ = 0.0;
     size_t last_dav_sigma_calls_ = 0;
     size_t last_audit_sigma_calls_ = 0;
@@ -117,6 +119,8 @@ class FCI : public FCI_base {
              std::isfinite(last_csf_audit_max_rms_) && last_csf_audit_max_rms_ <= res_limit;
     }
     double last_csf_audit_max_rms() const override { return last_csf_audit_max_rms_; }
+    bool has_fci_max_rms() const override { return last_fci_max_rms_valid_; }
+    double last_fci_max_rms() const override { return last_fci_max_rms_; }
     double last_csf_sigma_sec() const override { return last_csf_sigma_sec_; }
     size_t last_fci_davidson_sigma_calls() const override { return last_dav_sigma_calls_; }
     size_t last_fci_audit_sigma_calls() const override { return last_audit_sigma_calls_; }

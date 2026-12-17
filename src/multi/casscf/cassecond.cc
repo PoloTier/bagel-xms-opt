@@ -138,6 +138,7 @@ void CASSecond::compute() {
          << " hessian=" << casopt_cfg.hessian
          << " optimizer_model=" << casopt_cfg.optimizer_model
          << " adaptive_micro=" << (casopt_cfg.adaptive_micro ? "on" : "off")
+         << " adaptive_fci_thresh=" << (casopt_cfg.adaptive_fci_thresh ? "on" : "off")
          << " z_operator=" << casopt_cfg.z_operator << endl;
   }
 
@@ -178,6 +179,9 @@ void CASSecond::compute() {
   int orb_macro_count = 0;
   double orb_micro_time_sum = 0.0;
   int orb_micro_count = 0;
+  double prev_orb_grad = -1.0;
+  double orb_rho1 = -1.0;
+  double orb_rho2 = -1.0;
   double last_fci_rdm_sec = 0.0;
   const double base_fci_thresh = fci_ ? fci_->thresh() : 1.0e-10;
   struct ScopedFciThreshRestore {
@@ -244,19 +248,29 @@ void CASSecond::compute() {
     Matrix u_nat(nact_, nact_);
     u_nat.unit();
     // first perform CASCI to obtain RDMs
+    bool fci_exact_this_iter = true;
     {
       const double tx0 = do_prof ? casopt::now_sec() : 0.0;
       if (iter) fci_->update(coeff_);
       const double tx1 = casopt::now_sec();
       if (do_prof) casopt_prof.fci_transform += tx1 - tx0;
-      // Adaptive endgame FCI tightening: eliminate CI residual floor noise (~1e-8) when
-      // gradient approaches thresh_ (prevents coupled-Schur endgame oscillations!).
-      if (casopt_cfg.enabled && iter > 0 && prev_grad_valid &&
-          (prev_grad_rms < 1.0e-5 || prev_step_used_schur)) {
-        fci_->set_thresh(min(base_fci_thresh, max(1.0e-12, 0.05 * thresh_)));
-      } else {
-        fci_->set_thresh(base_fci_thresh);
+      // Adaptive early-macro FCI tolerance & endgame FCI tightening:
+      //   - On early macros (prev_grad_rms > 20 * thresh_ && !basin_locked): solve FCI to
+      //     max(base_fci_thresh, min(1e-4, 1e-2 * prev_grad_rms)) to eliminate early over-solving.
+      //   - Strictly restore exact base_fci_thresh once basin_locked or prev_grad_rms <= 20 * thresh_,
+      //     and tighten further near convergence / during coupled-Schur steps.
+      double eff_fci_thresh = base_fci_thresh;
+      if (casopt_cfg.enabled && iter > 0 && prev_grad_valid) {
+        if (prev_grad_rms < 1.0e-5 || prev_step_used_schur) {
+          eff_fci_thresh = min(base_fci_thresh, max(1.0e-12, 0.05 * thresh_));
+        } else if (casopt_cfg.adaptive_fci_thresh && !basin_locked &&
+                   prev_grad_rms > 20.0 * thresh_ && !want_relaxed_ah &&
+                   !want_sosci_lbfgs && !bfgs_active) {
+          eff_fci_thresh = max(base_fci_thresh, min(1.0e-4, 1.0e-2 * prev_grad_rms));
+        }
       }
+      fci_exact_this_iter = (eff_fci_thresh <= base_fci_thresh);
+      fci_->set_thresh(eff_fci_thresh);
       Timer fci_time(0);
       if (external_rdm_.empty()) {
         fci_->compute();
@@ -329,6 +343,7 @@ void CASSecond::compute() {
         tr_radius = max(0.05, 0.5 * min(tr_radius, tr_prev_step_norm));
         tr_has_prev = false;
         prev_ah_valid = false;
+        prev_orb_grad = -1.0;
         prev_step_used_schur = false;
         prev_step_used_csf_schur = false;
         tr_shrunk_recently = true;
@@ -373,46 +388,91 @@ void CASSecond::compute() {
       continue;
     }
 
-    const double tfq0 = do_prof ? casopt::now_sec() : 0.0;
-    shared_ptr<const Matrix> cfockao = fci_->jop()->core_fock();
-    shared_ptr<const DFHalfDist> half_1j = nclosed_ ? dynamic_pointer_cast<const Fock<1>>(cfockao)->half() : nullptr;
-
     const bool use_macro_cache = casopt_cfg.enabled && single_rank_df &&
         (casopt_cfg.active_cache || casopt_cfg.hessian != "native" || casopt_cfg.optimizer_model != "orbital_ah");
-    casopt::MacroDFCache macro_cache;
-    macro_cache.micro_scratch = &micro_scratch;
+    shared_ptr<const Matrix> cfockao;
+    shared_ptr<const DFHalfDist> half_1j;
+    unique_ptr<casopt::MacroDFCache> macro_cache_ptr(new casopt::MacroDFCache());
     shared_ptr<const Matrix> afockao;
     shared_ptr<const Matrix> qxr_mat;
-    if (use_macro_cache) {
-      macro_cache.build(*geom_, *coeff_, nclosed_, nact_, nvirt_,
-                        half_1j, fci_->jop()->mo2e_1ext(),
-                        fci_->rdm1_av(), fci_->rdm2_av(),
-                        casopt_cfg, packed_df.ready ? &packed_df : nullptr,
-                        /*need_pair_caches=*/false, /*need_s_qpp=*/false);
-    }
-    if (use_macro_cache && casopt_cfg.active_cache) {
-      afockao = macro_cache.afockao;
-      qxr_mat = macro_cache.qxr;
-    } else {
-      afockao = compute_active_fock(coeff_->slice(nclosed_, nocc_), fci_->rdm1_av());
-      qxr_mat = make_shared<Qvec>(coeff_->mdim(), nact_, coeff_, nclosed_, fci_, fci_->rdm2_av());
-    }
-    shared_ptr<const Matrix> cfock = make_shared<Matrix>(*coeff_ % *cfockao * *coeff_);
-    shared_ptr<const Matrix> afock = make_shared<Matrix>(*coeff_ % *afockao * *coeff_);
+    shared_ptr<const Matrix> cfock;
+    shared_ptr<const Matrix> afock;
+    shared_ptr<const RotFile> grad;
 
-    shared_ptr<const RotFile> grad = compute_gradient(cfock, afock, qxr_mat);
-    if (do_prof) casopt_prof.fock_core_act_qvec += casopt::now_sec() - tfq0;
+    auto eval_fock_and_grad = [&]() {
+      const double tfq0 = do_prof ? casopt::now_sec() : 0.0;
+      cfockao = fci_->jop()->core_fock();
+      half_1j = nclosed_ ? dynamic_pointer_cast<const Fock<1>>(cfockao)->half() : nullptr;
+      macro_cache_ptr.reset(new casopt::MacroDFCache());
+      macro_cache_ptr->micro_scratch = &micro_scratch;
+      if (use_macro_cache) {
+        macro_cache_ptr->build(*geom_, *coeff_, nclosed_, nact_, nvirt_,
+                               half_1j, fci_->jop()->mo2e_1ext(),
+                               fci_->rdm1_av(), fci_->rdm2_av(),
+                               casopt_cfg, packed_df.ready ? &packed_df : nullptr,
+                               /*need_pair_caches=*/false, /*need_s_qpp=*/false);
+      }
+      if (use_macro_cache && casopt_cfg.active_cache) {
+        afockao = macro_cache_ptr->afockao;
+        qxr_mat = macro_cache_ptr->qxr;
+      } else {
+        afockao = compute_active_fock(coeff_->slice(nclosed_, nocc_), fci_->rdm1_av());
+        qxr_mat = make_shared<Qvec>(coeff_->mdim(), nact_, coeff_, nclosed_, fci_, fci_->rdm2_av());
+      }
+      cfock = make_shared<Matrix>(*coeff_ % *cfockao * *coeff_);
+      afock = make_shared<Matrix>(*coeff_ % *afockao * *coeff_);
+      grad = compute_gradient(cfock, afock, qxr_mat);
+      if (do_prof) casopt_prof.fock_core_act_qvec += casopt::now_sec() - tfq0;
+    };
 
-    // check gradient and break if converged
-    const double gradient = grad->rms();
+    eval_fock_and_grad();
+
+    // check gradient and break if converged (with strict exact-final FCI verification)
+    double gradient = grad->rms();
     print_iteration(iter, energy_, gradient, timer.tick());
     if (gradient < thresh_) {
-      converged = true;
-      if (!print_ci_all_iters && fci_ && external_rdm_.empty()) fci_->print_ci();
-      muffle_->unmute();
-      cout << endl << "    * Second-order optimization converged. *   " << endl << endl;
-      break;
+      const bool ci_exact_ok = !external_rdm_.empty() ||
+          (fci_exact_this_iter && (!fci_->has_fci_max_rms() || fci_->last_fci_max_rms() <= base_fci_thresh));
+      if (!ci_exact_ok) {
+        // Inline exact-final verification: re-solve FCI at strict base_fci_thresh on current coeff_
+        // and re-check the true orbital gradient before accepting convergence.
+        if (do_prof && mpi__->rank() == 0) {
+          muffle_->unmute();
+          cout << "    * CASOPT adaptive FCI exact-final verification re-solve (rms="
+               << scientific << setprecision(2) << fci_->last_fci_max_rms()
+               << ", thresh_fci=" << base_fci_thresh << ")" << endl;
+          muffle_->mute();
+        }
+        basin_locked = true;
+        fci_exact_this_iter = true;
+        fci_->set_thresh(base_fci_thresh);
+        const double tx0 = do_prof ? casopt::now_sec() : 0.0;
+        fci_->update(coeff_);
+        const double tx1 = casopt::now_sec();
+        if (do_prof) casopt_prof.fci_transform += tx1 - tx0;
+        fci_->compute();
+        if (do_prof) {
+          casopt_prof.fci_dav_sigmas += fci_->last_fci_davidson_sigma_calls();
+          casopt_prof.fci_audit_sigmas += fci_->last_fci_audit_sigma_calls();
+        }
+        fci_->compute_rdm12();
+        u_nat = run_trans_natorb();
+        energy_ = fci_->energy();
+        last_fci_rdm_sec = casopt::now_sec() - tx1;
+        if (do_prof) casopt_prof.fci_solve_rdm += last_fci_rdm_sec;
+        eval_fock_and_grad();
+        gradient = grad->rms();
+        print_iteration(iter, energy_, gradient, timer.tick());
+      }
+      if (gradient < thresh_ && (external_rdm_.empty() ? (!fci_->has_fci_max_rms() || fci_->last_fci_max_rms() <= base_fci_thresh) : true)) {
+        converged = true;
+        if (!print_ci_all_iters && fci_ && external_rdm_.empty()) fci_->print_ci();
+        muffle_->unmute();
+        cout << endl << "    * Second-order optimization converged. *   " << endl << endl;
+        break;
+      }
     }
+    casopt::MacroDFCache& macro_cache = *macro_cache_ptr;
 
     // half-transformed integrals & denominator (Milestone 1 + Milestone 2 fused denom/S_Qpp!)
     const double tm0 = do_prof ? casopt::now_sec() : 0.0;
@@ -612,55 +672,83 @@ void CASSecond::compute() {
         }
       }
     }
+    if (!prev_step_used_schur && prev_ah_valid && prev_orb_grad > 0.0) {
+      const double r_raw = (prev_orb_grad > 1.0e-30) ? (gradient / prev_orb_grad) : 0.95;
+      const double r_clamped = min(0.95, max(0.10, r_raw));
+      orb_rho2 = orb_rho1;
+      orb_rho1 = r_clamped;
+    }
     prev_grad_valid = true;
     prev_grad_rms = gradient;
 
+    // Scale-invariant basin-lock guard: relies strictly on size-invariant RMS gradient,
+    // max elementwise rotation angle (< 0.08 rad), unclamped RFO lambda, and |dE|
+    // (removed size-dependent Euclidean ||step||_2 < 0.25 which scaled as sqrt(N_rot)!).
     const double prev_dE = prev_ah_valid ? fabs(energy_av() - prev_ah_energy) : 1.0e9;
     if (!basin_locked && iter >= 2 && prev_ah_valid &&
         gradient < casopt_cfg.ci_schur_grad_thresh &&
-        prev_ah_step_max < 0.05 &&
-        prev_ah_step_norm < 0.25 &&
+        prev_ah_step_max < 0.08 &&
         prev_ah_lambda <= 1.0 + 1.0e-9 &&
         prev_dE < 5.0e-3) {
       basin_locked = true;
-      tr_radius = min(casopt_cfg.trust_radius, 0.25);
+      tr_radius = min(casopt_cfg.trust_radius, max(0.25, 1.5 * prev_ah_step_norm));
     }
-    const bool try_coupled_schur = want_relaxed_ah || (want_auto_opt && basin_locked && !auto_schur_disabled);
+    const bool try_coupled_schur = fci_exact_this_iter &&
+        (want_relaxed_ah || (want_auto_opt && basin_locked && !auto_schur_disabled));
     const bool allow_csf_schur_here = want_relaxed_ah || (gradient >= 20.0 * thresh_);
     casopt::RelaxedCISchur ci_schur;
     casopt::CsfRelaxedCISchur csf_ci_schur;
     bool use_ci_schur = false;
     bool use_csf_ci_schur = false;
     if (try_coupled_schur) {
+      // Contraction-rate online cost model for CsfRelaxedCISchur in "auto" mode:
+      // Estimates remaining linear orbital macros N_orb from smoothed 2-step contraction ratio
+      // rho = clamp(g_k / g_{k-1}, 0.10, 0.95) vs quadratic ~3 coupled Schur macros using
+      // actual measured multi-lane NativeCSF sigma wall time.
+      auto eval_csf_schur_cost_ok = [&](const double sigma_sec) -> bool {
+        if (!want_auto_opt || want_relaxed_ah || orb_macro_count <= 0 || orb_micro_count <= 0)
+          return true;
+        const double avg_orb_macro = orb_macro_time_sum / static_cast<double>(orb_macro_count);
+        const double avg_orb_micro = orb_micro_time_sum / static_cast<double>(orb_micro_count);
+        if (!(avg_orb_macro > 0.0)) return true;
+        double rho_eff = 0.70;
+        if (orb_rho1 > 0.0 && orb_rho2 > 0.0) {
+          rho_eff = min(0.95, max(0.10, sqrt(orb_rho1 * orb_rho2)));
+        } else if (orb_rho1 > 0.0) {
+          rho_eff = min(0.95, max(0.10, orb_rho1));
+        }
+        double n_orb_est = 2.0;
+        if (gradient > thresh_ && thresh_ > 0.0) {
+          const double raw_n = ceil(log(thresh_ / gradient) / log(rho_eff));
+          n_orb_est = min(35.0, max(2.0, raw_n));
+        }
+        const double est_schur_macro = 10.0 * (avg_orb_micro + 6.0 * sigma_sec) + last_fci_rdm_sec;
+        const bool ok = (3.0 * est_schur_macro < n_orb_est * avg_orb_macro);
+        if (!ok && mpi__->rank() == 0 && do_prof) {
+          cout << "    * CASOPT auto skipped CsfRelaxedCISchur (3*est_schur="
+               << fixed << setprecision(3) << (3.0 * est_schur_macro)
+               << "s >= N_orb(" << static_cast<int>(n_orb_est) << ", rho=" << setprecision(2) << rho_eff
+               << ")*orb_macro=" << setprecision(3) << (n_orb_est * avg_orb_macro)
+               << "s, sigma=" << sigma_sec << "s)" << endl;
+        }
+        return ok;
+      };
       const double tci0 = do_prof ? casopt::now_sec() : 0.0;
       if (do_prof) muffle_->unmute();
       if (ci_schur.build(fci_, geom_, nstate_, casopt_cfg)) {
         macro_cache.build_pair_caches(*geom_, *coeff_, packed_df.ready ? &packed_df : nullptr);
         macro_cache.build_ci_coupling_factors();
         use_ci_schur = true;
-      } else if (allow_csf_schur_here && csf_ci_schur.build(fci_, geom_, idata_, nstate_, casopt_cfg)) {
-        // First-principles online cost model in "auto" mode: only engage matrix-free
-        // CsfRelaxedCISchur when projected coupled macro cost beats the orbital_ah linear tail
-        // (engages on DF-heavy TPE / Stilbene SA5; skips on CI-dominated Oxazole!).
-        bool cost_ok = true;
-        if (want_auto_opt && !want_relaxed_ah && orb_macro_count > 0 && orb_micro_count > 0) {
-          const double avg_orb_macro = orb_macro_time_sum / static_cast<double>(orb_macro_count);
-          const double avg_orb_micro = orb_micro_time_sum / static_cast<double>(orb_micro_count);
-          const double est_schur_macro = 10.0 * (avg_orb_micro + 6.0 * csf_ci_schur.last_sigma_sec) + last_fci_rdm_sec;
-          if (est_schur_macro > 4.5 * avg_orb_macro) {
-            cost_ok = false;
-            auto_schur_disabled = true;
-            if (mpi__->rank() == 0 && do_prof) {
-              cout << "    * CASOPT auto skipped CsfRelaxedCISchur (CI-dominated: est_schur_macro="
-                   << fixed << setprecision(3) << est_schur_macro << "s > 4.5 * orb_macro="
-                   << avg_orb_macro << "s, sigma=" << csf_ci_schur.last_sigma_sec << "s)" << endl;
-            }
+      } else if (allow_csf_schur_here) {
+        const double pre_sigma_sec = fci_->last_csf_sigma_sec();
+        const bool pre_cost_ok = (pre_sigma_sec > 0.0) ? eval_csf_schur_cost_ok(pre_sigma_sec) : true;
+        if (pre_cost_ok && csf_ci_schur.build(fci_, geom_, idata_, nstate_, casopt_cfg)) {
+          const bool post_cost_ok = (pre_sigma_sec > 0.0) ? true : eval_csf_schur_cost_ok(csf_ci_schur.last_sigma_sec);
+          if (post_cost_ok) {
+            macro_cache.build_pair_caches(*geom_, *coeff_, packed_df.ready ? &packed_df : nullptr);
+            macro_cache.build_ci_coupling_factors();
+            use_csf_ci_schur = true;
           }
-        }
-        if (cost_ok) {
-          macro_cache.build_pair_caches(*geom_, *coeff_, packed_df.ready ? &packed_df : nullptr);
-          macro_cache.build_ci_coupling_factors();
-          use_csf_ci_schur = true;
         }
       }
       if (do_prof) muffle_->mute();
@@ -951,9 +1039,13 @@ void CASSecond::compute() {
     if (used_schur_now) {
       prev_schur_grad = gradient;
       prev_schur_macro_sec = macro_wall_sec;
-    } else if (iter >= 1) {
-      orb_macro_time_sum += macro_wall_sec;
-      ++orb_macro_count;
+      prev_orb_grad = -1.0;
+    } else {
+      prev_orb_grad = gradient;
+      if (iter >= 1) {
+        orb_macro_time_sum += macro_wall_sec;
+        ++orb_macro_count;
+      }
     }
 
 #ifndef DISABLE_SERIALIZATION
