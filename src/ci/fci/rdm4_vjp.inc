@@ -1,4 +1,5 @@
 #include <src/ci/fci/rdm4_memory_dispatch.h>
+#include <src/ci/fci/csf_double_plan.h>
 #include <src/ci/fci/csf_rdm4.h>
 #include <src/util/parallel/thread_budget.h>
 
@@ -189,7 +190,7 @@ shared_ptr<RDM<1>> bagel::rdm4_vjp(const shared_ptr<const Dvec>& ci, int state,
       throw invalid_argument("BAGEL_RDM4_CSF_TABLE must be set consistently on all ranks");
 
     shared_ptr<const csf_rdm4::Table> csf;
-    vector<double> csf_first;
+    vector<double> csf_first, csf_first_T;
     unique_ptr<Dvec> first;
     if (selected) {
       string error;
@@ -214,6 +215,8 @@ shared_ptr<RDM<1>> bagel::rdm4_vjp(const shared_ptr<const Dvec>& ci, int state,
         csf.reset();
       } else {
         csf->first(state_csf,csf_first);
+        csf_first_T.resize(csf->ncsf()*p);
+        ::bagel::csf_double_plan::transpose_first(csf_first.data(),csf->ncsf(),p,csf_first_T.data());
         if (rank==0 && native)
           std::printf("NATIVE_CSF_RDM4_VJP state=%d rows=%zu\n",state,csf->ncsf());
         else if (rank==0) std::fprintf(stdout,"RDM4 CSF backend: state=%d rows=%zu projection_residual=%.9g\n",state,csf->ncsf(),residual);
@@ -260,7 +263,7 @@ shared_ptr<RDM<1>> bagel::rdm4_vjp(const shared_ptr<const Dvec>& ci, int state,
         double* e = workspace.get();
         double* projected = e + size_t(count)*h;
         if (csf) {
-          csf->double_slab(csf_first,offset,count,e);
+          csf->double_slab_transposed(csf_first.data(),csf_first_T.data(),offset,count,e);
         } else if (plan.clear == rdm4_schedule::Clear::StridedRows) {
           clear_rdm4_rows(e,count,h);
           make_evec_half<false>(*first,e,count,offset);

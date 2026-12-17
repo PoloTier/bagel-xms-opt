@@ -76,24 +76,63 @@ void contract(const Table& table, const std::vector<double>& c, const Fock& fock
     gemm(rows,1,p,first.data(),w.one.element_ptr(0,s),1.0,product.data()+s*(p+1)*rows,rows);
 
   const auto& ops=table.excitations();
+  const auto* const off=ops.offsets.data();
+  const auto* const col=ops.columns.data();
+  const double* const val=ops.values.data();
   constexpr size_t chunk=64;
+  constexpr size_t SB=8;
   const size_t tiles=(rows-1)/chunk+1;
+  const size_t s_blocks=(states+SB-1)/SB;
+  const size_t stride_s=(p+1)*rows;
   // BAGEL's phia/phib scatter reads link.target and writes link.source.
   // Its CSF representative with the same ordered ij labels is E_ij.
+  // Multi-RHS batched gather: streams the CSR excitation graph ONCE per <=8-state
+  // panel instead of `states` times while preserving exact per-(s,r) FP64 sum order.
 #ifdef _OPENMP
   const int nth_gather = ::bagel::thread_budget::worker_threads();
   #pragma omp parallel for schedule(dynamic, 2) num_threads(nth_gather) proc_bind(close) if (nth_gather > 1 && rows*p >= 16384)
 #endif
-  for (size_t task=0; task<states*tiles; ++task) {
-    const size_t s=task/tiles, begin=chunk*(task%tiles), end=std::min(rows,begin+chunk);
-    const double* target=product.data()+s*(p+1)*rows;
-    double sum[chunk];
-    for (size_t r=begin; r<end; ++r) sum[r-begin]=target[r]+w.zero[s]*c[r];
-    for (size_t ij=0; ij<p; ++ij) {
-      const double* projected=target+(1+ij)*rows;
-      for (size_t r=begin; r<end; ++r) sum[r-begin]+=ops.dot(ij*rows+r,projected);
+  for (size_t task=0; task<s_blocks*tiles; ++task) {
+    const size_t s0=(task/tiles)*SB;
+    const size_t ns=std::min<size_t>(SB, states-s0);
+    const size_t begin=chunk*(task%tiles), end=std::min<size_t>(rows, begin+chunk);
+    const size_t len=end-begin;
+    double sum[SB][chunk];
+    for (size_t ls=0; ls<ns; ++ls) {
+      const size_t s=s0+ls;
+      const double* const target=product.data()+s*stride_s;
+      const double w0=w.zero[s];
+      for (size_t i=0; i<len; ++i)
+        sum[ls][i]=target[begin+i]+w0*c[begin+i];
     }
-    for (size_t r=begin; r<end; ++r) result[s*rows+r]+=factor*sum[r-begin];
+    for (size_t ij=0; ij<p; ++ij) {
+      const size_t row_base=ij*rows;
+      const double* const p0=product.data()+s0*stride_s+(1+ij)*rows;
+      for (size_t i=0; i<len; ++i) {
+        const size_t erow=row_base+begin+i;
+        const auto k0=off[erow], k1=off[erow+1];
+        if (ns==1) {
+          double acc=0.0;
+          for (auto k=k0; k<k1; ++k) acc+=val[k]*p0[col[k]];
+          sum[0][i]+=acc;
+        } else {
+          double acc[SB];
+          for (size_t ls=0; ls<ns; ++ls) acc[ls]=0.0;
+          for (auto k=k0; k<k1; ++k) {
+            const double v=val[k];
+            const size_t ck=static_cast<size_t>(col[k]);
+            for (size_t ls=0; ls<ns; ++ls)
+              acc[ls]+=v*p0[ls*stride_s+ck];
+          }
+          for (size_t ls=0; ls<ns; ++ls) sum[ls][i]+=acc[ls];
+        }
+      }
+    }
+    for (size_t ls=0; ls<ns; ++ls) {
+      const size_t s=s0+ls;
+      double* const dst=result+s*rows+begin;
+      for (size_t i=0; i<len; ++i) dst[i]+=factor*sum[ls][i];
+    }
   }
 }
 } // namespace csf_ci

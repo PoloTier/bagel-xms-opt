@@ -33,8 +33,10 @@
 #include <src/util/parallel/resources.h>
 #include <src/util/parallel/thread_budget.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #ifdef _OPENMP
 #include <omp.h>
@@ -1844,6 +1846,438 @@ void gather_shift_rdms(FedRdms& entry, const size_t nact, const int ist, const i
   }
 
 }
+// =========================================================================
+// Direct zero-alloc BLAS-3 Stage 2 & Stage 3 contractions for SS-SR (is == js)
+// sectors: arbs, arbi, airj, risj, airs.
+// Eliminates all dshift_contract::contract dynamic allocs/transposes and
+// redundant mpi==1 allreduce(), enabling unified single-region state parallelism.
+// =========================================================================
+
+void contract_arbs_stage23(
+    const size_t n, const Matrix& smallz, const Matrix* largeq, const MatView& Vmat,
+    const RDM<3>& rdm3, const Matrix& fockact, const bool use_ci,
+    double* dshift_act, const size_t ldd, double* e2_ptr, double* e3_ptr) {
+  const size_t m = static_cast<size_t>(Vmat.ndim());
+  if (n == 0 || m == 0) return;
+  const size_t n2 = n * n, n4 = n2 * n2;
+  const int mi = static_cast<int>(m), n2i = static_cast<int>(n2), n4i = static_cast<int>(n4);
+  const double one = 1.0, zero = 0.0;
+
+  // Stage 2: Q = Z^T * V (m x n^2), R(j0+n*j1, j2+n*j3) = Q^T * V (n^2 x n^2)
+  vector<double> Q(m * n2), R(n4);
+  dgemm_("T", "N", mi, n2i, mi, one, smallz.data(), mi, Vmat.data(), mi, zero, Q.data(), mi);
+  dgemm_("T", "N", n2i, n2i, mi, one, Q.data(), mi, Vmat.data(), mi, zero, R.data(), n2i);
+
+  // Permute R_perm(j0, j2, j1, j3) = R(j0, j1, j2, j3)
+  vector<double> R_perm(n4);
+  for (size_t j3 = 0; j3 < n; ++j3)
+    for (size_t j1 = 0; j1 < n; ++j1)
+      for (size_t j2 = 0; j2 < n; ++j2)
+        for (size_t j0 = 0; j0 < n; ++j0)
+          R_perm[j0 + n * (j2 + n * (j1 + n * j3))] = R[(j0 + n * j1) + n2 * (j2 + n * j3)];
+
+  // Stage 3: dshift(j4, j5) += sum_k R_perm[k] * rdm3[k, j4+n*j5]
+  vector<double> d_tmp(n2, 0.0);
+  dgemv_("T", n4i, n2i, one, rdm3.data(), n4i, R_perm.data(), 1, zero, d_tmp.data(), 1);
+  for (size_t j5 = 0; j5 < n; ++j5)
+    for (size_t j4 = 0; j4 < n; ++j4)
+      dshift_act[j4 + ldd * j5] += d_tmp[j4 + n * j5];
+
+  if (use_ci && largeq) {
+    // Stage 2 CI: E = (W^T * V)^T * V -> e2(j0, j2, j1, j3) += E(j0+n*j1, j2+n*j3)
+    vector<double> E(n4);
+    dgemm_("T", "N", mi, n2i, mi, one, largeq->data(), mi, Vmat.data(), mi, zero, Q.data(), mi);
+    dgemm_("T", "N", n2i, n2i, mi, one, Q.data(), mi, Vmat.data(), mi, zero, E.data(), n2i);
+    for (size_t j3 = 0; j3 < n; ++j3)
+      for (size_t j1 = 0; j1 < n; ++j1)
+        for (size_t j2 = 0; j2 < n; ++j2)
+          for (size_t j0 = 0; j0 < n; ++j0)
+            e2_ptr[j0 + n * (j2 + n * (j1 + n * j3))] += E[(j0 + n * j1) + n2 * (j2 + n * j3)];
+
+    // Stage 3 CI: e3(j0, j2, j1, j3, j4, j5) += 2 * R_perm(j0, j2, j1, j3) * fockact(j4, j5)
+    for (size_t j5 = 0; j5 < n; ++j5)
+      for (size_t j4 = 0; j4 < n; ++j4) {
+        const double fv = 2.0 * fockact.element(j4, j5);
+        double* const dst = e3_ptr + n4 * (j4 + n * j5);
+        for (size_t k = 0; k < n4; ++k) dst[k] += fv * R_perm[k];
+      }
+  }
+}
+
+void contract_arbi_stage23(
+    const size_t n, const Matrix& smallz, const Matrix* largeq, const MatView& Vmat,
+    const RDM<2>& rdm2, const Matrix& fockact, const bool use_ci,
+    double* dshift_act, const size_t ldd, double* e1_ptr, double* e2_ptr) {
+  const size_t m = static_cast<size_t>(Vmat.ndim());
+  if (n == 0 || m == 0) return;
+  const size_t n2 = n * n;
+  const int mi = static_cast<int>(m), ni = static_cast<int>(n), n2i = static_cast<int>(n2);
+  const double one = 1.0, zero = 0.0;
+
+  // Stage 2: Q = Z^T * V (m x n), R = Q^T * V (n x n)
+  vector<double> Q(m * n), R(n2);
+  dgemm_("T", "N", mi, ni, mi, one, smallz.data(), mi, Vmat.data(), mi, zero, Q.data(), mi);
+  dgemm_("T", "N", ni, ni, mi, one, Q.data(), mi, Vmat.data(), mi, zero, R.data(), ni);
+
+  // Stage 3: dshift(j2, j3) += sum_{j0,j1} R(j0, j1) * rdm2(j0, j1, j2, j3)
+  vector<double> d_tmp(n2, 0.0);
+  dgemv_("T", n2i, n2i, one, rdm2.data(), n2i, R.data(), 1, zero, d_tmp.data(), 1);
+  for (size_t j3 = 0; j3 < n; ++j3)
+    for (size_t j2 = 0; j2 < n; ++j2)
+      dshift_act[j2 + ldd * j3] += d_tmp[j2 + n * j3];
+
+  if (use_ci && largeq) {
+    dgemm_("T", "N", mi, ni, mi, one, largeq->data(), mi, Vmat.data(), mi, zero, Q.data(), mi);
+    dgemm_("T", "N", ni, ni, mi, one, Q.data(), mi, Vmat.data(), mi, one, e1_ptr, ni);
+    for (size_t j3 = 0; j3 < n; ++j3)
+      for (size_t j2 = 0; j2 < n; ++j2) {
+        const double fv = 2.0 * fockact.element(j2, j3);
+        double* const dst = e2_ptr + n2 * (j2 + n * j3);
+        for (size_t k = 0; k < n2; ++k) dst[k] += fv * R[k];
+      }
+  }
+}
+
+void contract_airj_stage23(
+    const size_t n, const Matrix& smallz, const Matrix* largeq, const MatView& Vmat,
+    const RDM<1>& rdm1, const RDM<2>& rdm2, const Matrix& fockact, const bool use_ci,
+    double* dshift_act, const size_t ldd, double* e1_ptr, double* e2_ptr) {
+  const size_t m = static_cast<size_t>(Vmat.ndim());
+  if (n == 0 || m == 0) return;
+  const size_t n2 = n * n;
+  const int mi = static_cast<int>(m), ni = static_cast<int>(n), n2i = static_cast<int>(n2);
+  const double one = 1.0, zero = 0.0;
+
+  // Stage 2: Q = Z^T * V (m x n), R = Q^T * V (n x n)
+  vector<double> Q(m * n), R(n2);
+  dgemm_("T", "N", mi, ni, mi, one, smallz.data(), mi, Vmat.data(), mi, zero, Q.data(), mi);
+  dgemm_("T", "N", ni, ni, mi, one, Q.data(), mi, Vmat.data(), mi, zero, R.data(), ni);
+
+  // Stage 3 (is == js):
+  vector<double> d_tmp(n2, 0.0);
+  dgemv_("T", n2i, n2i, -1.0, rdm2.data(), n2i, R.data(), 1, zero, d_tmp.data(), 1);
+  double trR = 0.0;
+  for (size_t k = 0; k < n; ++k) trR += R[k + n * k];
+  const double* const r1 = rdm1.data();
+  for (size_t j3 = 0; j3 < n; ++j3) {
+    for (size_t j2 = 0; j2 < n; ++j2) {
+      double s = d_tmp[j2 + n * j3] + 2.0 * R[j3 + n * j2] + 2.0 * trR * r1[j2 + n * j3];
+      for (size_t j0 = 0; j0 < n; ++j0) s -= R[j0 + n * j2] * r1[j0 + n * j3];
+      for (size_t j1 = 0; j1 < n; ++j1) s -= R[j3 + n * j1] * r1[j1 + n * j2];
+      dshift_act[j2 + ldd * j3] += s;
+    }
+  }
+
+  if (use_ci && largeq) {
+    dgemm_("T", "N", mi, ni, mi, one, largeq->data(), mi, Vmat.data(), mi, zero, Q.data(), mi);
+    dgemm_("T", "N", ni, ni, mi, -1.0, Q.data(), mi, Vmat.data(), mi, one, e1_ptr, ni);
+    for (size_t j3 = 0; j3 < n; ++j3) {
+      for (size_t j2 = 0; j2 < n; ++j2) {
+        const double f23 = fockact.element(j2, j3);
+        const double fv = -2.0 * f23;
+        double* const dst = e2_ptr + n2 * (j2 + n * j3);
+        for (size_t k = 0; k < n2; ++k) dst[k] += fv * R[k];
+        e1_ptr[j2 + n * j3] += 4.0 * trR * f23;
+      }
+    }
+    for (size_t j3 = 0; j3 < n; ++j3)
+      for (size_t j0 = 0; j0 < n; ++j0) {
+        double s = 0.0;
+        for (size_t j1 = 0; j1 < n; ++j1) s += R[j0 + n * j1] * fockact.element(j1, j3);
+        e1_ptr[j0 + n * j3] -= 2.0 * s;
+      }
+    for (size_t j2 = 0; j2 < n; ++j2)
+      for (size_t j1 = 0; j1 < n; ++j1) {
+        double s = 0.0;
+        for (size_t j0 = 0; j0 < n; ++j0) s += R[j0 + n * j1] * fockact.element(j2, j0);
+        e1_ptr[j1 + n * j2] -= 2.0 * s;
+      }
+  }
+}
+
+void contract_risj_stage23(
+    const size_t n, const Matrix& smallz, const Matrix* largeq, const MatView& Vmat,
+    const RDM<1>& rdm1, const RDM<2>& rdm2, const RDM<3>& rdm3,
+    const Matrix& fockact, const bool use_ci,
+    double* dshift_act, const size_t ldd, double* e1_ptr, double* e2_ptr, double* e3_ptr) {
+  const size_t m = static_cast<size_t>(Vmat.ndim());
+  if (n == 0 || m == 0) return;
+  const size_t n2 = n * n, n4 = n2 * n2;
+  const int mi = static_cast<int>(m), n2i = static_cast<int>(n2), n4i = static_cast<int>(n4);
+  const double one = 1.0, zero = 0.0;
+
+  // Stage 2: Q = Z^T * V, M = Q^T * V, R(j0, j2, j1, j3) = M(j0+n*j1, j2+n*j3)
+  vector<double> Q(m * n2), M(n4), R(n4);
+  dgemm_("T", "N", mi, n2i, mi, one, smallz.data(), mi, Vmat.data(), mi, zero, Q.data(), mi);
+  dgemm_("T", "N", n2i, n2i, mi, one, Q.data(), mi, Vmat.data(), mi, zero, M.data(), n2i);
+  for (size_t j3 = 0; j3 < n; ++j3)
+    for (size_t j1 = 0; j1 < n; ++j1)
+      for (size_t j2 = 0; j2 < n; ++j2)
+        for (size_t j0 = 0; j0 < n; ++j0)
+          R[j0 + n * (j2 + n * (j1 + n * j3))] = M[(j0 + n * j1) + n2 * (j2 + n * j3)];
+
+  if (use_ci && largeq) {
+    dgemm_("T", "N", mi, n2i, mi, one, largeq->data(), mi, Vmat.data(), mi, zero, Q.data(), mi);
+    dgemm_("T", "N", n2i, n2i, mi, one, Q.data(), mi, Vmat.data(), mi, zero, M.data(), n2i);
+    for (size_t j3 = 0; j3 < n; ++j3)
+      for (size_t j1 = 0; j1 < n; ++j1)
+        for (size_t j2 = 0; j2 < n; ++j2)
+          for (size_t j0 = 0; j0 < n; ++j0) {
+            const double v = M[(j0 + n * j1) + n2 * (j2 + n * j3)];
+            e2_ptr[j0 + n * (j2 + n * (j1 + n * j3))] += v;
+            if (j2 == j1) e1_ptr[j0 + n * j3] += v;
+            if (j1 == j3) e1_ptr[j0 + n * j2] += -2.0 * v;
+            if (j0 == j2) e1_ptr[j1 + n * j3] += -2.0 * v;
+            if (j0 == j3) e1_ptr[j1 + n * j2] += v;
+          }
+  }
+
+  // Stage 3 (is == js): 4 partial traces + collapsed W2 matrix (exact match to 50 terms!)
+  vector<double> T_bc(n2, 0.0), T_cd(n2, 0.0), T_ab(n2, 0.0), T_ad(n2, 0.0);
+  for (size_t d = 0; d < n; ++d)
+    for (size_t c = 0; c < n; ++c)
+      for (size_t b = 0; b < n; ++b)
+        for (size_t a = 0; a < n; ++a) {
+          const double v = R[a + n * (b + n * (c + n * d))];
+          if (b == c) T_bc[a + n * d] += v;
+          if (c == d) T_cd[a + n * b] += v;
+          if (a == b) T_ab[c + n * d] += v;
+          if (a == d) T_ad[b + n * c] += v;
+        }
+  double tr_abcd = 0.0, tr_adbc = 0.0;
+  for (size_t y = 0; y < n; ++y) {
+    tr_abcd += T_ab[y + n * y];
+    tr_adbc += T_ad[y + n * y];
+  }
+  vector<double> W2(n2);
+  for (size_t q = 0; q < n; ++q)
+    for (size_t p = 0; p < n; ++p)
+      W2[p + n * q] = T_bc[p + n * q] - 2.0 * T_cd[p + n * q] - 2.0 * T_ab[p + n * q] + T_ad[q + n * p];
+
+  // O(n^6) dshift += R * rdm3, and O(n^4) dshift += W2 * rdm2
+  vector<double> d_tmp(n2, 0.0);
+  dgemv_("T", n4i, n2i, one, rdm3.data(), n4i, R.data(), 1, zero, d_tmp.data(), 1);
+  dgemv_("T", n2i, n2i, one, rdm2.data(), n2i, W2.data(), 1, one, d_tmp.data(), 1);
+
+  const double* const r1 = rdm1.data();
+  const double* const r2 = rdm2.data();
+  const double tr_coeff = 4.0 * tr_abcd - 2.0 * tr_adbc;
+  for (size_t j3 = 0; j3 < n; ++j3)
+    for (size_t j2 = 0; j2 < n; ++j2)
+      d_tmp[j2 + n * j3] += tr_coeff * r1[j2 + n * j3];
+
+  // O(n^5) & O(n^4) terms into d_tmp (and e1/e2 when use_ci)
+  for (size_t j4 = 0; j4 < n; ++j4) {
+    for (size_t j1 = 0; j1 < n; ++j1) {
+      for (size_t j5 = 0; j5 < n; ++j5) {
+        for (size_t j0 = 0; j0 < n; ++j0) {
+          const double r = R[j0 + n * (j5 + n * (j1 + n * j4))];
+          d_tmp[j5 + n * j1] += r * r1[j0 + n * j4];
+          d_tmp[j4 + n * j1] += -2.0 * r * r1[j0 + n * j5];
+          d_tmp[j5 + n * j0] += -2.0 * r * r1[j1 + n * j4];
+          d_tmp[j4 + n * j0] += r * r1[j1 + n * j5];
+          for (size_t j3 = 0; j3 < n; ++j3) {
+            d_tmp[j5 + n * j3] += r * r2[j1 + n * (j4 + n * (j0 + n * j3))];
+            d_tmp[j4 + n * j3] += r * r2[j0 + n * (j5 + n * (j1 + n * j3))];
+          }
+          for (size_t j2 = 0; j2 < n; ++j2) {
+            d_tmp[j2 + n * j1] += r * r2[j0 + n * (j5 + n * (j2 + n * j4))];
+            d_tmp[j2 + n * j0] += r * r2[j2 + n * (j5 + n * (j1 + n * j4))];
+          }
+          if (use_ci) {
+            e1_ptr[j0 + n * j4] += 2.0 * r * fockact.element(j5, j1);
+            e1_ptr[j0 + n * j5] += -4.0 * r * fockact.element(j4, j1);
+            e1_ptr[j1 + n * j4] += -4.0 * r * fockact.element(j5, j0);
+            e1_ptr[j1 + n * j5] += 2.0 * r * fockact.element(j4, j0);
+            for (size_t j3 = 0; j3 < n; ++j3) {
+              e2_ptr[j1 + n * (j4 + n * (j0 + n * j3))] += 2.0 * r * fockact.element(j5, j3);
+              e2_ptr[j0 + n * (j5 + n * (j1 + n * j3))] += 2.0 * r * fockact.element(j4, j3);
+            }
+            for (size_t j2 = 0; j2 < n; ++j2) {
+              e2_ptr[j0 + n * (j5 + n * (j2 + n * j4))] += 2.0 * r * fockact.element(j2, j1);
+              e2_ptr[j2 + n * (j5 + n * (j1 + n * j4))] += 2.0 * r * fockact.element(j2, j0);
+            }
+          }
+        }
+      }
+    }
+  }
+  for (size_t b = 0; b < n; ++b) {
+    for (size_t a = 0; a < n; ++a) {
+      d_tmp[b + n * a] += -2.0 * W2[a + n * b];
+      for (size_t c = 0; c < n; ++c) {
+        d_tmp[b + n * c] += W2[a + n * b] * r1[a + n * c];
+        d_tmp[a + n * b] += r1[a + n * c] * W2[b + n * c];
+      }
+    }
+  }
+  for (size_t j3 = 0; j3 < n; ++j3)
+    for (size_t j2 = 0; j2 < n; ++j2)
+      dshift_act[j2 + ldd * j3] += d_tmp[j2 + n * j3];
+
+  if (use_ci) {
+    const double tr_ci = 8.0 * tr_abcd - 4.0 * tr_adbc;
+    for (size_t j3 = 0; j3 < n; ++j3) {
+      for (size_t j2 = 0; j2 < n; ++j2) {
+        const size_t col = j2 + n * j3;
+        const double f23 = fockact.element(j2, j3);
+        const double fv = 2.0 * f23;
+        double* const e3_col = e3_ptr + n4 * col;
+        for (size_t k = 0; k < n4; ++k) e3_col[k] += fv * R[k];
+        double* const e2_col = e2_ptr + n2 * col;
+        for (size_t k = 0; k < n2; ++k) e2_col[k] += fv * W2[k];
+        e1_ptr[col] += tr_ci * f23;
+      }
+    }
+    for (size_t c = 0; c < n; ++c)
+      for (size_t a = 0; a < n; ++a) {
+        double s = 0.0;
+        for (size_t b = 0; b < n; ++b)
+          s += W2[a + n * b] * fockact.element(b, c) + fockact.element(a, b) * W2[b + n * c];
+        e1_ptr[a + n * c] += 2.0 * s;
+      }
+  }
+}
+
+void contract_airs_stage23(
+    const size_t n, const Matrix& smallz, const Matrix* largeq, const MatView& Vmat,
+    const RDM<1>& rdm1, const RDM<2>& rdm2, const RDM<3>& rdm3,
+    const Matrix& fockact, const bool use_ci, const bool disable_airs_proj,
+    double* dshift_act, const size_t ldd, double* e1_ptr, double* e2_ptr, double* e3_ptr) {
+  const size_t m = static_cast<size_t>(Vmat.ndim());
+  if (n == 0 || m == 0) return;
+  const size_t n2 = n * n, n4 = n2 * n2;
+  const int mi = static_cast<int>(m), p = static_cast<int>(n2), n4i = static_cast<int>(n4);
+  const double one = 1.0, zero = 0.0;
+
+  // Stage 2 (is == js): build RmatA and RmatC (and CI e2/e1 updates)
+  vector<double> RA(n4, 0.0), RC(n4, 0.0);
+  const double* const ai = Vmat.data();
+  const double* const bi = ai + n2 * m;
+  vector<double> ui(n2 * m), tmp(n2 * m), uprod(n4), bprod(n4);
+  for (size_t i = 0; i < ui.size(); ++i) ui[i] = 2.0 * ai[i] - bi[i];
+
+  auto project = [&](const double* const h) {
+    if (!disable_airs_proj) {
+      dgemm_("N", "N", mi, p, mi, one, h, mi, ui.data(), mi, zero, tmp.data(), mi);
+      dgemm_("T", "N", p, p, mi, one, ui.data(), mi, tmp.data(), mi, zero, uprod.data(), p);
+      dgemm_("N", "N", mi, p, mi, one, h, mi, bi, mi, zero, tmp.data(), mi);
+      dgemm_("T", "N", p, p, mi, one, bi, mi, tmp.data(), mi, zero, bprod.data(), p);
+    } else {
+      // Explicit QmatA = H^T * (2A-B), QmatB = H^T * (-A), QmatC = H^T * B
+      vector<double> qa(m * n2), qb(m * n2), qc(m * n2);
+      dgemm_("T", "N", mi, p, mi, one, h, mi, ui.data(), mi, zero, qa.data(), mi);
+      dgemm_("T", "N", mi, p, mi, -1.0, h, mi, ai, mi, zero, qb.data(), mi);
+      dgemm_("T", "N", mi, p, mi, one, h, mi, bi, mi, zero, qc.data(), mi);
+      dgemm_("T", "N", p, p, mi, one, qa.data(), mi, ai, mi, zero, uprod.data(), p);
+      dgemm_("T", "N", p, p, mi, one, qb.data(), mi, bi, mi, one, uprod.data(), p);
+      dgemm_("T", "N", p, p, mi, one, qc.data(), mi, bi, mi, zero, bprod.data(), p);
+      // Store directly: in disable_airs_proj, uprod holds K_A directly, bprod holds K_C directly!
+    }
+  };
+
+  project(smallz.data());
+  for (size_t q = 0; q < n2; ++q) {
+    const size_t k = q % n, l = q / n;
+    for (size_t j = 0; j < n; ++j)
+      for (size_t i = 0; i < n; ++i) {
+        const size_t idx = i + n * j + n2 * q;
+        const double c = bprod[idx];
+        const double a = disable_airs_proj ? uprod[idx] : (0.5 * (uprod[idx] - c));
+        RA[i + n * (j + n * (l + n * k))] = a;
+        RC[i + n * (j + n * (l + n * k))] = c;
+      }
+  }
+  if (use_ci && largeq) {
+    project(largeq->data());
+    for (size_t q = 0; q < n2; ++q) {
+      const size_t k = q % n, l = q / n;
+      for (size_t j = 0; j < n; ++j)
+        for (size_t i = 0; i < n; ++i) {
+          const size_t idx = i + n * j + n2 * q;
+          const double c = bprod[idx];
+          const double a = disable_airs_proj ? uprod[idx] : (0.5 * (uprod[idx] - c));
+          e2_ptr[i + n * (j + n * (l + n * k))] += a;
+          e2_ptr[j + n * (l + n * (k + n * i))] -= c;
+          if (j == l) {
+            e1_ptr[i + n * k] += a;
+            e1_ptr[k + n * i] += 2.0 * c;
+          }
+        }
+    }
+  }
+
+  // Stage 3 (is == js): combine Reff(a,b,c,d) = RA(a,b,c,d) - RC(d,a,b,c) -> 2x less rdm3/e3 work!
+  vector<double> Reff(n4);
+  for (size_t d = 0; d < n; ++d)
+    for (size_t c = 0; c < n; ++c)
+      for (size_t b = 0; b < n; ++b)
+        for (size_t a = 0; a < n; ++a)
+          Reff[a + n * (b + n * (c + n * d))] =
+              RA[a + n * (b + n * (c + n * d))] - RC[d + n * (a + n * (b + n * c))];
+
+  vector<double> d_tmp(n2, 0.0);
+  dgemv_("T", n4i, p, one, rdm3.data(), n4i, Reff.data(), 1, zero, d_tmp.data(), 1);
+
+  // Combined partial trace M_tr(p, q) = sum_x [RA(p, x, x, q) + 2*RC(q, x, x, p)]
+  vector<double> M_tr(n2, 0.0);
+  for (size_t j5 = 0; j5 < n; ++j5)
+    for (size_t x = 0; x < n; ++x)
+      for (size_t j0 = 0; j0 < n; ++j0) {
+        M_tr[j0 + n * j5] += RA[j0 + n * (x + n * (x + n * j5))];
+        M_tr[j5 + n * j0] += 2.0 * RC[j0 + n * (x + n * (x + n * j5))];
+      }
+  // d_tmp(j2, j3) += sum_k rdm2(j2, j3, k) * M_tr[k]
+  dgemv_("N", p, p, one, rdm2.data(), p, M_tr.data(), 1, one, d_tmp.data(), 1);
+
+  const double* const r1 = rdm1.data();
+  const double* const r2 = rdm2.data();
+  for (size_t j5 = 0; j5 < n; ++j5) {
+    for (size_t j4 = 0; j4 < n; ++j4) {
+      for (size_t j1 = 0; j1 < n; ++j1) {
+        for (size_t j0 = 0; j0 < n; ++j0) {
+          const size_t i4 = j0 + n * (j1 + n * (j4 + n * j5));
+          const double ra = RA[i4];
+          const double rc = RC[i4];
+          d_tmp[j1 + n * j4] += ra * r1[j0 + n * j5];
+          d_tmp[j4 + n * j1] += 2.0 * rc * r1[j5 + n * j0];
+          for (size_t k = 0; k < n; ++k) {
+            d_tmp[k + n * j4] += ra * r2[j0 + n * (j1 + n * (k + n * j5))];
+            d_tmp[j1 + n * k] += ra * r2[j0 + n * (k + n * (j4 + n * j5))];
+            d_tmp[k + n * j1] -= rc * r2[k + n * (j4 + n * (j5 + n * j0))];
+            d_tmp[j4 + n * k] -= rc * r2[j1 + n * (k + n * (j5 + n * j0))];
+          }
+          if (use_ci) {
+            e1_ptr[j0 + n * j5] += 2.0 * ra * fockact.element(j1, j4);
+            e1_ptr[j5 + n * j0] += 4.0 * rc * fockact.element(j4, j1);
+            for (size_t k = 0; k < n; ++k) {
+              e2_ptr[j0 + n * (j1 + n * (k + n * j5))] += 2.0 * ra * fockact.element(k, j4);
+              e2_ptr[j0 + n * (k + n * (j4 + n * j5))] += 2.0 * ra * fockact.element(j1, k);
+              e2_ptr[k + n * (j4 + n * (j5 + n * j0))] -= 2.0 * rc * fockact.element(k, j1);
+              e2_ptr[j1 + n * (k + n * (j5 + n * j0))] -= 2.0 * rc * fockact.element(j4, k);
+            }
+          }
+        }
+      }
+    }
+  }
+  for (size_t j3 = 0; j3 < n; ++j3)
+    for (size_t j2 = 0; j2 < n; ++j2)
+      dshift_act[j2 + ldd * j3] += d_tmp[j2 + n * j3];
+
+  if (use_ci) {
+    for (size_t j3 = 0; j3 < n; ++j3) {
+      for (size_t j2 = 0; j2 < n; ++j2) {
+        const size_t col = j2 + n * j3;
+        const double fv = 2.0 * fockact.element(j2, j3);
+        double* const e3_col = e3_ptr + n4 * col;
+        for (size_t k = 0; k < n4; ++k) e3_col[k] += fv * Reff[k];
+        for (size_t k = 0; k < n2; ++k) e2_ptr[col + n2 * k] += fv * M_tr[k];
+      }
+    }
+  }
+}
+
 } // namespace
 
 
@@ -1994,6 +2428,298 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
     for (int istate = 0; istate != static_cast<int>(nstates); ++istate)
       fn(istate, *dshift);
   };
+
+  // Unified single-region state-parallel fast path across ALL 8 sectors (SS-SR, mpi==1):
+  // Eliminates 5 serial Stage 2/3 sector loops (arbs/arbi/airj/risj/airs), all dynamic
+  // dshift_contract::contract allocations, all redundant mpi==1 allreduce() calls, and
+  // 7 per-sector OpenMP fork/joins. Legacy & dshift_mode="check" paths remain intact below.
+  const bool unified_sssr_fast =
+      use_fast_dshift && info_->sssr() && !legacy && (mpi__->size() == 1) &&
+      !opt_cfg.dshift_disable_trace;
+  if (unified_sssr_fast) {
+    const size_t nmo = dshift->ndim();
+    const size_t nact2 = nact * nact;
+    const size_t nact3 = nact2 * nact;
+    const size_t nact6 = nact3 * nact3;
+    const bool need_rdm4 = (direct4_weights == nullptr);
+    const bool disable_airs_proj = opt_cfg.dshift_disable_airs_projection;
+
+    // Pre-extract read-only pointers & phi vectors for all (sector, state) before OMP.
+    array<vector<const Tensor_<double>*>, Excitations::total> t_all, l_all, dp_all;
+    array<vector<vector<double>>, Excitations::total> phi_all;
+    size_t max_nint_s1 = 0, max_nint_other = 0;
+    for (int ext = Excitations::arbs; ext < Excitations::total; ++ext) {
+      t_all[ext].resize(static_cast<size_t>(nstates), nullptr);
+      l_all[ext].resize(static_cast<size_t>(nstates), nullptr);
+      dp_all[ext].resize(static_cast<size_t>(nstates), nullptr);
+      phi_all[ext].resize(static_cast<size_t>(nstates));
+      for (int is = 0; is < nstates; ++is) {
+        t_all[ext][is] = t_orthogonal_->data(is)->at(ext).get();
+        l_all[ext][is] = l_orthogonal_->data(is)->at(ext).get();
+        if (ext != Excitations::aibj && !use_dview)
+          dp_all[ext][is] = t_orthogonal_->denom(is)->at(ext).get();
+        if (ext != Excitations::aibj) {
+          phi_all[ext][is] = make_phi_vec(ext, is);
+          if (ext == Excitations::arst || ext == Excitations::rist)
+            max_nint_s1 = std::max<size_t>(max_nint_s1, phi_all[ext][is].size());
+          else
+            max_nint_other = std::max<size_t>(max_nint_other, phi_all[ext][is].size());
+        }
+      }
+    }
+
+    vector<RDM<1>*> e1_v(static_cast<size_t>(nstates), nullptr);
+    vector<RDM<2>*> e2_v(static_cast<size_t>(nstates), nullptr);
+    vector<RDM<3>*> e3_v(static_cast<size_t>(nstates), nullptr);
+    vector<RDM<3>*> e4_v(static_cast<size_t>(nstates), nullptr);
+    if (nact > 0) {
+      for (int is = 0; is < nstates; ++is) {
+        if (use_ci) {
+          e1_v[is] = e1->at(is, is).get();
+          e2_v[is] = e2->at(is, is).get();
+          e3_v[is] = e3->at(is, is).get();
+        }
+        e4_v[is] = e4->at(is, is).get();
+      }
+    }
+
+    vector<FedRdms> rdm_st;
+    if (nact > 0 && cache_feed_rdm) {
+      rdm_st.resize(static_cast<size_t>(nstates));
+      for (int is = 0; is < nstates; ++is)
+        rdm_st[is] = feed_rdm_cached(is, is, need_rdm4);
+    }
+
+    const size_t k_ext = std::max<size_t>(
+        static_cast<size_t>(t_orthogonal_->virt().size()),
+        static_cast<size_t>(t_orthogonal_->closed().size()));
+    const size_t rdm_pair_bytes =
+        (nact2 + nact2 * nact2 + nact6 + (need_rdm4 ? nact6 * nact2 : 0ull)) * sizeof(double);
+    const size_t fact_bytes = (4ull * max_nint_s1 * k_ext + 4ull * k_ext * nact3) * sizeof(double);
+    const size_t dense_bytes = (2ull * max_nint_s1 * max_nint_s1 + max_nint_s1 * nact3) * sizeof(double);
+    const size_t other_bytes = 4ull * max_nint_other * max_nint_other * sizeof(double);
+    const size_t wbytes =
+        2ull * nact6 * sizeof(double) +
+        std::max<size_t>(std::max<size_t>(fact_bytes, dense_bytes), other_bytes) +
+        nmo * nmo * sizeof(double) + (!cache_feed_rdm ? rdm_pair_bytes : 0ull) +
+        8ull * 1024ull * 1024ull;
+    const size_t extra_reserved =
+        (cache_feed_rdm ? static_cast<size_t>(nstates) * rdm_pair_bytes : 0ull) +
+        static_cast<size_t>(nstates) * nmo * nmo * sizeof(double);
+
+    int outer_uni = 1, inner_uni = ::bagel::thread_budget::worker_threads();
+    if (state_par_dshift) {
+      const size_t budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+          opt_cfg, ::bagel::smith_opt::StateMemoryPhase::DShift, wbytes, extra_reserved);
+      const auto sched = ::bagel::thread_budget::choose_state_schedule(
+          static_cast<int>(nstates), ::bagel::thread_budget::total_threads(), wbytes, budget_bytes,
+          opt_cfg.state_teams, opt_cfg.state_inner_threads);
+      outer_uni = sched.outer_teams;
+      inner_uni = sched.inner_threads;
+    }
+
+    auto run_all_sectors_state = [&](const int is, Matrix& dshift_out,
+                                     Simple1StateScratch& ws, vector<double>& rmat_buf) {
+      // 1) aibj (runs even when nact == 0)
+      fast_dshift_aibj(*t_all[Excitations::aibj][is], *l_all[Excitations::aibj][is],
+                       t_orthogonal_->closed(), t_orthogonal_->virt(),
+                       ncore, shift2, dshift_out, nimag[is], nimag[is]);
+
+      if (nact == 0) return;
+
+      FedRdms rdms;
+      if (cache_feed_rdm) {
+        rdms = rdm_st[static_cast<size_t>(is)];
+      } else {
+        gather_shift_rdms(rdms, nact, is, is, need_rdm4, rdm1all_, rdm2all_, rdm3all_, rdm4all_);
+      }
+      shared_ptr<RDM<1>> rdm1;
+      shared_ptr<RDM<2>> rdm2;
+      shared_ptr<RDM<3>> rdm3;
+      shared_ptr<RDM<4>> rdm4;
+      tie(rdm1, rdm2, rdm3, rdm4) = rdms;
+      const int nth = ::bagel::thread_budget::worker_threads();
+      double* const dshift_act = dshift_out.element_ptr(nclo, nclo);
+      const size_t ldd = dshift_out.ndim();
+      double* const e1p = use_ci ? e1_v[is]->data() : nullptr;
+      double* const e2p = use_ci ? e2_v[is]->data() : nullptr;
+      double* const e3p = use_ci ? e3_v[is]->data() : nullptr;
+      double* const e4p = e4_v[is]->data();
+
+      // 2) arbs
+      {
+        const int ext = Excitations::arbs;
+        const size_t interm_size = phi_all[ext][is].size();
+        if (interm_size > 0) {
+          Matrix smallz(interm_size, interm_size, true);
+          unique_ptr<Matrix> largeq(use_ci ? new Matrix(interm_size, interm_size, true) : nullptr);
+          const size_t dataindex = ext + static_cast<size_t>(is) * Excitations::total;
+          fast_dshift_simple2_alg(*t_all[ext][is], *l_all[ext][is], dp_all[ext][is], dview.get(), is, ext,
+                                  t_orthogonal_->interm(dataindex), t_orthogonal_->virt(), t_orthogonal_->virt(),
+                                  -1.0, -1.0, ncore, shift2, phi_all[ext][is].data(), use_ci,
+                                  dshift_out, smallz, largeq.get(), nimag[is]);
+          finalize_zw_inplace(smallz, largeq.get(), phi_all[ext][is].data());
+          contract_arbs_stage23(nact, smallz, largeq.get(), t_orthogonal_->shalf(ext, is),
+                                *rdm3, *fockact_, use_ci, dshift_act, ldd, e2p, e3p);
+        }
+      }
+      // 3) arbi
+      {
+        const int ext = Excitations::arbi;
+        const size_t interm_size = phi_all[ext][is].size();
+        if (interm_size > 0) {
+          Matrix smallz(interm_size, interm_size, true);
+          unique_ptr<Matrix> largeq(use_ci ? new Matrix(interm_size, interm_size, true) : nullptr);
+          const size_t dataindex = ext + static_cast<size_t>(is) * Excitations::total;
+          fast_dshift_covar3_alg(*t_all[ext][is], *l_all[ext][is], dp_all[ext][is], dview.get(), is, ext,
+                                 t_orthogonal_->interm(dataindex),
+                                 t_orthogonal_->virt(), t_orthogonal_->closed(), t_orthogonal_->virt(),
+                                 -1.0, +1.0, -1.0, ncore, shift2, phi_all[ext][is].data(), use_ci,
+                                 dshift_out, smallz, largeq.get(), nimag[is]);
+          finalize_zw_inplace(smallz, largeq.get(), phi_all[ext][is].data());
+          contract_arbi_stage23(nact, smallz, largeq.get(), t_orthogonal_->shalf(ext, is),
+                                *rdm2, *fockact_, use_ci, dshift_act, ldd, e1p, e2p);
+        }
+      }
+      // 4) airj
+      {
+        const int ext = Excitations::airj;
+        const size_t interm_size = phi_all[ext][is].size();
+        if (interm_size > 0) {
+          Matrix smallz(interm_size, interm_size, true);
+          unique_ptr<Matrix> largeq(use_ci ? new Matrix(interm_size, interm_size, true) : nullptr);
+          const size_t dataindex = ext + static_cast<size_t>(is) * Excitations::total;
+          fast_dshift_covar3_alg(*t_all[ext][is], *l_all[ext][is], dp_all[ext][is], dview.get(), is, ext,
+                                 t_orthogonal_->interm(dataindex),
+                                 t_orthogonal_->closed(), t_orthogonal_->virt(), t_orthogonal_->closed(),
+                                 +1.0, -1.0, +1.0, ncore, shift2, phi_all[ext][is].data(), use_ci,
+                                 dshift_out, smallz, largeq.get(), nimag[is]);
+          finalize_zw_inplace(smallz, largeq.get(), phi_all[ext][is].data());
+          contract_airj_stage23(nact, smallz, largeq.get(), t_orthogonal_->shalf(ext, is),
+                                *rdm1, *rdm2, *fockact_, use_ci, dshift_act, ldd, e1p, e2p);
+        }
+      }
+      // 5) risj
+      {
+        const int ext = Excitations::risj;
+        const size_t interm_size = phi_all[ext][is].size();
+        if (interm_size > 0) {
+          Matrix smallz(interm_size, interm_size, true);
+          unique_ptr<Matrix> largeq(use_ci ? new Matrix(interm_size, interm_size, true) : nullptr);
+          const size_t dataindex = ext + static_cast<size_t>(is) * Excitations::total;
+          fast_dshift_simple2_alg(*t_all[ext][is], *l_all[ext][is], dp_all[ext][is], dview.get(), is, ext,
+                                  t_orthogonal_->interm(dataindex), t_orthogonal_->closed(), t_orthogonal_->closed(),
+                                  +1.0, +1.0, ncore, shift2, phi_all[ext][is].data(), use_ci,
+                                  dshift_out, smallz, largeq.get(), nimag[is]);
+          finalize_zw_inplace(smallz, largeq.get(), phi_all[ext][is].data());
+          contract_risj_stage23(nact, smallz, largeq.get(), t_orthogonal_->shalf(ext, is),
+                                *rdm1, *rdm2, *rdm3, *fockact_, use_ci, dshift_act, ldd, e1p, e2p, e3p);
+        }
+      }
+      // 6) airs
+      {
+        const int ext = Excitations::airs;
+        const size_t interm_size = phi_all[ext][is].size();
+        if (interm_size > 0) {
+          Matrix smallz(interm_size, interm_size, true);
+          unique_ptr<Matrix> largeq(use_ci ? new Matrix(interm_size, interm_size, true) : nullptr);
+          const size_t dataindex = ext + static_cast<size_t>(is) * Excitations::total;
+          fast_dshift_simple2_alg(*t_all[ext][is], *l_all[ext][is], dp_all[ext][is], dview.get(), is, ext,
+                                  t_orthogonal_->interm(dataindex), t_orthogonal_->closed(), t_orthogonal_->virt(),
+                                  +1.0, -1.0, ncore, shift2, phi_all[ext][is].data(), use_ci,
+                                  dshift_out, smallz, largeq.get(), nimag[is]);
+          finalize_zw_inplace(smallz, largeq.get(), phi_all[ext][is].data());
+          contract_airs_stage23(nact, smallz, largeq.get(), t_orthogonal_->shalf(ext, is),
+                                *rdm1, *rdm2, *rdm3, *fockact_, use_ci, disable_airs_proj,
+                                dshift_act, ldd, e1p, e2p, e3p);
+        }
+      }
+      // 7) arst (fused low-rank Stage 1+2+3)
+      {
+        const int ext = Excitations::arst;
+        const size_t dataindex = ext + static_cast<size_t>(is) * Excitations::total;
+        const MatView Vmat = t_orthogonal_->shalf(ext, is);
+        eval_simple1_projected_zw(
+            *t_all[ext][is], *l_all[ext][is], dp_all[ext][is], dview.get(), is, ext,
+            t_orthogonal_->interm(dataindex), t_orthogonal_->virt(),
+            -1.0, ncore, shift2, Vmat, phi_all[ext][is].data(), use_ci,
+            dshift_out, nimag[is], ws,
+            [&](const double* mz_ptr) {
+              scatter_arst_rmat(mz_ptr, nact, rmat_buf.data(), nth);
+              contract_arst_stage3(
+                  nact, rmat_buf.data(),
+                  rdm1.get(), rdm2.get(), rdm3.get(), rdm4.get(),
+                  *fockact_, need_rdm4, use_ci, dshift_act, ldd, e2p, e3p, e4p, nth);
+            },
+            [&](const double* mw_ptr) {
+              scatter_arst_ci(mw_ptr, nact, e3p, e2p, nth);
+            });
+      }
+      // 8) rist (fused low-rank Stage 1+2+3)
+      {
+        const int ext = Excitations::rist;
+        const size_t dataindex = ext + static_cast<size_t>(is) * Excitations::total;
+        const MatView Vmat = t_orthogonal_->shalf(ext, is);
+        eval_simple1_projected_zw(
+            *t_all[ext][is], *l_all[ext][is], dp_all[ext][is], dview.get(), is, ext,
+            t_orthogonal_->interm(dataindex), t_orthogonal_->closed(),
+            +1.0, ncore, shift2, Vmat, phi_all[ext][is].data(), use_ci,
+            dshift_out, nimag[is], ws,
+            [&](const double* mz_ptr) {
+              scatter_rist_rmat(mz_ptr, nact, rmat_buf.data(), nth);
+              contract_rist_stage3(
+                  nact, rmat_buf.data(),
+                  rdm1.get(), rdm2.get(), rdm3.get(), rdm4.get(),
+                  *fockact_, need_rdm4, use_ci, dshift_act, ldd, e1p, e2p, e3p, e4p, nth);
+            },
+            [&](const double* mw_ptr) {
+              scatter_rist_ci(mw_ptr, nact, e3p, e2p, e1p, nth);
+            });
+      }
+    };
+
+    if (outer_uni > 1) {
+      vector<Matrix> loc_dshift;
+      loc_dshift.reserve(static_cast<size_t>(nstates));
+      for (int s = 0; s < nstates; ++s)
+        loc_dshift.emplace_back(nmo, nmo, true);
+      ::bagel::thread_budget::ScopedNestedBudget nested(outer_uni, inner_uni);
+      ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(outer_uni) proc_bind(spread)
+#endif
+      {
+        ::bagel::thread_budget::ScopedWorkerBudget wb(inner_uni);
+        Simple1StateScratch ws;
+        vector<double> rmat_buf;
+        exc.run([&]() { rmat_buf.resize(nact6); });
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 1)
+#endif
+        for (int is = 0; is < nstates; ++is) {
+          if (exc.has_exception()) continue;
+          exc.run([&]() { run_all_sectors_state(is, loc_dshift[static_cast<size_t>(is)], ws, rmat_buf); });
+        }
+      }
+      exc.rethrow_if_any();
+      for (int s = 0; s < nstates; ++s)
+        *dshift += loc_dshift[static_cast<size_t>(s)];
+    } else {
+      Simple1StateScratch ws;
+      vector<double> rmat_buf(nact6);
+      for (int is = 0; is < nstates; ++is)
+        run_all_sectors_state(is, *dshift, ws, rmat_buf);
+    }
+
+    if (direct4_weights && nact > 0) {
+      for (int is = 0; is < nstates; ++is)
+        direct4_weights->at(static_cast<size_t>(is))->ax_plus_y(0.5, *e4->at(is, is));
+    }
+    stringstream ss_ds;
+    ss_ds << "dshift unified (8 sectors, " << outer_uni << "x" << inner_uni << ")";
+    timer.tick_print(ss_ds.str());
+    return tie(dshift, e1, e2, e3, e4, nimag);
+  }
 
   for (int iext = Excitations::arbs; iext != Excitations::total; ++iext) {
     const bool fused_simple1 = use_fast_dshift && info_->sssr() && !legacy && mpi__->size() == 1 &&
