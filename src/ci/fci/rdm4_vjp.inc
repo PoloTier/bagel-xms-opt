@@ -1,6 +1,7 @@
 #include <src/ci/fci/rdm4_memory_dispatch.h>
 #include <src/ci/fci/csf_double_plan.h>
 #include <src/ci/fci/csf_rdm4.h>
+#include <src/ci/fci/native_csf/csf_ci_kernel.h>
 #include <src/util/parallel/thread_budget.h>
 
 namespace {
@@ -190,7 +191,9 @@ shared_ptr<RDM<1>> bagel::rdm4_vjp(const shared_ptr<const Dvec>& ci, int state,
       throw invalid_argument("BAGEL_RDM4_CSF_TABLE must be set consistently on all ranks");
 
     shared_ptr<const csf_rdm4::Table> csf;
+    shared_ptr<const csf_rdm4::StateRdmCache> rdm_cache;
     vector<double> csf_first, csf_first_T;
+    const double* csf_first_ptr = nullptr;
     unique_ptr<Dvec> first;
     if (selected) {
       string error;
@@ -202,21 +205,36 @@ shared_ptr<RDM<1>> bagel::rdm4_vjp(const shared_ptr<const Dvec>& ci, int state,
       int failed = !error.empty();
       if (ranks>1) mpi__->allreduce(&failed,1);
       if (failed) throw runtime_error(error.empty() ? "failed to load the CSF table on another MPI rank" : error);
+      if (ranks == 1)
+        rdm_cache = csf_ci::StateRdmCacheRegistry::instance().lookup(ci, nullptr);
+      const bool use_rdm_cache = (ranks == 1) && rdm_cache && rdm_cache->table == csf &&
+          rdm_cache->rows == csf->ncsf() && rdm_cache->n == static_cast<size_t>(n) &&
+          rdm_cache->p == p && state >= 0 && state < rdm_cache->nstates;
       vector<double> state_csf;
       double residual=0.0;
-      if (native) {
-        state_csf.resize(csf->ncsf());
-        csf->compress(state_ci,state_csf.data());
-      } else residual=csf->project(state_ci,state_csf);
-      int fallback = !(residual <= 1.e-8);
-      if (ranks>1) mpi__->allreduce(&fallback,1);
-      if (fallback) {
-        if (rank==0) std::fprintf(stdout,"RDM4 determinant fallback: state=%d projection_residual=%.9g\n",state,residual);
-        csf.reset();
+      int fallback = 0;
+      if (native && use_rdm_cache) {
+        csf_first_ptr = rdm_cache->d_ptr(state);
       } else {
-        csf->first(state_csf,csf_first);
+        if (native) {
+          state_csf.resize(csf->ncsf());
+          csf->compress(state_ci,state_csf.data());
+        } else residual=csf->project(state_ci,state_csf);
+        fallback = !(residual <= 1.e-8);
+        if (ranks>1) mpi__->allreduce(&fallback,1);
+        if (fallback) {
+          if (rank==0) std::fprintf(stdout,"RDM4 determinant fallback: state=%d projection_residual=%.9g\n",state,residual);
+          csf.reset();
+        } else if (use_rdm_cache) {
+          csf_first_ptr = rdm_cache->d_ptr(state);
+        } else {
+          csf->first(state_csf,csf_first);
+          csf_first_ptr = csf_first.data();
+        }
+      }
+      if (csf) {
         csf_first_T.resize(csf->ncsf()*p);
-        ::bagel::csf_double_plan::transpose_first(csf_first.data(),csf->ncsf(),p,csf_first_T.data());
+        ::bagel::csf_double_plan::transpose_first(csf_first_ptr,csf->ncsf(),p,csf_first_T.data());
         if (rank==0 && native)
           std::printf("NATIVE_CSF_RDM4_VJP state=%d rows=%zu\n",state,csf->ncsf());
         else if (rank==0) std::fprintf(stdout,"RDM4 CSF backend: state=%d rows=%zu projection_residual=%.9g\n",state,csf->ncsf(),residual);
@@ -235,51 +253,76 @@ shared_ptr<RDM<1>> bagel::rdm4_vjp(const shared_ptr<const Dvec>& ci, int state,
     }
     const size_t active_rows = csf ? csf->ncsf() : ndet;
 
-    Matrix packed(h,p,true), dots(p,p,true);
-    pack_rdm4_vjp_weight(weight,packed);
-    const size_t words = 192ull*1024*1024/sizeof(double);
-    const size_t max_rows = min({(active_rows-1)/ranks+1, max<size_t>(1,words/(h+p)), blas_limit});
-    // Each MPI rank owns whole output slabs. A smaller cap changes only this partition.
-    const size_t rows = requested_rows ? min(max_rows,size_t(requested_rows)) : max_rows;
-    const size_t slabs = (active_rows-1)/rows+1;
-    const rdm4_schedule::Plan csf_plan = {"csf_csr",true,rdm4_schedule::Clear::ColumnOwner};
-    const auto& plan = csf ? csf_plan : choose_rdm4_memory(ndet,h,p,rows,ranks,rank,state);
-    selected_name = plan.name;
-    selected_rows = rows;
-    unique_ptr<double[]> workspace;
-    if (plan.reuse && rank < slabs) {
-      const size_t local_rows = min(rows,active_rows-rank*rows);
-      workspace.reset(new double[local_rows*(h+p)]);
-    }
-    auto project_and_add = [&](double* e, double* projected, int count) {
-      dgemm_("N","N",count,p,h,1.0,e,count,packed.data(),h,0.0,projected,count);
-      add_rdm4_vjp_slab(e,projected,count,dots,*out);
-    };
-    for (size_t slab = rank; slab < slabs; slab += ranks) {
-      const size_t offset = slab*rows;
-      const int count = min(rows,active_rows-offset);
-      if (plan.reuse) {
-        // Both views pack the tail with leading dimension count. DGEMM overwrites the projection.
-        double* e = workspace.get();
-        double* projected = e + size_t(count)*h;
-        if (csf) {
-          csf->double_slab_transposed(csf_first.data(),csf_first_T.data(),offset,count,e);
-        } else if (plan.clear == rdm4_schedule::Clear::StridedRows) {
-          clear_rdm4_rows(e,count,h);
-          make_evec_half<false>(*first,e,count,offset);
-        } else {
-          make_evec_half<true>(*first,e,count,offset);
+    if (csf) {
+      // Wave 5C exact A2 canonical 3-pair hi-outer direct4 path (~2.63x fewer DGEMM FLOPs + L3-hot slabs).
+      auto can_plan = csf_ci::direct4::build_canonical_rdm4_plan(weight.data(), static_cast<size_t>(n));
+      const size_t words = 192ull*1024*1024/sizeof(double);
+      const size_t max_rows = min({(active_rows-1)/ranks+1, max<size_t>(1,words/(h+p)), blas_limit});
+      const size_t l3_cap = (::bagel::thread_budget::worker_threads() < ::bagel::thread_budget::total_threads()) ? 1024 : 2048;
+      const size_t rows = requested_rows ? min(max_rows,size_t(requested_rows)) : min(max_rows, l3_cap);
+      const size_t slabs = (active_rows-1)/rows+1;
+      selected_name = "csf_csr";
+      selected_rows = rows;
+      if (rank < slabs) {
+        const size_t local_rows = min(rows,active_rows-rank*rows);
+        unique_ptr<double[]> workspace(new double[local_rows*(h+p)]);
+        vector<double> proj_blk(local_rows*can_plan.bw);
+        vector<double> dots_buf(p*p);
+        for (size_t slab = rank; slab < slabs; slab += ranks) {
+          const size_t offset = slab*rows;
+          const int count = static_cast<int>(min(rows,active_rows-offset));
+          double* e = workspace.get();
+          double* projected = e + size_t(count)*h;
+          csf->double_slab_transposed_hi_outer(csf_first_ptr,csf_first_T.data(),offset,static_cast<size_t>(count),e);
+          csf_ci::direct4::project_and_add_hi_outer(can_plan,e,count,projected,proj_blk.data(),dots_buf.data(),out->data());
         }
-        project_and_add(e,projected,count);
-      } else {
-        Matrix e(count,h,true), projected(count,p,true);
-        make_evec_half(*first,e,offset);
-        project_and_add(e.data(),projected.data(),count);
       }
+      if (mpi__->rank() == 0)
+        csf_ci::direct4::subtract_rdm4_normal_order(can_plan.w_tilde.data(),rdm2.data(),rdm3.data(),n,out->data());
+    } else {
+      Matrix packed(h,p,true), dots(p,p,true);
+      pack_rdm4_vjp_weight(weight,packed);
+      const size_t words = 192ull*1024*1024/sizeof(double);
+      const size_t max_rows = min({(active_rows-1)/ranks+1, max<size_t>(1,words/(h+p)), blas_limit});
+      // Each MPI rank owns whole output slabs. A smaller cap changes only this partition.
+      const size_t rows = requested_rows ? min(max_rows,size_t(requested_rows)) : max_rows;
+      const size_t slabs = (active_rows-1)/rows+1;
+      const auto& plan = choose_rdm4_memory(ndet,h,p,rows,ranks,rank,state);
+      selected_name = plan.name;
+      selected_rows = rows;
+      unique_ptr<double[]> workspace;
+      if (plan.reuse && rank < slabs) {
+        const size_t local_rows = min(rows,active_rows-rank*rows);
+        workspace.reset(new double[local_rows*(h+p)]);
+      }
+      auto project_and_add = [&](double* e, double* projected, int count) {
+        dgemm_("N","N",count,p,h,1.0,e,count,packed.data(),h,0.0,projected,count);
+        add_rdm4_vjp_slab(e,projected,count,dots,*out);
+      };
+      for (size_t slab = rank; slab < slabs; slab += ranks) {
+        const size_t offset = slab*rows;
+        const int count = min(rows,active_rows-offset);
+        if (plan.reuse) {
+          // Both views pack the tail with leading dimension count. DGEMM overwrites the projection.
+          double* e = workspace.get();
+          double* projected = e + size_t(count)*h;
+          if (plan.clear == rdm4_schedule::Clear::StridedRows) {
+            clear_rdm4_rows(e,count,h);
+            make_evec_half<false>(*first,e,count,offset);
+          } else {
+            make_evec_half<true>(*first,e,count,offset);
+          }
+          project_and_add(e,projected,count);
+        } else {
+          Matrix e(count,h,true), projected(count,p,true);
+          make_evec_half(*first,e,offset);
+          project_and_add(e.data(),projected.data(),count);
+        }
+      }
+      // Lower normal-order terms use replicated RDMs and contribute once to the global sum.
+      if (mpi__->rank() == 0) subtract_rdm4_normal_order(weight,rdm2,rdm3,*out);
     }
   }
-  // Lower normal-order terms use replicated RDMs and contribute once to the global sum.
-  if (mpi__->rank() == 0) subtract_rdm4_normal_order(weight,rdm2,rdm3,*out);
   if (mpi__->size() > 1) mpi__->allreduce(out->data(),out->size());
   completed_rdm4_policy = selected_name;
   completed_rdm4_rows = selected_rows;

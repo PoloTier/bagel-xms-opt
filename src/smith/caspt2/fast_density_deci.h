@@ -18,6 +18,7 @@
 #include <src/util/parallel/mpi_interface.h>
 #include <src/util/parallel/thread_budget.h>
 #include <src/util/vec.h>
+#include <src/wfn/rdm.h>
 
 #include <algorithm>
 #include <array>
@@ -39,6 +40,8 @@ namespace bagel {
 namespace SMITH {
 namespace MSCASPT2 {
 
+class MSCASPT2;
+
 namespace detail {
 
 struct FlatDeci3 {
@@ -47,6 +50,43 @@ struct FlatDeci3 {
   std::vector<double> d2;
   std::vector<double> d3;
 };
+
+struct FusedDirect4Context {
+  const std::vector<std::shared_ptr<RDM<3>>>* four_weights = nullptr;
+  const std::vector<std::shared_ptr<RDM<2>>>* rdm2_diag = nullptr;
+  const std::vector<std::shared_ptr<RDM<3>>>* rdm3_diag = nullptr;
+  std::vector<std::shared_ptr<RDM<1>>> actions;
+  bool executed = false;
+};
+
+struct FactoredSSSRDeci {
+  int nstates = 0;
+  size_t nact = 0;
+  int targetJ = 0;
+  int targetI = 0;
+  std::vector<double> c_nm; // [n * nstates + m]
+  std::vector<double> h_J;  // [m] = H(m, targetJ)
+  std::vector<double> h_I;  // [m] = H(m, targetI)
+  std::weak_ptr<const SMITH_Info<double>> info_key;
+  std::weak_ptr<const Tensor_<double>> v2_key;
+  std::weak_ptr<const Tensor_<double>> h1_key;
+  std::weak_ptr<const Tensor_<double>> f1_key;
+  std::vector<std::weak_ptr<const Tensor_<double>>> t2_keys;
+  // Diagonal-only Delta_m (flat RDM layout, BEFORE adding etensor1..4(m, m))
+  std::vector<double> delta_d0;
+  std::vector<std::vector<double>> delta_d1;
+  std::vector<std::vector<double>> delta_d2;
+  std::vector<std::vector<double>> delta_d3;
+  std::vector<std::vector<double>> delta_d4;
+  // Target-independent D3_k = deci3(T_k) in flat RDM layout
+  std::shared_ptr<const std::vector<FlatDeci3>> deci3_rdm;
+  // Optional non-owning direct4 payload fused onto the same Stage A E_hi slabs
+  FusedDirect4Context* fused_direct4 = nullptr;
+};
+
+void set_factored_sssr_deci(const MSCASPT2* self, std::shared_ptr<FactoredSSSRDeci> ptr);
+std::shared_ptr<FactoredSSSRDeci> get_factored_sssr_deci(const MSCASPT2* self);
+void clear_factored_sssr_deci(const MSCASPT2* self);
 
 struct DeciTCachePayload {
   std::shared_ptr<std::vector<FlatDeci3>> deci3_rdm;

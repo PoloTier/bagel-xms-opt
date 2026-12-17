@@ -32,6 +32,7 @@
 #include <src/smith/caspt2/direct_rdm4.h>
 #include <src/ci/fci/rdm4_vjp.h>
 #include <src/ci/fci/native_csf/native_context.h>
+#include <src/ci/fci/native_csf/csf_ci_kernel.h>
 #include <src/smith/caspt2/dshift_contract.h>
 #include <src/util/parallel/thread_budget.h>
 #include <algorithm>
@@ -57,29 +58,6 @@ namespace bagel {
 namespace SMITH {
 namespace MSCASPT2 {
 namespace detail {
-
-struct FactoredSSSRDeci {
-  int nstates = 0;
-  size_t nact = 0;
-  int targetJ = 0;
-  int targetI = 0;
-  std::vector<double> c_nm; // [n * nstates + m]
-  std::vector<double> h_J;  // [m] = H(m, targetJ)
-  std::vector<double> h_I;  // [m] = H(m, targetI)
-  std::weak_ptr<const SMITH_Info<double>> info_key;
-  std::weak_ptr<const Tensor> v2_key;
-  std::weak_ptr<const Tensor> h1_key;
-  std::weak_ptr<const Tensor> f1_key;
-  std::vector<std::weak_ptr<const Tensor>> t2_keys;
-  // Diagonal-only Delta_m (flat RDM layout, BEFORE adding etensor1..4(m, m))
-  std::vector<double> delta_d0;
-  std::vector<std::vector<double>> delta_d1;
-  std::vector<std::vector<double>> delta_d2;
-  std::vector<std::vector<double>> delta_d3;
-  std::vector<std::vector<double>> delta_d4;
-  // Target-independent D3_k = deci3(T_k) in flat RDM layout
-  std::shared_ptr<const std::vector<FlatDeci3>> deci3_rdm;
-};
 
 namespace {
 std::mutex& factored_deci_mutex() {
@@ -850,6 +828,12 @@ MSCASPT2::MSCASPT2::MSCASPT2(const CASPT2::CASPT2& cas, const bool alloc_den2) {
   rdm3all_ = cas.rdm3all_;
   rdm4fall_ = cas.rdm4fall_;
   rdm4all_ = cas.rdm4all_;
+
+  if (cas.info_ && cas.info_->nact() && cas.info_->ciwfn() && cas.info_->ciwfn()->civectors() &&
+      cas.fockact_ && cas.csf_rdm_cache()) {
+    csf_ci::StateRdmCacheRegistry::instance().register_cache(
+        cas.info_->ciwfn()->civectors(), cas.fockact_, cas.csf_rdm_cache());
+  }
 
   if (info_->nact()) {
     auto rdm0_tpl = (rdm0all_ && rdm0all_->at(0, 0)) ? rdm0all_->at(0, 0) : cas.rdm0_;
@@ -2279,7 +2263,51 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
     timer.tick_print("dshift");
   }
 
-  if (direct4) {
+  bool direct4_done = false;
+  bool do_rdm_deriv_done = false;
+  if (direct4 && !nocider && info_->nact()) {
+    auto factored_ptr = ::bagel::SMITH::MSCASPT2::detail::get_factored_sssr_deci(this);
+    const bool csf_wanted = (native_csf::current() != nullptr) || (opt_cfg.ci_csf != "0");
+    if (factored_ptr && csf_wanted && opt_cfg.ci_derivative == "packed" && mpi__->size() == 1 &&
+        static_cast<int>(four_weights.size()) == nstates) {
+      vector<shared_ptr<RDM<2>>> diag_r2(static_cast<size_t>(nstates));
+      vector<shared_ptr<RDM<3>>> diag_r3(static_cast<size_t>(nstates));
+      for (int state = 0; state < nstates; ++state) {
+        auto lower = feed_rdm(state, state, false);
+        diag_r2[static_cast<size_t>(state)] = get<1>(lower);
+        diag_r3[static_cast<size_t>(state)] = get<2>(lower);
+      }
+      ::bagel::SMITH::MSCASPT2::detail::FusedDirect4Context fused_ctx;
+      fused_ctx.four_weights = &four_weights;
+      fused_ctx.rdm2_diag = &diag_r2;
+      fused_ctx.rdm3_diag = &diag_r3;
+      fused_ctx.executed = false;
+      factored_ptr->fused_direct4 = &fused_ctx;
+      try {
+        do_rdm_deriv(1.0);
+      } catch (...) {
+        factored_ptr->fused_direct4 = nullptr;
+        throw;
+      }
+      factored_ptr->fused_direct4 = nullptr;
+      do_rdm_deriv_done = true;
+      if (fused_ctx.executed) {
+        const int active_begin = info_->nclosed() - info_->ncore();
+        const int nact = info_->nact();
+        for (int state = 0; state != nstates; ++state)
+          for (int col = 0; col != nact; ++col)
+            for (int row = 0; row != nact; ++row)
+              den2_->element(active_begin + row, active_begin + col) +=
+                  fused_ctx.actions[static_cast<size_t>(state)]->element(row, col);
+        direct4_done = true;
+        timer.tick_print("Fused direct4 + CI derivative contraction");
+      } else {
+        timer.tick_print("CI derivative contraction");
+      }
+    }
+  }
+
+  if (direct4 && !direct4_done) {
     const int active_begin = info_->nclosed() - info_->ncore();
     const int nact = info_->nact();
     const auto ci = info_->ciwfn()->civectors();
@@ -2290,18 +2318,22 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
     const size_t ndet = ci->det()->size();
     const bool has_csf_hint = (parent_native_ctx != nullptr) || !opt_cfg.rdm4_csf_table.empty();
     const size_t slab_bytes = std::min<size_t>(
-        192ull * 1024 * 1024,
-        (has_csf_hint ? std::min<size_t>(ndet, 65536) : ndet) * (h + p) * sizeof(double));
+        has_csf_hint ? (64ull * 1024 * 1024) : (192ull * 1024 * 1024),
+        (has_csf_hint ? std::min<size_t>(ndet, 1024) : ndet) * (h + p) * sizeof(double));
     const size_t first_bytes = has_csf_hint ? 0 : (ndet * p * sizeof(double));
-    const size_t d4_worker_bytes = slab_bytes + first_bytes + 64ull * 1024 * 1024;
+    const size_t d4_worker_bytes = slab_bytes + first_bytes + (has_csf_hint ? (32ull * 1024 * 1024) : (64ull * 1024 * 1024));
     const size_t d4_budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
         opt_cfg, ::bagel::smith_opt::StateMemoryPhase::Direct4, d4_worker_bytes, 0);
-    const auto d4_sched = can_d4_par
-        ? ::bagel::thread_budget::choose_state_schedule(
-              nstates, ::bagel::thread_budget::total_threads(),
-              d4_worker_bytes, d4_budget_bytes,
-              opt_cfg.state_teams, opt_cfg.state_inner_threads)
-        : ::bagel::thread_budget::StateSchedule{1, ::bagel::thread_budget::total_threads()};
+    ::bagel::thread_budget::StateSchedule d4_sched;
+    if (can_d4_par) {
+      d4_sched = ::bagel::thread_budget::choose_state_schedule(
+          nstates, ::bagel::thread_budget::total_threads(),
+          d4_worker_bytes, d4_budget_bytes,
+          opt_cfg.state_teams, opt_cfg.state_inner_threads);
+    } else {
+      d4_sched.outer_teams = 1;
+      d4_sched.inner_threads = ::bagel::thread_budget::total_threads();
+    }
 
     if (d4_sched.outer_teams > 1) {
       using LowerTuple = std::tuple<shared_ptr<RDM<1>>, shared_ptr<RDM<2>>, shared_ptr<RDM<3>>, shared_ptr<RDM<4>>>;
@@ -2347,7 +2379,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
     timer.tick_print("Direct four-RDM contraction");
   }
 
-  if (!nocider && info_->nact()) {
+  if (!nocider && info_->nact() && !do_rdm_deriv_done) {
     do_rdm_deriv(1.0);
     timer.tick_print("CI derivative contraction");
   }

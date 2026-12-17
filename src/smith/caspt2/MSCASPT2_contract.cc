@@ -26,6 +26,7 @@
 #ifdef COMPILE_SMITH
 
 #include <src/smith/caspt2/MSCASPT2.h>
+#include <src/smith/caspt2/fast_density_deci.h>
 #include <src/smith/smith_opt_config.h>
 #include <src/ci/fci/ci_deriv_pairs.h>
 #include <src/ci/fci/csf_rdm4.h>
@@ -33,6 +34,7 @@
 #include <src/ci/fci/native_csf/csf_ci_kernel.h>
 #include <src/util/parallel/thread_budget.h>
 #include <algorithm>
+#include <cstdint>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -45,49 +47,6 @@
 using namespace std;
 using namespace bagel;
 using namespace bagel::SMITH;
-
-namespace bagel {
-namespace SMITH {
-namespace MSCASPT2 {
-namespace detail {
-
-struct FlatDeci3 {
-  double d0 = 0.0;
-  std::vector<double> d1;
-  std::vector<double> d2;
-  std::vector<double> d3;
-};
-
-struct FactoredSSSRDeci {
-  int nstates = 0;
-  size_t nact = 0;
-  int targetJ = 0;
-  int targetI = 0;
-  std::vector<double> c_nm; // [n * nstates + m]
-  std::vector<double> h_J;  // [m] = H(m, targetJ)
-  std::vector<double> h_I;  // [m] = H(m, targetI)
-  std::weak_ptr<const SMITH_Info<double>> info_key;
-  std::weak_ptr<const Tensor> v2_key;
-  std::weak_ptr<const Tensor> h1_key;
-  std::weak_ptr<const Tensor> f1_key;
-  std::vector<std::weak_ptr<const Tensor>> t2_keys;
-  // Diagonal-only Delta_m (flat RDM layout, BEFORE adding etensor1..4(m, m))
-  std::vector<double> delta_d0;
-  std::vector<std::vector<double>> delta_d1;
-  std::vector<std::vector<double>> delta_d2;
-  std::vector<std::vector<double>> delta_d3;
-  std::vector<std::vector<double>> delta_d4;
-  // Target-independent D3_k = deci3(T_k) in flat RDM layout
-  std::shared_ptr<const std::vector<FlatDeci3>> deci3_rdm;
-};
-
-std::shared_ptr<FactoredSSSRDeci> get_factored_sssr_deci(const MSCASPT2* self);
-
-} // namespace detail
-} // namespace MSCASPT2
-} // namespace SMITH
-} // namespace bagel
-
 
 namespace {
 
@@ -228,6 +187,46 @@ FlatDeci3 adjoint_flat_deci3(const FlatDeci3& src, const size_t nact) {
     }
   }
   return dst;
+}
+
+// L1-tiled linear combination of StateRdmCache singles D(s) = E_ij |C_s>:
+// out_first[idx] = sum_n coeffs[n] * cache.d_ptr(n)[idx] (zero table->first CSR work!).
+void combine_cached_first(
+    const csf_rdm4::StateRdmCache& cache, const int nstates,
+    const double* const coeffs, std::vector<double>& out_first) {
+  const size_t total = cache.rows * cache.p;
+  out_first.resize(total);
+  std::vector<int> nz_states;
+  nz_states.reserve(static_cast<size_t>(nstates));
+  for (int n = 0; n < nstates; ++n)
+    if (coeffs[n] != 0.0) nz_states.push_back(n);
+  if (nz_states.empty()) {
+    std::fill(out_first.begin(), out_first.end(), 0.0);
+    return;
+  }
+  constexpr size_t TILE = 256;
+  const size_t ntiles = (total + TILE - 1) / TILE;
+  const int nth = ::bagel::thread_budget::worker_threads();
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && total >= 16384)
+#endif
+  for (size_t t = 0; t < ntiles; ++t) {
+    const size_t i0 = t * TILE;
+    const size_t len = std::min<size_t>(TILE, total - i0);
+    double* const dst = out_first.data() + i0;
+    {
+      const int st0 = nz_states[0];
+      const double c0 = coeffs[st0];
+      const double* const s0 = cache.d_ptr(st0) + i0;
+      for (size_t i = 0; i < len; ++i) dst[i] = c0 * s0[i];
+    }
+    for (size_t k = 1; k < nz_states.size(); ++k) {
+      const int st = nz_states[k];
+      const double ck = coeffs[st];
+      const double* const sk = cache.d_ptr(st) + i0;
+      for (size_t i = 0; i < len; ++i) dst[i] += ck * sk[i];
+    }
+  }
 }
 
 struct PackedCIDensities {
@@ -608,9 +607,8 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
   const std::string& mode = opt_cfg.ci_derivative;
   const bool fold_fock = opt_cfg.ci_fock_fold && mode == "packed";
   const std::string csf_mode = native ? "1" : opt_cfg.ci_csf;
-  const bool need_fock_csr = fold_fock || (csf_mode != "0");
-  const FockFoldCSR fock_csr = need_fock_csr ? FockFoldCSR::build(*fockact_) : FockFoldCSR{};
-  // The same packed densities serve both backends and all row slabs of a bra.
+  const FockFoldCSR fock_csr = fold_fock ? FockFoldCSR::build(*fockact_) : FockFoldCSR();
+  // The same packed densities serve the determinant backend across all row slabs of a bra.
   auto make_weights = [&](int nst, bool fold, int& diag_state_out) {
     ensure_denci();
     std::unique_ptr<PackedCIDensities> weights(new PackedCIDensities(norb2, nstates));
@@ -626,6 +624,38 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
     diag_state_out = use_diag_only ? nst : -1;
     if (fold)
       fold_fock_correction(*weights, fock_csr, diag_state_out, norb2 + 1);
+    return weights;
+  };
+  auto make_canonical_weights = [&](int nst) {
+    ensure_denci();
+    const size_t n6 = norb2 * norb2 * norb2;
+    bool any_d4_nz = false;
+    bool offdiag_d4_zero = true;
+    std::vector<uint8_t> mst_d4_nz(static_cast<size_t>(nstates), 0);
+    for (int mst = 0; mst < nstates; ++mst) {
+      const double* const d4p = den4cirdm->at(nst, mst)->data();
+      for (size_t i = 0; i < n6; ++i) {
+        if (d4p[i] != 0.0) {
+          mst_d4_nz[static_cast<size_t>(mst)] = 1;
+          any_d4_nz = true;
+          if (mst != nst) offdiag_d4_zero = false;
+          break;
+        }
+      }
+    }
+    const int diag_state = (any_d4_nz && opt_cfg.ci_three_diagonal && info_->sssr() && offdiag_d4_zero) ? nst : -1;
+    std::unique_ptr<csf_ci::CanonicalWeights> weights(
+        new csf_ci::CanonicalWeights(nact, static_cast<size_t>(nstates), any_d4_nz, diag_state));
+    for (int mst = 0; mst < nstates; ++mst) {
+      csf_ci::pack_ci_density_canonical_hi_outer(
+          *weights, static_cast<size_t>(mst), *fockact_,
+          *den0cirdm->at(nst, mst),
+          den1cirdm->at(nst, mst)->data(),
+          den2cirdm->at(nst, mst)->data(),
+          den3cirdm->at(nst, mst)->data(),
+          mst_d4_nz[static_cast<size_t>(mst)] ? den4cirdm->at(nst, mst)->data() : nullptr,
+          1.0);
+    }
     return weights;
   };
   std::shared_ptr<Dvec> csf_check;
@@ -648,7 +678,10 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
         reason=e.what();
       }
     }
+    std::shared_ptr<const csf_rdm4::StateRdmCache> rdm_cache;
+    bool use_rdm_cache = false;
     std::vector<std::vector<double>> projected(nstates);
+    std::vector<const double*> c_ptrs(static_cast<size_t>(nstates), nullptr);
     double max_residual=0.0;
     size_t slab=0;
     if (table) {
@@ -662,13 +695,23 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
       else if (rows>ijmax/fixed || pairs>ijmax-rows*fixed)
         reason="CI row workspace limit";
       else slab=std::min({rows,nsize,(ijmax-rows*fixed)/pairs});
-      for (int s=0; s<nstates && reason.empty(); ++s) {
-        const double residual=table->project(ci->data(s)->data(),projected[s]);
-        if (!(residual<=1.0e-8)) {
-          reason="reference singlet projection";
-          std::fprintf(stdout,"CI CSF projection rejected: state=%d residual=%.12e\n",s,residual);
+      rdm_cache = csf_ci::StateRdmCacheRegistry::instance().lookup(ci, fockact_);
+      use_rdm_cache = reason.empty() && rdm_cache && rdm_cache->table == table &&
+          rdm_cache->rows == rows && rdm_cache->n == nact &&
+          rdm_cache->p == norb2 && rdm_cache->nstates == nstates;
+      if (use_rdm_cache && native) {
+        for (int s=0; s<nstates; ++s)
+          c_ptrs[static_cast<size_t>(s)] = rdm_cache->c_ptr(s);
+      } else {
+        for (int s=0; s<nstates && reason.empty(); ++s) {
+          const double residual=table->project(ci->data(s)->data(),projected[s]);
+          if (!(residual<=1.0e-8)) {
+            reason="reference singlet projection";
+            std::fprintf(stdout,"CI CSF projection rejected: state=%d residual=%.12e\n",s,residual);
+          }
+          max_residual=std::max(max_residual,residual);
+          c_ptrs[static_cast<size_t>(s)] = use_rdm_cache ? rdm_cache->c_ptr(s) : projected[s].data();
         }
-        max_residual=std::max(max_residual,residual);
       }
     }
     if (!reason.empty()) {
@@ -684,9 +727,10 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
       const size_t pairs = norb2 * (norb2 + 1) / 2;
 
       if (factored && factored->deci3_rdm && factored->nstates == nstates && factored->nact == nact) {
-        // Exact O(N^2) -> O(N) factored SS-SR CSF contraction:
-        //   sum[m] = factor * [ L(Delta_m + E_m)|C_m> + sum_n c_nm * v3[n] + L(D4_m)|C_tilde_m> ]
-        // with cross-target cached v3[n] = L(D3_n)|C_n> and rank-1 Force batching on all threads.
+        // Exact O(N^2) -> O(N) factored SS-SR CSF contraction with Wave 5C:
+        //   1. StateRdmCache reuse (zero project/first/second_fock CSR)
+        //   2. A2 exact 3-pair canonical normal-ordered hi-outer adjoint (~2.7-2.85x DGEMM cut)
+        //   3. Fused direct4 + CI_contr sharing hot E_hi slabs in Stage A
         constexpr size_t max_v3_cache_bytes = 64ull * 1024ull * 1024ull;
         const size_t v3_bytes = rows * static_cast<size_t>(nstates) * sizeof(double);
         const bool can_cache_v3 = (v3_bytes <= max_v3_cache_bytes);
@@ -694,8 +738,24 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
         if (can_cache_v3)
           v3_cached = V3CSFCache::instance().lookup(info_, v2_, h1_, f1_, t2all_, ci, table, nstates, nact, rows);
 
-        std::fprintf(stdout,"CI CSF gradient: det=%zu csf=%zu states=%d slab=%zu projection_max=%.12e check=%d factored=1 v3_cache=%s\n",
-                     ndet,rows,nstates,slab,max_residual,csf_mode=="check",v3_cached ? "hit" : (can_cache_v3 ? "miss" : "bypass"));
+        auto* fused_d4_ctx = factored->fused_direct4;
+        const bool do_fused_d4 = (fused_d4_ctx != nullptr &&
+            fused_d4_ctx->four_weights != nullptr &&
+            fused_d4_ctx->rdm2_diag != nullptr &&
+            fused_d4_ctx->rdm3_diag != nullptr &&
+            static_cast<int>(fused_d4_ctx->four_weights->size()) == nstates &&
+            static_cast<int>(fused_d4_ctx->rdm2_diag->size()) == nstates &&
+            static_cast<int>(fused_d4_ctx->rdm3_diag->size()) == nstates);
+        if (do_fused_d4) {
+          fused_d4_ctx->actions.resize(static_cast<size_t>(nstates));
+          for (int m = 0; m < nstates; ++m)
+            fused_d4_ctx->actions[static_cast<size_t>(m)] = make_shared<RDM<1>>(nact);
+        }
+
+        std::fprintf(stdout,"CI CSF gradient: det=%zu csf=%zu states=%d slab=%zu projection_max=%.12e check=%d factored=1 canonical=1 rdm_cache=%s fused_d4=%d v3_cache=%s\n",
+                     ndet,rows,nstates,slab,max_residual,csf_mode=="check",
+                     use_rdm_cache ? "hit" : "miss", do_fused_d4 ? 1 : 0,
+                     v3_cached ? "hit" : (can_cache_v3 ? "miss" : "bypass"));
 
         const bool is_force = (factored->targetJ == factored->targetI);
         const bool add_imag = info_->shift_imag() && info_->shift() != 0.0;
@@ -707,18 +767,26 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
 
         const size_t stage_a_panels = v3_cached ? 1 : 2;
         const size_t rhs_a = stage_a_panels * (norb2 + 1);
-        const size_t slab_a_est = std::min<size_t>(slab, 2048);
-        const size_t csf_wbytes = (rows * (rhs_a + 2 * norb2 + stage_a_panels)
-                                   + slab_a_est * pairs + 2 * pairs * rhs_a) * sizeof(double);
+        const size_t slab_a_est = std::min<size_t>(slab, 1024);
+        const size_t first_mult = use_rdm_cache ? 1 : 3;
+        const size_t csf_wbytes = (rows * (rhs_a + first_mult * norb2 + stage_a_panels)
+                                   + slab_a_est * pairs
+                                   + (stage_a_panels + (do_fused_d4 ? 2 : 0)) * (pairs * norb2 / 3)
+                                   + (do_fused_d4 ? n6 : 0)) * sizeof(double);
         const size_t csf_budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
             opt_cfg, ::bagel::smith_opt::StateMemoryPhase::CIContract, csf_wbytes, 0);
-        const auto csf_sched = can_csf_par
-            ? ::bagel::thread_budget::choose_state_schedule(
-                  nstates, ::bagel::thread_budget::total_threads(),
-                  csf_wbytes, csf_budget_bytes,
-                  opt_cfg.state_teams, opt_cfg.state_inner_threads)
-            : ::bagel::thread_budget::StateSchedule{1, ::bagel::thread_budget::total_threads()};
-        const size_t slab_a = std::min<size_t>(slab, csf_sched.outer_teams > 1 ? 2048 : 4096);
+        ::bagel::thread_budget::StateSchedule csf_sched;
+        if (can_csf_par) {
+          csf_sched = ::bagel::thread_budget::choose_state_schedule(
+              nstates, ::bagel::thread_budget::total_threads(),
+              csf_wbytes, csf_budget_bytes,
+              opt_cfg.state_teams, opt_cfg.state_inner_threads);
+        } else {
+          csf_sched.outer_teams = 1;
+          csf_sched.inner_threads = ::bagel::thread_budget::total_threads();
+        }
+        const size_t slab_a = std::min<size_t>(slab, csf_sched.outer_teams > 1 ? 1024 : 2048);
+        const size_t stage_a_bw = csf_ci::choose_canonical_bw(norb2, stage_a_panels + (do_fused_d4 ? 1 : 0));
 
         auto eval_stage_a_state = [&](const int m) {
           const double* d1p = factored->delta_d1[m].data();
@@ -753,51 +821,80 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
             }
           }
 
+          csf_ci::direct4::CanonicalRdm4Plan d4_plan;
+          csf_ci::FusedDirect4State f4s;
+          if (do_fused_d4) {
+            d4_plan = csf_ci::direct4::build_canonical_rdm4_plan(
+                fused_d4_ctx->four_weights->at(static_cast<size_t>(m))->data(), nact, stage_a_bw);
+            f4s.plan = &d4_plan;
+            f4s.out_p = fused_d4_ctx->actions[static_cast<size_t>(m)]->data();
+          }
+
+          const double* const pre_first = use_rdm_cache ? rdm_cache->d_ptr(m) : nullptr;
+          const double* const pre_sec = (use_rdm_cache && d4_nz) ? rdm_cache->f_ptr(m) : nullptr;
           double* const dst_m = sum.data() + static_cast<size_t>(m) * rows;
           if (!v3_cached) {
-            PackedCIDensities w(norb2, 2, /*alloc_three=*/d4_nz);
-            pack_ci_density_raw(w, 0, *fockact_, factored->delta_d0[m], d1p, d2p, d3p, d4_nz ? d4p : nullptr, nact, 1.0);
-            pack_ci_density_raw(w, 1, *fockact_, d3_all[m].d0, d3_all[m].d1.data(), d3_all[m].d2.data(), d3_all[m].d3.data(), nullptr, nact, 1.0);
-            if (d4_nz)
-              fold_fock_correction(w, fock_csr, /*diag_state=*/0, norb2 + 1);
+            csf_ci::CanonicalWeights w(nact, 2, /*alloc_three=*/d4_nz, d4_nz ? 0 : -1, stage_a_bw);
+            csf_ci::pack_ci_density_canonical_hi_outer(
+                w, 0, *fockact_, factored->delta_d0[m], d1p, d2p, d3p, d4_nz ? d4p : nullptr, 1.0);
+            csf_ci::pack_ci_density_canonical_hi_outer(
+                w, 1, *fockact_, d3_all[m].d0, d3_all[m].d1.data(), d3_all[m].d2.data(), d3_all[m].d3.data(), nullptr, 1.0);
             std::vector<double> out2(rows * 2, 0.0);
-            csf_ci::contract(*table, projected[m], *fockact_, w, slab_a, 1.0, out2.data(), gemm, d4_nz ? 0 : -1, d4_nz);
+            csf_ci::contract_canonical(
+                *table, c_ptrs[static_cast<size_t>(m)], *fockact_, w, slab_a, 1.0, out2.data(), gemm,
+                pre_first, pre_sec, do_fused_d4 ? &f4s : nullptr);
             double* const v3_m = v3_built->data() + static_cast<size_t>(m) * rows;
             for (size_t r = 0; r < rows; ++r) {
               dst_m[r] += factor * out2[r];
               v3_m[r] = out2[rows + r];
             }
           } else {
-            PackedCIDensities w(norb2, 1, /*alloc_three=*/d4_nz);
-            pack_ci_density_raw(w, 0, *fockact_, factored->delta_d0[m], d1p, d2p, d3p, d4_nz ? d4p : nullptr, nact, 1.0);
-            if (d4_nz)
-              fold_fock_correction(w, fock_csr, /*diag_state=*/0, norb2 + 1);
-            csf_ci::contract(*table, projected[m], *fockact_, w, slab_a, factor, dst_m, gemm, d4_nz ? 0 : -1, d4_nz);
+            csf_ci::CanonicalWeights w(nact, 1, /*alloc_three=*/d4_nz, d4_nz ? 0 : -1, stage_a_bw);
+            csf_ci::pack_ci_density_canonical_hi_outer(
+                w, 0, *fockact_, factored->delta_d0[m], d1p, d2p, d3p, d4_nz ? d4p : nullptr, 1.0);
+            csf_ci::contract_canonical(
+                *table, c_ptrs[static_cast<size_t>(m)], *fockact_, w, slab_a, factor, dst_m, gemm,
+                pre_first, pre_sec, do_fused_d4 ? &f4s : nullptr);
+          }
+
+          if (do_fused_d4) {
+            csf_ci::direct4::subtract_rdm4_normal_order(
+                d4_plan.w_tilde.data(),
+                fused_d4_ctx->rdm2_diag->at(static_cast<size_t>(m))->data(),
+                fused_d4_ctx->rdm3_diag->at(static_cast<size_t>(m))->data(),
+                static_cast<int>(nact),
+                fused_d4_ctx->actions[static_cast<size_t>(m)]->data());
           }
 
           // For off-diagonal NACME (targetJ != targetI), run Term 3 L(D4_m)|C_tilde_m>
-          // right inside the same state-parallel worker (has_three=false, 1 panel).
+          // right inside the same state-parallel worker (has_three=false, 1 panel, canonical hi-outer).
           if (!is_force) {
+            std::vector<double> coeffs_m(static_cast<size_t>(nstates), 0.0);
             bool any_c = false;
             for (int n = 0; n < nstates; ++n) {
-              if (factored->c_nm[static_cast<size_t>(n) * nstates + m] != 0.0) {
-                any_c = true;
-                break;
-              }
+              const double c = factored->c_nm[static_cast<size_t>(n) * nstates + m];
+              coeffs_m[static_cast<size_t>(n)] = c;
+              if (c != 0.0) any_c = true;
             }
             if (any_c) {
               std::vector<double> c_tilde(rows, 0.0);
               for (int n = 0; n < nstates; ++n) {
-                const double c = factored->c_nm[static_cast<size_t>(n) * nstates + m];
+                const double c = coeffs_m[static_cast<size_t>(n)];
                 if (c == 0.0) continue;
-                const double* const pn = projected[n].data();
+                const double* const pn = c_ptrs[static_cast<size_t>(n)];
                 for (size_t r = 0; r < rows; ++r)
                   c_tilde[r] += c * pn[r];
               }
+              std::vector<double> first_tilde;
+              if (use_rdm_cache)
+                combine_cached_first(*rdm_cache, nstates, coeffs_m.data(), first_tilde);
               const FlatDeci3 d4_m = adjoint_flat_deci3(d3_all[m], nact);
-              PackedCIDensities w_d4(norb2, 1, /*alloc_three=*/false);
-              pack_ci_density_raw(w_d4, 0, *fockact_, d4_m.d0, d4_m.d1.data(), d4_m.d2.data(), d4_m.d3.data(), nullptr, nact, 1.0);
-              csf_ci::contract(*table, c_tilde, *fockact_, w_d4, slab_a, factor, dst_m, gemm, -1, /*has_three=*/false);
+              csf_ci::CanonicalWeights w_d4(nact, 1, /*alloc_three=*/false);
+              csf_ci::pack_ci_density_canonical_hi_outer(
+                  w_d4, 0, *fockact_, d4_m.d0, d4_m.d1.data(), d4_m.d2.data(), d4_m.d3.data(), nullptr, 1.0);
+              csf_ci::contract_canonical(
+                  *table, c_tilde.data(), *fockact_, w_d4, slab_a, factor, dst_m, gemm,
+                  use_rdm_cache ? first_tilde.data() : nullptr, nullptr, nullptr);
             }
           }
         };
@@ -822,6 +919,14 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
         } else {
           for (int m = 0; m < nstates; ++m)
             eval_stage_a_state(m);
+        }
+
+        if (do_fused_d4) {
+          fused_d4_ctx->executed = true;
+          if (native) {
+            for (int m = 0; m < nstates; ++m)
+              std::printf("NATIVE_CSF_RDM4_VJP state=%d rows=%zu\n", m, rows);
+          }
         }
 
         if (!v3_cached && can_cache_v3)
@@ -856,12 +961,15 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
             for (int n = 0; n < nstates; ++n) {
               const double hn = factored->h_I[n];
               if (hn == 0.0) continue;
-              const double* const pn = projected[n].data();
+              const double* const pn = c_ptrs[static_cast<size_t>(n)];
               for (size_t r = 0; r < rows; ++r)
                 c_I[r] += hn * pn[r];
             }
+            std::vector<double> first_I;
+            if (use_rdm_cache)
+              combine_cached_first(*rdm_cache, nstates, factored->h_I.data(), first_I);
             const size_t n_active = active_m.size();
-            PackedCIDensities w_d4(norb2, n_active, /*alloc_three=*/false);
+            csf_ci::CanonicalWeights w_d4(nact, n_active, /*alloc_three=*/false);
             const int nth_pack = ::bagel::thread_budget::worker_threads();
             ::bagel::thread_budget::ParallelExceptionSlot exc_pack;
 #ifdef _OPENMP
@@ -872,17 +980,22 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
               exc_pack.run([&]() {
                 const int m = active_m[idx];
                 const FlatDeci3 d4_m = adjoint_flat_deci3(d3_all[m], nact);
-                pack_ci_density_raw(w_d4, static_cast<int>(idx), *fockact_, d4_m.d0,
-                                    d4_m.d1.data(), d4_m.d2.data(), d4_m.d3.data(), nullptr, nact, factored->h_I[m]);
+                csf_ci::pack_ci_density_canonical_hi_outer(
+                    w_d4, idx, *fockact_, d4_m.d0,
+                    d4_m.d1.data(), d4_m.d2.data(), d4_m.d3.data(), nullptr, factored->h_I[m]);
               });
             }
             exc_pack.rethrow_if_any();
-            const size_t slab_b = std::min<size_t>(slab, 4096);
+            const size_t slab_b = std::min<size_t>(slab, 2048);
             if (n_active == static_cast<size_t>(nstates)) {
-              csf_ci::contract(*table, c_I, *fockact_, w_d4, slab_b, factor, sum.data(), gemm, -1, /*has_three=*/false);
+              csf_ci::contract_canonical(
+                  *table, c_I.data(), *fockact_, w_d4, slab_b, factor, sum.data(), gemm,
+                  use_rdm_cache ? first_I.data() : nullptr, nullptr, nullptr);
             } else {
               std::vector<double> tmp(rows * n_active, 0.0);
-              csf_ci::contract(*table, c_I, *fockact_, w_d4, slab_b, factor, tmp.data(), gemm, -1, /*has_three=*/false);
+              csf_ci::contract_canonical(
+                  *table, c_I.data(), *fockact_, w_d4, slab_b, factor, tmp.data(), gemm,
+                  use_rdm_cache ? first_I.data() : nullptr, nullptr, nullptr);
               for (size_t idx = 0; idx < n_active; ++idx) {
                 double* const dst = sum.data() + static_cast<size_t>(active_m[idx]) * rows;
                 const double* const src = tmp.data() + idx * rows;
@@ -893,21 +1006,25 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
           }
         }
       } else {
-        std::fprintf(stdout,"CI CSF gradient: det=%zu csf=%zu states=%d slab=%zu projection_max=%.12e check=%d\n",
-                     ndet,rows,nstates,slab,max_residual,csf_mode=="check");
+        std::fprintf(stdout,"CI CSF gradient: det=%zu csf=%zu states=%d slab=%zu projection_max=%.12e check=%d canonical=1 rdm_cache=%s\n",
+                     ndet,rows,nstates,slab,max_residual,csf_mode=="check",use_rdm_cache ? "hit" : "miss");
         const size_t rhs = static_cast<size_t>(nstates) * (norb2 + 1);
-        const size_t slab_par = std::min<size_t>(slab, 4096);
-        const size_t csf_wbytes = (rows * (rhs + 2 * norb2 + static_cast<size_t>(nstates))
-                                   + slab_par * pairs + 2 * pairs * rhs) * sizeof(double);
+        const size_t slab_par = std::min<size_t>(slab, 2048);
+        const size_t csf_wbytes = (rows * (rhs + (use_rdm_cache ? 1 : 3) * norb2 + static_cast<size_t>(nstates))
+                                   + slab_par * pairs + 2 * (pairs * norb2 / 3) * static_cast<size_t>(nstates)) * sizeof(double);
         const size_t csf_extra_reserved = static_cast<size_t>(nstates) * rows * static_cast<size_t>(nstates) * sizeof(double);
         const size_t csf_budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
             opt_cfg, ::bagel::smith_opt::StateMemoryPhase::CIContract, csf_wbytes, csf_extra_reserved);
-        const auto csf_sched = can_csf_par
-            ? ::bagel::thread_budget::choose_state_schedule(
-                  nstates, ::bagel::thread_budget::total_threads(),
-                  csf_wbytes, csf_budget_bytes,
-                  opt_cfg.state_teams, opt_cfg.state_inner_threads)
-            : ::bagel::thread_budget::StateSchedule{1, ::bagel::thread_budget::total_threads()};
+        ::bagel::thread_budget::StateSchedule csf_sched;
+        if (can_csf_par) {
+          csf_sched = ::bagel::thread_budget::choose_state_schedule(
+              nstates, ::bagel::thread_budget::total_threads(),
+              csf_wbytes, csf_budget_bytes,
+              opt_cfg.state_teams, opt_cfg.state_inner_threads);
+        } else {
+          csf_sched.outer_teams = 1;
+          csf_sched.inner_threads = ::bagel::thread_budget::total_threads();
+        }
         if (csf_sched.outer_teams > 1) {
           ensure_denci();
           std::vector<std::vector<double>> loc_sums(nstates);
@@ -924,10 +1041,14 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
             for (int s = 0; s < nstates; ++s) {
               if (exc.has_exception()) continue;
               exc.run([&]() {
-                int diag_state = -1;
-                auto weights = make_weights(s, true, diag_state);
+                auto weights = make_canonical_weights(s);
                 loc_sums[s].assign(rows * nstates, 0.0);
-                csf_ci::contract(*table, projected[s], *fockact_, *weights, slab_par, factor, loc_sums[s].data(), gemm, diag_state);
+                csf_ci::contract_canonical(
+                    *table, c_ptrs[static_cast<size_t>(s)], *fockact_, *weights, slab_par, factor,
+                    loc_sums[s].data(), gemm,
+                    use_rdm_cache ? rdm_cache->d_ptr(s) : nullptr,
+                    use_rdm_cache ? rdm_cache->f_ptr(s) : nullptr,
+                    nullptr);
               });
             }
           }
@@ -944,9 +1065,13 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
           }
         } else {
           for (int s=0; s<nstates; ++s) {
-            int diag_state = -1;
-            auto weights=make_weights(s, true, diag_state);
-            csf_ci::contract(*table,projected[s],*fockact_,*weights,slab,factor,sum.data(),gemm,diag_state);
+            auto weights = make_canonical_weights(s);
+            csf_ci::contract_canonical(
+                *table, c_ptrs[static_cast<size_t>(s)], *fockact_, *weights, slab_par, factor,
+                sum.data(), gemm,
+                use_rdm_cache ? rdm_cache->d_ptr(s) : nullptr,
+                use_rdm_cache ? rdm_cache->f_ptr(s) : nullptr,
+                nullptr);
           }
         }
       }
