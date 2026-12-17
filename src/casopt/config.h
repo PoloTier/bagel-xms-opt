@@ -131,7 +131,9 @@ inline CasOptConfig parse_config(const std::shared_ptr<const PTree>& method_idat
   cfg.ci_krylov_maxiter = std::max(4, sub->get<int>("ci_krylov_maxiter", 16));
   cfg.ci_krylov_recycle = std::max(0, sub->get<int>("ci_krylov_recycle", 48));
   cfg.exact_final = sub->get<bool>("exact_final", true);
-  cfg.adaptive_fci_thresh = sub->get<bool>("adaptive_fci_thresh", true);
+  // Default false: empirically on SA8 Oxazole early inexact FCI perturbs O(r) RDM/natural-orbital
+  // gradients (+3.0s slower CASSCF & dE_pt2=3.5e-9); kept as opt-in JSON knob with tight 1e-6 cap.
+  cfg.adaptive_fci_thresh = sub->get<bool>("adaptive_fci_thresh", false);
 
   cfg.thc_rank = std::max(1, sub->get<int>("thc_rank", 5));
   cfg.thc_fit_rcond = sub->get<double>("thc_fit_rcond", 1.0e-10);

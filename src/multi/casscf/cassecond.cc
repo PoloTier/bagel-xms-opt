@@ -254,9 +254,10 @@ void CASSecond::compute() {
       if (iter) fci_->update(coeff_);
       const double tx1 = casopt::now_sec();
       if (do_prof) casopt_prof.fci_transform += tx1 - tx0;
-      // Adaptive early-macro FCI tolerance & endgame FCI tightening:
-      //   - On early macros (prev_grad_rms > 20 * thresh_ && !basin_locked): solve FCI to
-      //     max(base_fci_thresh, min(1e-4, 1e-2 * prev_grad_rms)) to eliminate early over-solving.
+      // Adaptive early-macro FCI tolerance (opt-in) & endgame FCI tightening:
+      //   - When adaptive_fci_thresh is explicitly enabled on early macros
+      //     (prev_grad_rms > 20 * thresh_ && !basin_locked): solve FCI to
+      //     max(base_fci_thresh, min(1e-6, 1e-3 * prev_grad_rms)).
       //   - Strictly restore exact base_fci_thresh once basin_locked or prev_grad_rms <= 20 * thresh_,
       //     and tighten further near convergence / during coupled-Schur steps.
       double eff_fci_thresh = base_fci_thresh;
@@ -266,7 +267,7 @@ void CASSecond::compute() {
         } else if (casopt_cfg.adaptive_fci_thresh && !basin_locked &&
                    prev_grad_rms > 20.0 * thresh_ && !want_relaxed_ah &&
                    !want_sosci_lbfgs && !bfgs_active) {
-          eff_fci_thresh = max(base_fci_thresh, min(1.0e-4, 1.0e-2 * prev_grad_rms));
+          eff_fci_thresh = max(base_fci_thresh, min(1.0e-6, 1.0e-3 * prev_grad_rms));
         }
       }
       fci_exact_this_iter = (eff_fci_thresh <= base_fci_thresh);
