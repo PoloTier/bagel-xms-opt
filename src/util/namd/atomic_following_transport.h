@@ -145,7 +145,9 @@ struct NamdConfig {
   std::string z_predictor = "transport_two_step";         // "off" | "transport_one_step" | "transport_two_step"
   bool bfgs_warmstart = true;
   std::string residual_gate = "strict_fp64";   // "strict_fp64"
+  double residual_accept_ratio = 0.85;         // require ||r_warm|| < ratio * ||rhs|| before committing warm-start
   double flop_guard_ratio = 1.5;               // max (F_rot / F_iter_est) for physical amplitude sector selection
+  double min_pt2_iter_gf = 0.15;               // universal roofline latency floor: skip PT2 transport if 1 iter < floor GF
   double denom_reg_min = 1.0e-3;               // near-intruder denominator regularization (guess only!)
   size_t max_amplitude_history_mb = 2048;      // cap on persistent worker-owned physical amplitude history
   bool enforce_live_bytes_zero = true;         // assert rma_scratch::live_bytes() == 0 at step boundaries
@@ -223,9 +225,17 @@ inline NamdConfig parse_namd_config(const std::shared_ptr<const PTree>& node, co
   if (cfg.residual_gate != "strict_fp64")
     throw std::invalid_argument("namd.residual_gate must be \"strict_fp64\"");
 
+  cfg.residual_accept_ratio = sub->get<double>("residual_accept_ratio", 0.85);
+  if (!std::isfinite(cfg.residual_accept_ratio) || cfg.residual_accept_ratio <= 0.0 || cfg.residual_accept_ratio > 1.0)
+    throw std::invalid_argument("namd.residual_accept_ratio must be in (0, 1]");
+
   cfg.flop_guard_ratio = sub->get<double>("flop_guard_ratio", 1.5);
   if (!std::isfinite(cfg.flop_guard_ratio) || cfg.flop_guard_ratio < 0.0)
     throw std::invalid_argument("namd.flop_guard_ratio must be non-negative");
+
+  cfg.min_pt2_iter_gf = sub->get<double>("min_pt2_iter_gf", 0.15);
+  if (!std::isfinite(cfg.min_pt2_iter_gf) || cfg.min_pt2_iter_gf < 0.0)
+    throw std::invalid_argument("namd.min_pt2_iter_gf must be non-negative");
 
   cfg.denom_reg_min = sub->get<double>("denom_reg_min", 1.0e-3);
   cfg.max_amplitude_history_mb = sub->get<size_t>("max_amplitude_history_mb", 2048);
@@ -994,11 +1004,12 @@ inline AmplitudeFlopDecision decide_amplitude_transport_tier(const int nclo,
                                                              const int nact,
                                                              const int nvirt,
                                                              const bool schur_mode,
-                                                             const double flop_guard_ratio) {
+                                                             const double flop_guard_ratio,
+                                                             const double min_pt2_iter_gf = 0.15) {
   AmplitudeFlopDecision d;
-  const double c = static_cast<double>(std::max(0, nclo));
-  const double a = static_cast<double>(std::max(0, nact));
-  const double v = static_cast<double>(std::max(0, nvirt));
+  const double c = static_cast<double>(std::max<int>(0, nclo));
+  const double a = static_cast<double>(std::max<int>(0, nact));
+  const double v = static_cast<double>(std::max<int>(0, nvirt));
   auto mode4_flops = [](double n0, double n1, double n2, double n3) -> double {
     return 2.0 * (n0 * n1 * n2 * n3) * (n0 + n1 + n2 + n3);
   };
@@ -1030,13 +1041,14 @@ inline AmplitudeFlopDecision decide_amplitude_transport_tier(const int nclo,
   d.f_rot_no_v2_gf = f_no_v2 * 1.0e-9;
   d.f_iter_est_gf = std::max<double>(1.0e-4, f_iter * 1.0e-9);
   // Conservative 4 saved solver iterations x 2x dense BLAS-3 DGEMM vs sparse/tiled residual efficiency:
-  //   Oxazole (7,10,120): full=1.73 GF <= 9.38 GF -> FullPhysical (CompactNoAibj in Schur)
+  //   Fulvene (15,6,70):       iter=0.062 GF < 0.15 GF floor -> ColdFallback (skips wasteful make_normq setup)
+  //   Oxazole (7,10,120):      full=1.73 GF <= 9.38 GF -> FullPhysical (CompactNoAibj in Schur)
   //   Stilbene DZ (29,10,199): full=45.3 GF > 35.5 GF -> CompactNoAibj (14.9 GF)
   //   Stilbene TZ (35,10,480): full=799 GF, noA=218 GF > 184 GF -> CompactNoV2 (10.7 GF)
   //   TPE aug-dz (60,8,686):   full=5830 GF, noA=775 GF > 348 GF -> CompactNoV2 (40.8 GF)
   d.f_budget_gf = flop_guard_ratio * 8.0 * d.f_iter_est_gf;
 
-  if (flop_guard_ratio <= 0.0) {
+  if (flop_guard_ratio <= 0.0 || d.f_iter_est_gf < min_pt2_iter_gf) {
     d.tier = AmplitudeTransportTier::ColdFallback;
   } else if (!schur_mode && d.f_rot_full_gf <= d.f_budget_gf) {
     d.tier = AmplitudeTransportTier::FullPhysical;
@@ -1144,6 +1156,7 @@ inline void rotate_4mode_tensor_blas3(const double* src,
     out_p = (out_p == dst) ? scratch.data() : dst;
   };
 
+  const int nth = ::bagel::thread_budget::worker_threads();
   if (do0) {
     const int cols = n1 * n2 * n3;
     dgemm_("T", "N", n0, cols, n0, 1.0, U0.data(), n0, cur_in, n0, 0.0, cur_out, n0);
@@ -1152,22 +1165,58 @@ inline void rotate_4mode_tensor_blas3(const double* src,
   if (do1) {
     const int nslices = n2 * n3;
     const size_t stride = static_cast<size_t>(n0) * static_cast<size_t>(n1);
-    for (int s = 0; s < nslices; ++s) {
-      dgemm_("N", "N", n0, n1, n1, 1.0,
-             cur_in + static_cast<size_t>(s) * stride, n0,
-             U1.data(), n1,
-             0.0, cur_out + static_cast<size_t>(s) * stride, n0);
+    if (nth > 1 && nslices >= 4 && total >= 4096) {
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(nth)
+#endif
+      {
+        ::bagel::thread_budget::ScopedMklLocalThreads mkl1(1);
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int s = 0; s < nslices; ++s) {
+          dgemm_("N", "N", n0, n1, n1, 1.0,
+                 cur_in + static_cast<size_t>(s) * stride, n0,
+                 U1.data(), n1,
+                 0.0, cur_out + static_cast<size_t>(s) * stride, n0);
+        }
+      }
+    } else {
+      for (int s = 0; s < nslices; ++s) {
+        dgemm_("N", "N", n0, n1, n1, 1.0,
+               cur_in + static_cast<size_t>(s) * stride, n0,
+               U1.data(), n1,
+               0.0, cur_out + static_cast<size_t>(s) * stride, n0);
+      }
     }
     flip(cur_in, cur_out);
   }
   if (do2) {
     const int rows = n0 * n1;
     const size_t stride = static_cast<size_t>(rows) * static_cast<size_t>(n2);
-    for (int s = 0; s < n3; ++s) {
-      dgemm_("N", "N", rows, n2, n2, 1.0,
-             cur_in + static_cast<size_t>(s) * stride, rows,
-             U2.data(), n2,
-             0.0, cur_out + static_cast<size_t>(s) * stride, rows);
+    if (nth > 1 && n3 >= 4 && total >= 4096) {
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(nth)
+#endif
+      {
+        ::bagel::thread_budget::ScopedMklLocalThreads mkl1(1);
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int s = 0; s < n3; ++s) {
+          dgemm_("N", "N", rows, n2, n2, 1.0,
+                 cur_in + static_cast<size_t>(s) * stride, rows,
+                 U2.data(), n2,
+                 0.0, cur_out + static_cast<size_t>(s) * stride, rows);
+        }
+      }
+    } else {
+      for (int s = 0; s < n3; ++s) {
+        dgemm_("N", "N", rows, n2, n2, 1.0,
+               cur_in + static_cast<size_t>(s) * stride, rows,
+               U2.data(), n2,
+               0.0, cur_out + static_cast<size_t>(s) * stride, rows);
+      }
     }
     flip(cur_in, cur_out);
   }
@@ -1498,8 +1547,21 @@ struct CachedPt2EpochAlignment {
   int nstate = -1;
   std::shared_ptr<Matrix> Q_curr;
   std::vector<BlockProcrustesAlignment> block_aln;  // per history frame (0 = newest prev)
+  std::vector<Matrix> O_xms_cache;                  // cached XMS state overlap (reused PT2_E -> PT2_Lam -> Z!)
   std::vector<SignedPermutationMatch> xms_match;    // per history frame (XMS state tracking)
   std::vector<SignedPermutationMatch> ms_match;     // per history frame (MS-PT2 eigenstate tracking for NACME phase)
+};
+
+// Cached per-step reference CI alignment for multi-target Z-CASSCF (Force + NACME(s) in same step)
+struct CachedZRefAlignment {
+  const Geometry* geom_ptr = nullptr;
+  const Matrix* coeff_ptr = nullptr;
+  const Dvec* civector_ptr = nullptr;
+  std::shared_ptr<Matrix> Q_curr;
+  std::vector<BlockProcrustesAlignment> block_aln;
+  std::vector<Matrix> Wst;
+  std::vector<SignedPermutationMatch> cas_match;
+  std::vector<bool> ci_valid;
 };
 
 namespace detail {
@@ -1532,6 +1594,7 @@ class WarmStartContext {
     TargetKey current_target_{"force", 0, 0};
     StepTelemetry last_telemetry_;
     CachedPt2EpochAlignment pt2_epoch_cache_;
+    CachedZRefAlignment z_ref_cache_;
     const Geometry* metric_cache_geom_ = nullptr;
     SameGeomMetric metric_cache_;
 
@@ -1631,6 +1694,7 @@ class WarmStartContext {
       pending_.time_fs = current_time_fs_;
       has_pending_ = true;
       pt2_epoch_cache_ = CachedPt2EpochAlignment{};
+      z_ref_cache_ = CachedZRefAlignment{};
       metric_cache_geom_ = nullptr;
       metric_cache_ = SameGeomMetric{};
       last_telemetry_ = StepTelemetry{};
@@ -1652,6 +1716,7 @@ class WarmStartContext {
       pending_ = StepSnapshot{};
       has_pending_ = false;
       pt2_epoch_cache_ = CachedPt2EpochAlignment{};
+      z_ref_cache_ = CachedZRefAlignment{};
       metric_cache_geom_ = nullptr;
       metric_cache_ = SameGeomMetric{};
     }
@@ -1662,6 +1727,7 @@ class WarmStartContext {
       pending_ = StepSnapshot{};
       has_pending_ = false;
       pt2_epoch_cache_ = CachedPt2EpochAlignment{};
+      z_ref_cache_ = CachedZRefAlignment{};
       metric_cache_geom_ = nullptr;
       metric_cache_ = SameGeomMetric{};
     }
@@ -2047,7 +2113,8 @@ class WarmStartContext {
       ScopedForbidCrossGeometryOverlap forbid_guard;
 
       const int nclo = nclosed - ncore;
-      const auto fdec = decide_amplitude_transport_tier(nclo, nact, nvirt, schur_mode, cfg_.flop_guard_ratio);
+      const auto fdec = decide_amplitude_transport_tier(
+          nclo, nact, nvirt, schur_mode, cfg_.flop_guard_ratio, cfg_.min_pt2_iter_gf);
       if (fdec.tier == AmplitudeTransportTier::ColdFallback) return false;
 
       const auto tier_name = [&](AmplitudeTransportTier t) -> std::string {
@@ -2072,16 +2139,16 @@ class WarmStartContext {
         if (history_.empty()) return false;
         const BasisSignature sig_curr = BasisSignature::from_geometry(*geom);
 
-        const bool cache_hit = (pt2_epoch_cache_.geom_ptr == geom.get() &&
-                                pt2_epoch_cache_.coeff_ptr == pt2_coeff.get() &&
-                                pt2_epoch_cache_.heff_ptr == heff_rot.get() &&
-                                pt2_epoch_cache_.ncore == ncore &&
-                                pt2_epoch_cache_.nclosed == nclosed &&
-                                pt2_epoch_cache_.nact == nact &&
-                                pt2_epoch_cache_.nvirt == nvirt &&
-                                pt2_epoch_cache_.nstate == nstate &&
-                                pt2_epoch_cache_.Q_curr != nullptr);
-        if (!cache_hit) {
+        const bool base_hit = (pt2_epoch_cache_.geom_ptr == geom.get() &&
+                               pt2_epoch_cache_.coeff_ptr == pt2_coeff.get() &&
+                               pt2_epoch_cache_.ncore == ncore &&
+                               pt2_epoch_cache_.nclosed == nclosed &&
+                               pt2_epoch_cache_.nact == nact &&
+                               pt2_epoch_cache_.nvirt == nvirt &&
+                               pt2_epoch_cache_.nstate == nstate &&
+                               pt2_epoch_cache_.Q_curr != nullptr);
+        const bool full_hit = base_hit && (pt2_epoch_cache_.heff_ptr == heff_rot.get());
+        if (!base_hit) {
           const auto metric = get_or_build_metric_locked(*geom);
           const int nbas = static_cast<int>(pt2_coeff->ndim());
           const int nmo = static_cast<int>(pt2_coeff->mdim());
@@ -2105,6 +2172,7 @@ class WarmStartContext {
           for (int hidx = 0; hidx < max_h; ++hidx) {
             const auto& h = history_[static_cast<size_t>(hidx)];
             BlockProcrustesAlignment aln;
+            Matrix O_xms;
             SignedPermutationMatch xm;
             SignedPermutationMatch mm;
             if (h.basis_sig.compatible_with(sig_curr) && h.Q_pt2 &&
@@ -2116,9 +2184,8 @@ class WarmStartContext {
                   h.xms_ciwfn->det()->size() == xms_ciwfn->det()->size()) {
                 auto old_xms_rot = h.xms_ciwfn->civectors()->copy();
                 if (native_csf::rotate_dvec_active(*old_xms_rot, aln.U_act)) {
-                  const Matrix O_xms = compute_dvec_state_overlap(*old_xms_rot, *xms_ciwfn->civectors());
+                  O_xms = compute_dvec_state_overlap(*old_xms_rot, *xms_ciwfn->civectors());
                   xm = match_signed_permutation(O_xms, cfg_.xms_perm_thresh);
-                  // Also compute MS-PT2 eigenstate overlap O_ms = Heff_old^T * O_xms * Heff_curr
                   if (h.heff_rot && heff_rot &&
                       static_cast<int>(h.heff_rot->ndim()) == nstate &&
                       static_cast<int>(h.heff_rot->mdim()) == nstate &&
@@ -2136,8 +2203,32 @@ class WarmStartContext {
               }
             }
             pt2_epoch_cache_.block_aln.push_back(std::move(aln));
+            pt2_epoch_cache_.O_xms_cache.push_back(std::move(O_xms));
             pt2_epoch_cache_.xms_match.push_back(std::move(xm));
             pt2_epoch_cache_.ms_match.push_back(std::move(mm));
+          }
+        } else if (!full_hit) {
+          // Reuse Q_curr, block_aln, xms_match, and O_xms_cache from PT2_E -> ONLY refresh O_ms with new Heff!
+          pt2_epoch_cache_.heff_ptr = heff_rot.get();
+          const size_t nh = pt2_epoch_cache_.O_xms_cache.size();
+          pt2_epoch_cache_.ms_match.assign(nh, SignedPermutationMatch());
+          if (heff_rot && static_cast<int>(heff_rot->ndim()) == nstate &&
+              static_cast<int>(heff_rot->mdim()) == nstate) {
+            for (size_t hidx = 0; hidx < nh && hidx < history_.size(); ++hidx) {
+              const auto& h = history_[hidx];
+              const auto& O_xms = pt2_epoch_cache_.O_xms_cache[hidx];
+              if (static_cast<int>(O_xms.ndim()) == nstate && static_cast<int>(O_xms.mdim()) == nstate &&
+                  h.heff_rot && static_cast<int>(h.heff_rot->ndim()) == nstate &&
+                  static_cast<int>(h.heff_rot->mdim()) == nstate) {
+                Matrix tmp_ms(nstate, nstate, true);
+                dgemm_("T", "N", nstate, nstate, nstate, 1.0,
+                       h.heff_rot->data(), nstate, O_xms.data(), nstate, 0.0, tmp_ms.data(), nstate);
+                Matrix O_ms(nstate, nstate, true);
+                dgemm_("N", "N", nstate, nstate, nstate, 1.0,
+                       tmp_ms.data(), nstate, heff_rot->data(), nstate, 0.0, O_ms.data(), nstate);
+                pt2_epoch_cache_.ms_match[hidx] = match_signed_permutation(O_ms, cfg_.xms_perm_thresh);
+              }
+            }
           }
         }
         alns = pt2_epoch_cache_.block_aln;
@@ -2314,12 +2405,6 @@ class WarmStartContext {
       ScopedForbidCrossGeometryOverlap forbid_guard;
 
       const BasisSignature sig_curr = BasisSignature::from_geometry(*geom);
-      const auto metric = get_or_build_metric(*geom);
-      const int nbas = static_cast<int>(coeff->ndim());
-      const int nmo = static_cast<int>(coeff->mdim());
-      Matrix Q_curr(nbas, nmo, true);
-      dgemm_("N", "N", nbas, nmo, nbas, 1.0, metric.S_half->data(), nbas,
-             coeff->data(), nbas, 0.0, Q_curr.data(), nbas);
 
       std::vector<std::shared_ptr<const Matrix>> q_hist;
       std::vector<std::shared_ptr<const CIWfn>> ci_hist;
@@ -2329,6 +2414,11 @@ class WarmStartContext {
       std::vector<int> ncore_hist;
       std::shared_ptr<const CIWfn> curr_xms_ci;
       std::shared_ptr<const Matrix> curr_heff;
+      std::vector<BlockProcrustesAlignment> cached_pt2_aln;
+      std::vector<SignedPermutationMatch> cached_ms_match;
+      std::shared_ptr<Matrix> cached_Q_curr;
+      bool z_ref_hit = false;
+      CachedZRefAlignment z_ref_local;
       TargetKey tgt;
       {
         std::lock_guard<std::mutex> lk(mu_);
@@ -2336,6 +2426,19 @@ class WarmStartContext {
         if (has_pending_) {
           curr_xms_ci = pending_.xms_ciwfn;
           curr_heff = pending_.heff_rot;
+        }
+        if (pt2_epoch_cache_.geom_ptr == geom.get() && pt2_epoch_cache_.coeff_ptr == coeff.get() &&
+            pt2_epoch_cache_.nclosed == nclosed && pt2_epoch_cache_.nact == nact &&
+            pt2_epoch_cache_.nvirt == nvirt && pt2_epoch_cache_.Q_curr) {
+          cached_Q_curr = pt2_epoch_cache_.Q_curr;
+          cached_pt2_aln = pt2_epoch_cache_.block_aln;
+          if (pt2_epoch_cache_.heff_ptr == curr_heff.get())
+            cached_ms_match = pt2_epoch_cache_.ms_match;
+        }
+        if (z_ref_cache_.geom_ptr == geom.get() && z_ref_cache_.coeff_ptr == coeff.get() &&
+            z_ref_cache_.civector_ptr == curr_civector.get() && z_ref_cache_.Q_curr) {
+          z_ref_hit = true;
+          z_ref_local = z_ref_cache_;
         }
         const int max_h = std::min<int>(2, static_cast<int>(history_.size()));
         for (int hidx = 0; hidx < max_h; ++hidx) {
@@ -2355,17 +2458,82 @@ class WarmStartContext {
       }
       if (z_hist.empty()) return false;
 
+      if (!z_ref_hit) {
+        z_ref_local = CachedZRefAlignment();
+        z_ref_local.geom_ptr = geom.get();
+        z_ref_local.coeff_ptr = coeff.get();
+        z_ref_local.civector_ptr = curr_civector.get();
+        if (cached_Q_curr) {
+          z_ref_local.Q_curr = cached_Q_curr;
+        } else {
+          const auto metric = get_or_build_metric(*geom);
+          const int nbas = static_cast<int>(coeff->ndim());
+          const int nmo = static_cast<int>(coeff->mdim());
+          auto Q_c = std::make_shared<Matrix>(nbas, nmo, true);
+          dgemm_("N", "N", nbas, nmo, nbas, 1.0, metric.S_half->data(), nbas,
+                 coeff->data(), nbas, 0.0, Q_c->data(), nbas);
+          z_ref_local.Q_curr = std::move(Q_c);
+        }
+        z_ref_local.block_aln.resize(z_hist.size());
+        z_ref_local.Wst.resize(z_hist.size());
+        z_ref_local.cas_match.resize(z_hist.size());
+        z_ref_local.ci_valid.assign(z_hist.size(), false);
+        for (size_t hidx = 0; hidx < z_hist.size(); ++hidx) {
+          const auto part = BlockPartition::make(nclosed, nact, nvirt, ncore_hist[hidx]);
+          if (hidx < cached_pt2_aln.size() && cached_pt2_aln[hidx].valid) {
+            z_ref_local.block_aln[hidx] = cached_pt2_aln[hidx];
+          } else {
+            z_ref_local.block_aln[hidx] = compute_block_procrustes(*q_hist[hidx], *z_ref_local.Q_curr, part);
+          }
+          const auto& aln = z_ref_local.block_aln[hidx];
+          if (aln.valid && aln.sigma_min_all >= cfg_.sigma_min_thresh &&
+              nact > 0 && curr_civector && ci_hist[hidx] && ci_hist[hidx]->civectors() &&
+              ci_hist[hidx]->civectors()->det()->size() == curr_civector->det()->size() &&
+              ci_hist[hidx]->civectors()->ij() == curr_civector->ij()) {
+            const int nst = static_cast<int>(curr_civector->ij());
+            auto old_ref_rot = std::make_shared<Dvec>(curr_civector->det(), nst);
+            const size_t nd = curr_civector->det()->size();
+            for (int s = 0; s < nst; ++s)
+              std::copy_n(ci_hist[hidx]->civectors()->data(s)->data(), nd, old_ref_rot->data(s)->data());
+            if (native_csf::rotate_dvec_active(*old_ref_rot, aln.U_act)) {
+              Matrix Ost = compute_dvec_state_overlap(*old_ref_rot, *curr_civector);
+              Matrix Wst;
+              double st_smin = 0.0, st_smax = 0.0;
+              if (linalg::polar_factor(Ost, Wst, st_smin, st_smax) && st_smin >= cfg_.sigma_min_thresh) {
+                z_ref_local.Wst[hidx] = std::move(Wst);
+                z_ref_local.cas_match[hidx] = match_signed_permutation(Ost, cfg_.xms_perm_thresh);
+                z_ref_local.ci_valid[hidx] = true;
+              }
+            }
+          }
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        z_ref_cache_ = z_ref_local;
+      }
+
       auto transport_one = [&](const size_t hidx, std::shared_ptr<Matrix>& zo, std::shared_ptr<Dvec>& zc) -> bool {
+        if (hidx >= z_ref_local.block_aln.size()) return false;
         const auto part = BlockPartition::make(nclosed, nact, nvirt, ncore_hist[hidx]);
-        const auto aln = compute_block_procrustes(*q_hist[hidx], Q_curr, part);
+        const auto& aln = z_ref_local.block_aln[hidx];
         if (!aln.valid || aln.sigma_min_all < cfg_.sigma_min_thresh) return false;
         zo = transport_z_orbital(*z_hist[hidx].z_orb, aln, part);
         if (!zo) return false;
 
-        // Exact NACME eigenstate phase sign (sigma_J * sigma_I) across steps
+        // Exact NACME eigenstate phase sign (sigma_J * sigma_I) across steps (reuses cached ms_match!)
         double nacme_sign = 1.0;
         if (tgt.targetJ != tgt.targetI) {
-          if (heff_hist[hidx] && curr_heff && xms_ci_hist[hidx] && curr_xms_ci &&
+          if (hidx < cached_ms_match.size() && !cached_ms_match[hidx].src_index.empty()) {
+            const auto& mm = cached_ms_match[hidx];
+            const int nst_ms = static_cast<int>(mm.src_index.size());
+            if (tgt.targetJ >= 0 && tgt.targetJ < nst_ms && tgt.targetI >= 0 && tgt.targetI < nst_ms &&
+                mm.src_index[static_cast<size_t>(tgt.targetJ)] == tgt.targetJ &&
+                mm.src_index[static_cast<size_t>(tgt.targetI)] == tgt.targetI) {
+              nacme_sign = mm.sign[static_cast<size_t>(tgt.targetJ)] *
+                           mm.sign[static_cast<size_t>(tgt.targetI)];
+            } else {
+              return false;
+            }
+          } else if (heff_hist[hidx] && curr_heff && xms_ci_hist[hidx] && curr_xms_ci &&
               xms_ci_hist[hidx]->civectors() && curr_xms_ci->civectors() &&
               xms_ci_hist[hidx]->det()->size() == curr_xms_ci->det()->size()) {
             const int nst_ms = static_cast<int>(curr_heff->ndim());
@@ -2398,26 +2566,16 @@ class WarmStartContext {
         }
 
         if (nact > 0 && curr_civector && z_hist[hidx].z_ci && ci_hist[hidx] && ci_hist[hidx]->civectors()) {
+          if (!z_ref_local.ci_valid[hidx]) return false;
           const int nst = static_cast<int>(curr_civector->ij());
           if (static_cast<int>(z_hist[hidx].z_ci->ij()) != nst) return false;
           if (z_hist[hidx].z_ci->det()->size() != curr_civector->det()->size()) return false;
-          // Rotate old reference CI to align state phases/subspace with current civector
-          auto old_ref_rot = std::make_shared<Dvec>(curr_civector->det(), nst);
           const size_t nd = curr_civector->det()->size();
-          for (int s = 0; s < nst; ++s)
-            std::copy_n(ci_hist[hidx]->civectors()->data(s)->data(), nd, old_ref_rot->data(s)->data());
-          if (!native_csf::rotate_dvec_active(*old_ref_rot, aln.U_act)) return false;
 
-          Matrix Ost = compute_dvec_state_overlap(*old_ref_rot, *curr_civector);
-          Matrix Wst;
-          double st_smin = 0.0, st_smax = 0.0;
-          if (!linalg::polar_factor(Ost, Wst, st_smin, st_smax) || st_smin < cfg_.sigma_min_thresh)
-            return false;
-
-          // Pure CASSCF NACME (no Heff): track adiabatic state phase from Ost directly
+          // Pure CASSCF NACME (no Heff): track adiabatic state phase from cached Ost permutation
           if (tgt.targetJ != tgt.targetI && !curr_heff &&
               tgt.targetJ >= 0 && tgt.targetJ < nst && tgt.targetI >= 0 && tgt.targetI < nst) {
-            const auto cm = match_signed_permutation(Ost, cfg_.xms_perm_thresh);
+            const auto& cm = z_ref_local.cas_match[hidx];
             if (static_cast<int>(cm.src_index.size()) == nst &&
                 cm.src_index[static_cast<size_t>(tgt.targetJ)] == tgt.targetJ &&
                 cm.src_index[static_cast<size_t>(tgt.targetI)] == tgt.targetI) {
@@ -2426,12 +2584,12 @@ class WarmStartContext {
             }
           }
 
-          // Rotate Z_ci by U_act via Givens and mix state columns by Wst
+          // Rotate Z_ci by U_act via Givens and mix state columns by cached Wst
           auto z_rot = std::make_shared<Dvec>(curr_civector->det(), nst);
           for (int s = 0; s < nst; ++s)
             std::copy_n(z_hist[hidx].z_ci->data(s)->data(), nd, z_rot->data(s)->data());
           if (!native_csf::rotate_dvec_active(*z_rot, aln.U_act)) return false;
-          zc = mix_dvec_states(*z_rot, Wst);
+          zc = mix_dvec_states(*z_rot, z_ref_local.Wst[hidx]);
           if (!zc) return false;
           if (nacme_sign != 1.0) zc->scale(nacme_sign);
         }
@@ -2506,30 +2664,36 @@ class WarmStartContext {
 
       const double r_cold = source.norm();
       if (!(r_cold > 1.0e-30) || !std::isfinite(r_cold)) return false;
+      const double accept_thresh = cfg_.residual_accept_ratio * r_cold;
 
-      auto cand1 = make_native_vec(z1_orb, z1_ci);
-      auto img1 = apply_fn(cand1);
-      auto res1 = img1->copy();
-      *res1 += source;
-      const double r1 = res1->norm();
-
+      // Wave 6 single-matvec fast path: try 2-step extrapolated candidate FIRST when available;
+      // accept immediately if ||r_two|| < 0.85 * ||rhs|| (avoids redundant 1-step Z-Hessian matvec!).
       int accepted = 0;
-      if (std::isfinite(r1) && r1 < r_cold) {
-        accepted = 1;
-        z_init_out = std::move(cand1);
-        r_init_out = std::move(res1);
-
-        if (has_two && z2_orb && z2_ci) {
-          auto cand2 = make_native_vec(z2_orb, z2_ci);
-          auto img2 = apply_fn(cand2);
-          auto res2 = img2->copy();
-          *res2 += source;
-          const double r2 = res2->norm();
-          if (std::isfinite(r2) && r2 < r1) {
-            accepted = 2;
-            z_init_out = std::move(cand2);
-            r_init_out = std::move(res2);
-          }
+      double r_tried = r_cold;
+      if (has_two && z2_orb && z2_ci) {
+        auto cand2 = make_native_vec(z2_orb, z2_ci);
+        auto img2 = apply_fn(cand2);
+        auto res2 = img2->copy();
+        *res2 += source;
+        const double r2 = res2->norm();
+        r_tried = r2;
+        if (std::isfinite(r2) && r2 < accept_thresh) {
+          accepted = 2;
+          z_init_out = std::move(cand2);
+          r_init_out = std::move(res2);
+        }
+      }
+      if (accepted == 0) {
+        auto cand1 = make_native_vec(z1_orb, z1_ci);
+        auto img1 = apply_fn(cand1);
+        auto res1 = img1->copy();
+        *res1 += source;
+        const double r1 = res1->norm();
+        r_tried = r1;
+        if (std::isfinite(r1) && r1 < accept_thresh) {
+          accepted = 1;
+          z_init_out = std::move(cand1);
+          r_init_out = std::move(res1);
         }
       }
 
@@ -2542,10 +2706,11 @@ class WarmStartContext {
         else ++last_telemetry_.z_fallback_cold;
       }
       if (cfg_.verbose && mpi__->rank() == 0) {
-        std::cout << "    * NAMD Z-CASSCF warm-start (native CSF, strict FP64 gate): "
+        std::cout << "    * NAMD Z-CASSCF warm-start (native CSF, strict FP64 gate <"
+                  << std::fixed << std::setprecision(2) << cfg_.residual_accept_ratio << "): "
                   << (accepted == 2 ? "accepted 2-step" : (accepted == 1 ? "accepted 1-step" : "cold fallback"))
                   << " (r_cold=" << std::scientific << std::setprecision(3) << r_cold
-                  << ", r_one=" << r1 << ", r_acc=" << (accepted ? r_init_out->norm() : r_cold)
+                  << ", r_try=" << r_tried << ", r_acc=" << (accepted ? r_init_out->norm() : r_cold)
                   << std::defaultfloat << ")" << std::endl;
       }
       return accepted > 0;
@@ -2574,45 +2739,50 @@ class WarmStartContext {
         ++last_telemetry_.z_fallback_cold;
         return false;
       }
-      if (!z1_ci) {
-        z1_ci = source.second()->clone();
-        z1_ci->zero();
-      }
-      project_det_fn(z1_ci, curr_civector);
-      z1_ci->scale(lambda);
-
       const double r_cold = source.norm();
       if (!(r_cold > 1.0e-30) || !std::isfinite(r_cold)) return false;
+      const double accept_thresh = cfg_.residual_accept_ratio * r_cold;
 
-      auto cand1 = std::make_shared<PairFile<Matrix, Dvec>>(z1_orb, z1_ci);
-      auto img1 = apply_fn(cand1);
-      auto res1 = img1->copy();
-      *res1 += source;
-      const double r1 = res1->norm();
-
+      // Wave 6 single-matvec fast path: try 2-step extrapolated candidate FIRST when available;
+      // accept immediately if ||r_two|| < 0.85 * ||rhs|| (eliminates redundant 1-step Z matvec!).
       int accepted = 0;
-      if (std::isfinite(r1) && r1 < r_cold) {
-        accepted = 1;
-        z_init_out = std::move(cand1);
-        r_init_out = std::move(res1);
-
-        if (has_two && z2_orb) {
-          if (!z2_ci) {
-            z2_ci = source.second()->clone();
-            z2_ci->zero();
-          }
-          project_det_fn(z2_ci, curr_civector);
-          z2_ci->scale(lambda);
-          auto cand2 = std::make_shared<PairFile<Matrix, Dvec>>(z2_orb, z2_ci);
-          auto img2 = apply_fn(cand2);
-          auto res2 = img2->copy();
-          *res2 += source;
-          const double r2 = res2->norm();
-          if (std::isfinite(r2) && r2 < r1) {
-            accepted = 2;
-            z_init_out = std::move(cand2);
-            r_init_out = std::move(res2);
-          }
+      double r_tried = r_cold;
+      if (has_two && z2_orb) {
+        if (!z2_ci) {
+          z2_ci = source.second()->clone();
+          z2_ci->zero();
+        }
+        project_det_fn(z2_ci, curr_civector);
+        z2_ci->scale(lambda);
+        auto cand2 = std::make_shared<PairFile<Matrix, Dvec>>(z2_orb, z2_ci);
+        auto img2 = apply_fn(cand2);
+        auto res2 = img2->copy();
+        *res2 += source;
+        const double r2 = res2->norm();
+        r_tried = r2;
+        if (std::isfinite(r2) && r2 < accept_thresh) {
+          accepted = 2;
+          z_init_out = std::move(cand2);
+          r_init_out = std::move(res2);
+        }
+      }
+      if (accepted == 0) {
+        if (!z1_ci) {
+          z1_ci = source.second()->clone();
+          z1_ci->zero();
+        }
+        project_det_fn(z1_ci, curr_civector);
+        z1_ci->scale(lambda);
+        auto cand1 = std::make_shared<PairFile<Matrix, Dvec>>(z1_orb, z1_ci);
+        auto img1 = apply_fn(cand1);
+        auto res1 = img1->copy();
+        *res1 += source;
+        const double r1 = res1->norm();
+        r_tried = r1;
+        if (std::isfinite(r1) && r1 < accept_thresh) {
+          accepted = 1;
+          z_init_out = std::move(cand1);
+          r_init_out = std::move(res1);
         }
       }
 
@@ -2625,10 +2795,11 @@ class WarmStartContext {
         else ++last_telemetry_.z_fallback_cold;
       }
       if (cfg_.verbose && mpi__->rank() == 0) {
-        std::cout << "    * NAMD Z-CASSCF warm-start (det, strict FP64 gate): "
+        std::cout << "    * NAMD Z-CASSCF warm-start (det, strict FP64 gate <"
+                  << std::fixed << std::setprecision(2) << cfg_.residual_accept_ratio << "): "
                   << (accepted == 2 ? "accepted 2-step" : (accepted == 1 ? "accepted 1-step" : "cold fallback"))
                   << " (r_cold=" << std::scientific << std::setprecision(3) << r_cold
-                  << ", r_one=" << r1 << ", r_acc=" << (accepted ? r_init_out->norm() : r_cold)
+                  << ", r_try=" << r_tried << ", r_acc=" << (accepted ? r_init_out->norm() : r_cold)
                   << std::defaultfloat << ")" << std::endl;
       }
       return accepted > 0;

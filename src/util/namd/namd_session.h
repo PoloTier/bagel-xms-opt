@@ -37,6 +37,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(COMPILE_SMITH) && defined(__SRC_SMITH_ORTHOGONAL_H)
+#include <src/smith/smith_opt_config.h>
+#endif
+
 namespace bagel {
 namespace namd {
 
@@ -52,7 +56,29 @@ inline int base_offset(const SMITH::IndexRange& r) {
   return r.range().empty() ? 0 : static_cast<int>(r.front().offset());
 }
 
-// Pack a single 4-index redundant block (r0, r1, r2, r3) from SMITH Tensor into contiguous col-major dst.
+// Universal auto-detection of whether aibj_schur is active so record_pt2_* skips packing/storing
+// the aibj block whenever Schur elimination is engaged (zero wasted RAM, pack, rotate, or unpack!).
+inline bool effective_schur_skip_aibj(const int nclo, const int nact, const int nvirt, const bool explicit_schur) {
+  if (explicit_schur) return true;
+  const auto& scfg = ::bagel::smith_opt::active_config();
+  if (!scfg.enabled || scfg.aibj_schur == "off") return false;
+  if (scfg.aibj_schur == "on") return true;
+  if (scfg.aibj_schur != "auto") return false;
+  const double c = static_cast<double>(std::max<int>(0, nclo));
+  const double a = static_cast<double>(std::max<int>(0, nact));
+  const double v = static_cast<double>(std::max<int>(0, nvirt));
+  const double e_aibj = c * v * c * v;
+  const double e_other = a * v * a * v + a * v * c * v + c * v * c * a + c * a * c * a +
+                         c * v * a * a + a * v * c * a + a * v * a * a + a * a * c * a;
+  const double e_tot = std::max<double>(1.0, e_aibj + e_other);
+  const double aibj_pct = 100.0 * e_aibj / e_tot;
+  const size_t aibj_elems = static_cast<size_t>(std::max<double>(0.0, e_aibj));
+  const size_t aibj_bytes = aibj_elems * sizeof(double);
+  return aibj_elems >= scfg.aibj_schur_min_elems &&
+         (aibj_pct >= scfg.aibj_schur_min_pct || (aibj_bytes >= 32ull * 1024 * 1024 && aibj_pct >= 10.0));
+}
+
+// Zero-alloc local-storage pack of a single 4-index redundant block (r0, r1, r2, r3) into contiguous col-major dst.
 inline void pack_4d_block(const SMITH::Tensor_<double>& src,
                           const SMITH::IndexRange& r0,
                           const SMITH::IndexRange& r1,
@@ -66,7 +92,7 @@ inline void pack_4d_block(const SMITH::Tensor_<double>& src,
   const size_t total = static_cast<size_t>(n0) * static_cast<size_t>(n1) *
                        static_cast<size_t>(n2) * static_cast<size_t>(n3);
   dst.assign(total, 0.0);
-  if (total == 0) return;
+  if (total == 0 || !src.allocated()) return;
 
   const int o0 = base_offset(r0);
   const int o1 = base_offset(r1);
@@ -75,6 +101,8 @@ inline void pack_4d_block(const SMITH::Tensor_<double>& src,
   const size_t s0 = static_cast<size_t>(n0);
   const size_t s1 = static_cast<size_t>(n1);
   const size_t s2 = static_cast<size_t>(n2);
+  const bool is_local = (mpi__->size() == 1) && src.storage_window().is_local_storage();
+  const double* sbase = is_local ? src.storage_window().local_data() : nullptr;
 
   for (const auto& i3 : r3) {
     const int g3 = static_cast<int>(i3.offset()) - o3;
@@ -89,8 +117,18 @@ inline void pack_4d_block(const SMITH::Tensor_<double>& src,
           if (!src.exists(i0, i1, i2, i3)) continue;
           const int g0 = static_cast<int>(i0.offset()) - o0;
           const int l0 = static_cast<int>(i0.size());
-          std::unique_ptr<double[]> blk = src.get_block(i0, i1, i2, i3);
-          const double* bp = blk.get();
+          std::unique_ptr<double[]> blk;
+          const double* bp = nullptr;
+          if (is_local && sbase) {
+            size_t rnk = 0, off = 0, bsz = 0;
+            std::tie(rnk, off, bsz) = src.storage_window().locate(SMITH::generate_hash_key(i0, i1, i2, i3));
+            (void)rnk;
+            if (bsz == 0) continue;
+            bp = sbase + off;
+          } else {
+            blk = src.get_block(i0, i1, i2, i3);
+            bp = blk.get();
+          }
           for (int k3 = 0; k3 < l3; ++k3) {
             for (int k2 = 0; k2 < l2; ++k2) {
               for (int k1 = 0; k1 < l1; ++k1) {
@@ -111,14 +149,14 @@ inline void pack_4d_block(const SMITH::Tensor_<double>& src,
   }
 }
 
-// Unpack contiguous col-major 4D block src into SMITH Tensor dst.
+// Zero-alloc local-storage unpack of contiguous col-major 4D block src into SMITH Tensor dst.
 inline void unpack_4d_block(const std::vector<double>& src,
                             const SMITH::IndexRange& r0,
                             const SMITH::IndexRange& r1,
                             const SMITH::IndexRange& r2,
                             const SMITH::IndexRange& r3,
                             SMITH::Tensor_<double>& dst) {
-  if (src.empty()) return;
+  if (src.empty() || !dst.allocated()) return;
   const int n0 = static_cast<int>(r0.size());
   const int n1 = static_cast<int>(r1.size());
   const int n2 = static_cast<int>(r2.size());
@@ -134,6 +172,52 @@ inline void unpack_4d_block(const std::vector<double>& src,
   const size_t s0 = static_cast<size_t>(n0);
   const size_t s1 = static_cast<size_t>(n1);
   const size_t s2 = static_cast<size_t>(n2);
+
+  if (mpi__->size() == 1 && dst.storage_window().is_local_storage()) {
+    auto& dwin = dst.storage_window();
+    RMAWindow<double>::visit_local(
+        {&dwin}, {&dwin},
+        [&](size_t, const std::vector<const double*>&, const std::vector<double*>& outp) {
+          double* dbase = outp[0];
+          for (const auto& i3 : r3) {
+            const int g3 = static_cast<int>(i3.offset()) - o3;
+            const int l3 = static_cast<int>(i3.size());
+            for (const auto& i2 : r2) {
+              const int g2 = static_cast<int>(i2.offset()) - o2;
+              const int l2 = static_cast<int>(i2.size());
+              for (const auto& i1 : r1) {
+                const int g1 = static_cast<int>(i1.offset()) - o1;
+                const int l1 = static_cast<int>(i1.size());
+                for (const auto& i0 : r0) {
+                  if (!dst.exists(i0, i1, i2, i3)) continue;
+                  size_t rnk = 0, off = 0, bsz = 0;
+                  std::tie(rnk, off, bsz) = dwin.locate(SMITH::generate_hash_key(i0, i1, i2, i3));
+                  (void)rnk;
+                  if (bsz == 0) continue;
+                  const int g0 = static_cast<int>(i0.offset()) - o0;
+                  const int l0 = static_cast<int>(i0.size());
+                  double* bp = dbase + off;
+                  for (int k3 = 0; k3 < l3; ++k3) {
+                    for (int k2 = 0; k2 < l2; ++k2) {
+                      for (int k1 = 0; k1 < l1; ++k1) {
+                        const size_t src_off = static_cast<size_t>(g0) +
+                            s0 * (static_cast<size_t>(g1 + k1) +
+                            s1 * (static_cast<size_t>(g2 + k2) +
+                            s2 * static_cast<size_t>(g3 + k3)));
+                        const size_t dst_off = static_cast<size_t>(l0) *
+                            (static_cast<size_t>(k1) + static_cast<size_t>(l1) *
+                            (static_cast<size_t>(k2) + static_cast<size_t>(l2) * static_cast<size_t>(k3)));
+                        std::copy_n(src.data() + src_off, static_cast<size_t>(l0), bp + dst_off);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        });
+    return;
+  }
 
   for (const auto& i3 : r3) {
     const int g3 = static_cast<int>(i3.offset()) - o3;
@@ -323,9 +407,15 @@ inline void record_pt2_energy_from_smith(
 
   std::vector<PhysicalAmplitudeSnapshot> t_snaps;
   if (ctx.config().amplitude_predictor != "off") {
-    const auto fdec = decide_amplitude_transport_tier(nclo, nact, nvirt, schur_mode, ctx.config().flop_guard_ratio);
+    const bool skip_aibj = smith_detail::effective_schur_skip_aibj(nclo, nact, nvirt, schur_mode);
+    const auto fdec = decide_amplitude_transport_tier(
+        nclo, nact, nvirt, skip_aibj, ctx.config().flop_guard_ratio, ctx.config().min_pt2_iter_gf);
     if (fdec.tier != AmplitudeTransportTier::ColdFallback) {
       t_snaps.resize(static_cast<size_t>(nstate));
+      const int nth = ::bagel::thread_budget::worker_threads();
+#ifdef _OPENMP
+      #pragma omp parallel for schedule(dynamic, 1) num_threads(nth) if(nstate > 1 && nth > 1)
+#endif
       for (int s = 0; s < nstate; ++s) {
         if (s < static_cast<int>(t2all.size()) && t2all[static_cast<size_t>(s)] &&
             t2all[static_cast<size_t>(s)]->at(s)) {
@@ -352,11 +442,17 @@ inline void record_pt2_lambda_from_smith(
   const int nclo = static_cast<int>(closed.size());
   const int nact = static_cast<int>(active.size());
   const int nvirt = static_cast<int>(virt.size());
-  const auto fdec = decide_amplitude_transport_tier(nclo, nact, nvirt, schur_mode, ctx.config().flop_guard_ratio);
+  const bool skip_aibj = smith_detail::effective_schur_skip_aibj(nclo, nact, nvirt, schur_mode);
+  const auto fdec = decide_amplitude_transport_tier(
+      nclo, nact, nvirt, skip_aibj, ctx.config().flop_guard_ratio, ctx.config().min_pt2_iter_gf);
   if (fdec.tier == AmplitudeTransportTier::ColdFallback) return;
 
   const int nstate = static_cast<int>(lall.size());
   std::vector<PhysicalAmplitudeSnapshot> lam_snaps(static_cast<size_t>(nstate));
+  const int nth = ::bagel::thread_budget::worker_threads();
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(dynamic, 1) num_threads(nth) if(nstate > 1 && nth > 1)
+#endif
   for (int s = 0; s < nstate; ++s) {
     if (lall[static_cast<size_t>(s)] && lall[static_cast<size_t>(s)]->at(s)) {
       lam_snaps[static_cast<size_t>(s)] = smith_detail::pack_smith_tensor_to_snapshot(
@@ -447,42 +543,43 @@ inline bool try_warmstart_pt2_state_from_smith(
     return x_mt;
   };
 
-  // Candidate 1 (1-step transported physical amplitude)
-  auto x1 = project_snap_to_ortho(snap1);
-  if (!x1) {
-    ctx.record_pt2_gate_outcome(is_lambda, 0);
-    return false;
-  }
-  auto r1 = rhs_mt.clone();
-  eval_op_fn(*x1, *r1);
-  r1->ax_plus_y(1.0, rhs_mt);
-  const double norm1 = r1->norm();
-
+  // Wave 6 single-pass residual-drop gate: require ||r_warm|| < residual_accept_ratio * ||rhs|| (default 0.85).
+  // When 2-step candidate is available, evaluate snap2 FIRST -> cuts normq + to_orth + eval_op_fn in HALF
+  // on smooth NAMD steps (falling back to snap1 only if snap2 fails the 0.85 gate)!
+  const double accept_thresh = ctx.config().residual_accept_ratio * r_cold;
   int outcome = 0;
   std::shared_ptr<SMITH::MultiTensor_<double>> best_x;
   std::shared_ptr<SMITH::MultiTensor_<double>> best_r;
   double best_norm = r_cold;
 
-  // Strict FP64 residual acceptance gate: ||r_two|| < ||r_one|| < ||r_cold||
-  if (std::isfinite(norm1) && norm1 < r_cold && norm1 > 1.0e-30) {
-    outcome = 1;
-    best_x = std::move(x1);
-    best_r = std::move(r1);
-    best_norm = norm1;
+  if (has_two) {
+    auto x2 = project_snap_to_ortho(snap2);
+    if (x2) {
+      auto r2 = rhs_mt.clone();
+      eval_op_fn(*x2, *r2);
+      r2->ax_plus_y(1.0, rhs_mt);
+      const double norm2 = r2->norm();
+      if (std::isfinite(norm2) && norm2 < accept_thresh && norm2 > 1.0e-30) {
+        outcome = 2;
+        best_x = std::move(x2);
+        best_r = std::move(r2);
+        best_norm = norm2;
+      }
+    }
+  }
 
-    if (has_two) {
-      auto x2 = project_snap_to_ortho(snap2);
-      if (x2) {
-        auto r2 = rhs_mt.clone();
-        eval_op_fn(*x2, *r2);
-        r2->ax_plus_y(1.0, rhs_mt);
-        const double norm2 = r2->norm();
-        if (std::isfinite(norm2) && norm2 < norm1 && norm2 > 1.0e-30) {
-          outcome = 2;
-          best_x = std::move(x2);
-          best_r = std::move(r2);
-          best_norm = norm2;
-        }
+  if (outcome == 0) {
+    auto x1 = project_snap_to_ortho(snap1);
+    if (x1) {
+      auto r1 = rhs_mt.clone();
+      eval_op_fn(*x1, *r1);
+      r1->ax_plus_y(1.0, rhs_mt);
+      const double norm1 = r1->norm();
+      if (std::isfinite(norm1) && norm1 < accept_thresh && norm1 > 1.0e-30) {
+        outcome = 1;
+        best_x = std::move(x1);
+        best_r = std::move(r1);
+        best_norm = norm1;
       }
     }
   }
@@ -1043,12 +1140,17 @@ inline void run_namd_self_test(const std::shared_ptr<const PTree>& itree) {
     if (!std::isfinite(rot4_max_err) || rot4_max_err > 1.0e-13)
       fail("rotate_4mode_tensor_blas3 numerical error > 1e-13");
 
-    // Automatic FLOP guard cross-system check (Astra #162 §10.4)
-    const auto d_ox = decide_amplitude_transport_tier(7, 10, 120, false, 1.5);
-    const auto d_ox_s = decide_amplitude_transport_tier(7, 10, 120, true, 1.5);
-    const auto d_sdz = decide_amplitude_transport_tier(29, 10, 199, false, 1.5);
-    const auto d_tz = decide_amplitude_transport_tier(35, 10, 480, false, 1.5);
-    const auto d_tpe = decide_amplitude_transport_tier(60, 8, 686, false, 1.5);
+    // Automatic FLOP & latency-floor guard cross-system check (Astra #162 §10.4 + Wave 6 floor)
+    const auto d_fulv_def = decide_amplitude_transport_tier(15, 6, 70, false, 1.5, 0.15);
+    const auto d_fulv_force = decide_amplitude_transport_tier(15, 6, 70, false, 1.5, 0.0);
+    const auto d_ox = decide_amplitude_transport_tier(7, 10, 120, false, 1.5, 0.15);
+    const auto d_ox_s = decide_amplitude_transport_tier(7, 10, 120, true, 1.5, 0.15);
+    const auto d_sdz = decide_amplitude_transport_tier(29, 10, 199, false, 1.5, 0.15);
+    const auto d_tz = decide_amplitude_transport_tier(35, 10, 480, false, 1.5, 0.15);
+    const auto d_tpe = decide_amplitude_transport_tier(60, 8, 686, false, 1.5, 0.15);
+    if (d_fulv_def.tier != AmplitudeTransportTier::ColdFallback ||
+        d_fulv_force.tier != AmplitudeTransportTier::FullPhysical)
+      fail("Automatic roofline latency floor failed tiny-PT2 Fulvene check");
     if (d_ox.f_rot_full_gf < 1.70 || d_ox.f_rot_full_gf > 1.76 ||
         d_ox.tier != AmplitudeTransportTier::FullPhysical ||
         d_ox_s.tier != AmplitudeTransportTier::CompactNoAibj ||
