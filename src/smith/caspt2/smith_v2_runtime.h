@@ -5063,6 +5063,27 @@ inline void execute_step_in_team(
     case 5:
       run_paired_step_in_team(st, plan, sr.sub_idx, sh, pexc, tid, nteam, ws);
       break;
+    case 6: {  // OpaqueExec (inactive guarded opaques are no-ops; active opaques also handled safely)
+      const OpaqueSpec& op = st.table.opaques[sr.sub_idx];
+      if (guard_active(op.guard, st.diagonal, st.has_weight)) {
+        #pragma omp single
+        {
+          if (!pexc.has_exception()) {
+            pexc.run([&]() {
+              if (!st.opaque_cb)
+                throw std::runtime_error(std::string("Missing opaque callback for ") + op.instance_id);
+              std::shared_ptr<Tensor> out_t = (op.out_slot >= 0) ? st.slots[op.out_slot] : nullptr;
+              std::vector<std::shared_ptr<Tensor>> in_ts;
+              in_ts.reserve(static_cast<size_t>(op.n_inputs));
+              for (int k = 0; k < op.n_inputs; ++k) in_ts.push_back(st.slots[op.input_slots[k]]);
+              auto ot = st.opaque_cb(op, out_t, in_ts);
+              if (ot) ot->compute();
+            });
+          }
+        }
+      }
+      break;
+    }
     case 7:
       run_stream_step_in_team(st, plan, sr.sub_idx, sh, pexc, tid, nteam, ws, toff1, toff2, tmp_ktiles);
       break;
