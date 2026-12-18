@@ -11,7 +11,6 @@
 .libs/
 .deps/
 Makefile
-!/tools/rma_scratch_pool/Makefile
 config.status
 config.log
 libtool
@@ -25,5 +24,10 @@ __pycache__/
 # --- run artifacts ---
 *.archive
 *.bgcsf
+*.namd_history
+*.molden
 *.log
 /casscf.log
+ENERGY.out
+FORCE_*.out
+NACME_*.out
