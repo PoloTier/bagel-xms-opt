@@ -1,0 +1,127 @@
+{
+  "bagel": [
+    {
+      "title": "namd_session",
+      "dt_fs": 0.5,
+      "export_prefix": "fulvene_cayley",
+      "cold_start_each_step": false,
+      "namd": {
+        "enabled": true,
+        "transport": "atom_following",
+        "allow_cross_overlap": false,
+        "orbital_predictor": "cayley",
+        "extrapolation_scheme": "aspc",
+        "history_length": 3,
+        "sigma_min_thresh": 0.90,
+        "ci_predictor": "givens_extrap",
+        "amplitude_predictor": "physical_two_step",
+        "z_predictor": "transport_two_step",
+        "bfgs_warmstart": true,
+        "residual_gate": "strict_fp64",
+        "residual_accept_ratio": 0.85,
+        "flop_guard_ratio": 1.5,
+        "min_pt2_iter_gf": 0.15,
+        "enforce_live_bytes_zero": true
+      },
+      "molecule_template": {
+        "title": "molecule",
+        "basis": "cc-pvdz",
+        "df_basis": "cc-pvdz-jkfit",
+        "angstrom": true,
+        "geometry": [
+          { "atom": "C", "xyz": [-2.91561059, 3.70487252, -0.0432573026] },
+          { "atom": "C", "xyz": [-3.84577041, 2.52779706, 0.0251198164] },
+          { "atom": "C", "xyz": [-3.02709190, 1.40925050, 0.1250643730] },
+          { "atom": "C", "xyz": [-1.61019689, 1.82944572, 0.1532929270] },
+          { "atom": "C", "xyz": [-1.55456568, 3.19028858, 0.0546809009] },
+          { "atom": "C", "xyz": [-3.30559697, 4.99628236, -0.2181947330] },
+          { "atom": "H", "xyz": [-4.32666108, 5.39065839, -0.2635787380] },
+          { "atom": "H", "xyz": [-2.55231256, 5.77152242, -0.3416960500] },
+          { "atom": "H", "xyz": [-5.00368678, 2.63335379, 0.1345381270] },
+          { "atom": "H", "xyz": [-3.38988153, 0.374529972, 0.1207214750] },
+          { "atom": "H", "xyz": [-0.650191714, 1.30897083, 0.4152754870] },
+          { "atom": "H", "xyz": [-0.587472848, 3.67743633, -0.00186887043] }
+        ]
+      },
+      "method_template": {
+        "title": "forces",
+        "export": true,
+        "grads": [
+          { "title": "force", "target": 1, "ciderivative": true, "maxziter": 400 },
+          { "title": "nacme", "target": 0, "target2": 1, "nacmtype": "full", "ciderivative": true, "maxziter": 400 }
+        ],
+        "method": [
+          {
+            "title": "caspt2",
+            "nstate": 3,
+            "nact": 6,
+            "nclosed": 18,
+            "nspin": 0,
+            "charge": 0,
+            "thresh": 1e-10,
+            "thresh_fci": 1e-11,
+            "thresh_micro": 1e-10,
+            "zthresh": 1e-10,
+            "maxiter": 300,
+            "maxiter_fci": 200,
+            "casscf_opt": { "enabled": true },
+            "smith_opt": {
+              "enabled": true,
+              "rma_scratch": { "enabled": true, "pool": true }
+            },
+            "smith": {
+              "method": "caspt2",
+              "ms": true,
+              "xms": true,
+              "sssr": true,
+              "frozen": true,
+              "shift": 0.2,
+              "shift_imag": true,
+              "maxtile": 24,
+              "thresh": 1e-9,
+              "maxiter": 2000
+            }
+          }
+        ]
+      },
+      "steps": [
+        {
+          "step": 0,
+          "dt_fs": 0.5,
+          "geometry": [
+            { "atom": "C", "xyz": [-2.91561059, 3.70487252, -0.0432573026] },
+            { "atom": "C", "xyz": [-3.84577041, 2.52779706, 0.0251198164] },
+            { "atom": "C", "xyz": [-3.02709190, 1.40925050, 0.1250643730] },
+            { "atom": "C", "xyz": [-1.61019689, 1.82944572, 0.1532929270] },
+            { "atom": "C", "xyz": [-1.55456568, 3.19028858, 0.0546809009] },
+            { "atom": "C", "xyz": [-3.30559697, 4.99628236, -0.2181947330] },
+            { "atom": "H", "xyz": [-4.32666108, 5.39065839, -0.2635787380] },
+            { "atom": "H", "xyz": [-2.55231256, 5.77152242, -0.3416960500] },
+            { "atom": "H", "xyz": [-5.00368678, 2.63335379, 0.1345381270] },
+            { "atom": "H", "xyz": [-3.38988153, 0.374529972, 0.1207214750] },
+            { "atom": "H", "xyz": [-0.650191714, 1.30897083, 0.4152754870] },
+            { "atom": "H", "xyz": [-0.587472848, 3.67743633, -0.00186887043] }
+          ]
+        },
+        {
+          "step": 1,
+          "dt_fs": 0.5,
+          "geometry": [
+            { "atom": "C", "xyz": [-2.91544200, 3.70478883, -0.0429906478] },
+            { "atom": "C", "xyz": [-3.84678256, 2.52761924, 0.0251187184] },
+            { "atom": "C", "xyz": [-3.02583681, 1.40872342, 0.1251433810] },
+            { "atom": "C", "xyz": [-1.61087754, 1.83003171, 0.1534376540] },
+            { "atom": "C", "xyz": [-1.55426157, 3.19019479, 0.0539212262] },
+            { "atom": "C", "xyz": [-3.30536401, 4.99682582, -0.2182166780] },
+            { "atom": "H", "xyz": [-4.32717046, 5.38244493, -0.2709042440] },
+            { "atom": "H", "xyz": [-2.55517978, 5.77640667, -0.3304186960] },
+            { "atom": "H", "xyz": [-5.00496304, 2.62906466, 0.1337176820] },
+            { "atom": "H", "xyz": [-3.40241285, 0.379002185, 0.1235623640] },
+            { "atom": "H", "xyz": [-0.655265646, 1.31109368, 0.4173612390] },
+            { "atom": "H", "xyz": [-0.580220237, 3.66915141, 0.00394068337] }
+          ]
+        }
+      ]
+    }
+  ]
+}

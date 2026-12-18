@@ -1,0 +1,74 @@
+{
+  "bagel": [
+    {
+      "title": "molecule",
+      "basis": "aug-cc-pvdz",
+      "df_basis": "aug-cc-pvdz-jkfit",
+      "angstrom": true,
+      "geometry": [
+        { "atom": "O", "xyz": [0.012074156075, 1.150201463149, 0.047448042567] },
+        { "atom": "C", "xyz": [-1.009512019667, 0.268035332739, -0.067904760750] },
+        { "atom": "N", "xyz": [-0.744961133464, -0.942030964101, 0.044650179086] },
+        { "atom": "C", "xyz": [0.679027138355, -0.950561289251, -0.007498036490] },
+        { "atom": "C", "xyz": [1.116303130374, 0.361277061159, -0.027052998026] },
+        { "atom": "H", "xyz": [-2.137213131618, 0.607495244049, -0.073334868519] },
+        { "atom": "H", "xyz": [1.223187302858, -1.909257315988, -0.039660706354] },
+        { "atom": "H", "xyz": [2.060538236346, 0.823410342558, -0.040090931004] }
+      ]
+    },
+    {
+      "title": "forces",
+      "export": true,
+      "grads": [
+        {
+          "title": "force",
+          "target": 1,
+          "ciderivative": true,
+          "maxziter": 400
+        },
+        {
+          "title": "nacme",
+          "target": 0,
+          "target2": 1,
+          "nacmtype": "full",
+          "ciderivative": true,
+          "maxziter": 400
+        }
+      ],
+      "method": [
+        {
+          "title": "caspt2",
+          "nstate": 8,
+          "nact": 10,
+          "nclosed": 12,
+          "nspin": 0,
+          "charge": 0,
+          "ci_basis": "csf",
+          "csf_table": "cas12-10.bgcsf",
+          "thresh": 1e-8,
+          "zthresh": 1e-8,
+          "maxiter": 300,
+          "casscf_opt": {
+            "enabled": true
+          },
+          "smith_opt": {
+            "enabled": true,
+            "state_parallel": "auto",
+            "memory_residency": "auto"
+          },
+          "smith": {
+            "method": "caspt2",
+            "ms": true,
+            "xms": true,
+            "sssr": true,
+            "frozen": true,
+            "shift": 0.2,
+            "shift_imag": true,
+            "maxtile": 24,
+            "maxiter": 2000
+          }
+        }
+      ]
+    }
+  ]
+}
