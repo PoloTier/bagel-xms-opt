@@ -29,8 +29,10 @@
 #include <cmath>
 #include <cstdio>
 #include <exception>
+#include <iomanip>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <typeinfo>
 #include <unordered_map>
 #ifdef _OPENMP
@@ -51,6 +53,9 @@
 #include <src/multi/casscf/qvec.h>
 #include <src/smith/smith.h>
 #include <src/smith/caspt2grad.h>
+#ifdef COMPILE_SMITH
+#include <src/smith/caspt2/MSCASPT2.h>
+#endif
 #include <src/prop/multipole.h>
 #include <src/prop/hyperfine.h>
 #include <src/prop/moprint.h>
@@ -1722,11 +1727,19 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
   const size_t nbas = geom_->nbasis();
   const size_t naux = geom_->naux();
   const size_t qrs_bytes = naux * nbas * nbas * sizeof(double);
+  size_t ci_capture_bytes = 0;
+  if (native_csf::requested(task_->idata()) && task_->ref() && task_->ref()->nact() > 0) {
+    const size_t p_act = static_cast<size_t>(task_->ref()->nact()) * static_cast<size_t>(task_->ref()->nact());
+    const size_t triples_act = p_act * (p_act + 1) * (p_act + 2) / 6;
+    ci_capture_bytes = 3ULL * static_cast<size_t>(std::max<int>(1, task_->ref()->nstate())) * triples_act * sizeof(double);
+  }
+  const size_t per_target_batch_bytes = qrs_bytes + ci_capture_bytes;
   size_t max_batch_bytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
   const auto mem_snap = ::bagel::thread_budget::query_memory_snapshot();
   if (mem_snap.available_bytes > 0)
     max_batch_bytes = std::min<size_t>(max_batch_bytes, static_cast<size_t>(mem_snap.available_bytes / 4));
-  const size_t max_k = (qrs_bytes > 0) ? std::max<size_t>(1, max_batch_bytes / qrs_bytes) : std::max<size_t>(1, jobs.size());
+  const size_t max_k = (per_target_batch_bytes > 0)
+      ? std::max<size_t>(1, max_batch_bytes / per_target_batch_bytes) : std::max<size_t>(1, jobs.size());
 
   struct LambdaBatchGuard {
     shared_ptr<Smith> smith;
@@ -1764,10 +1777,26 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
     const size_t K = chunk_idxs.size();
     if (K == 0) return;
 
-    smith_opt::ScopedSmithOptGuard opt_guard(task_->opt_config());
+    smith_opt::SmithOptConfig smith_opt_cfg = task_->smith()->opt_config();
     const bool use_native = native_csf::requested(task_->idata());
+    // Guard against OOB column access in native CSF NACME augmentation when extract_state trims SMITH nstates.
+    if (use_native && task_->ref() && task_->ref()->nact() > 0 &&
+        task_->smith() && task_->smith()->algo() && task_->smith()->algo()->info() &&
+        task_->smith()->algo()->info()->ciwfn()) {
+      const int smith_nstates = task_->smith()->algo()->info()->ciwfn()->nstates();
+      if (smith_nstates != task_->ref()->nstate())
+        throw invalid_argument("native CSF batch gradient/NACME does not support extract_state when SMITH nstates != CASSCF nstate");
+    }
+    const string ci_batch_mode = smith_opt_cfg.enabled ? smith_opt_cfg.ci_contract_batch : string("off");
+    const bool want_ci_batch = (K >= 2) && use_native && (mpi__->size() == 1) && (ci_batch_mode != "off");
+    const bool check_ci_batch = want_ci_batch && (ci_batch_mode == "check");
+    // In CI check mode, disable sequential Krylov recycling across Call 1/Call 2 so any uncached/fallback
+    // sequential lambda solve starts from an identical deterministic state on both passes.
+    if (check_ci_batch)
+      smith_opt_cfg.lambda_recycle = false;
+    smith_opt::ScopedSmithOptGuard opt_guard(smith_opt_cfg);
 
-    // ===================== PHASE A: Batched PT2_Lam + per-target compute_gradient =====================
+    // ===================== PHASE A1: Batched PT2_Lam + per-target lightweight SMITH tensors =====================
     vector<pair<int, int>> batch_pairs;
     batch_pairs.reserve(K);
     for (size_t k = 0; k < K; ++k) {
@@ -1779,12 +1808,38 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
       batch_pairs.emplace_back(ist, jst);
     }
 
+    struct CheckRefTarget {
+      bool valid = false;
+      shared_ptr<const Matrix> d1;
+      shared_ptr<const Matrix> dcheck;
+      shared_ptr<const Matrix> source;
+    };
+    vector<CheckRefTarget> check_refs(check_ci_batch ? K : 0);
+    unique_ptr<SMITH::MSCASPT2::DeferredFusedBatch> ci_batch;
+    if (want_ci_batch) {
+      ci_batch.reset(new SMITH::MSCASPT2::DeferredFusedBatch(K, check_ci_batch, task_->ref()->nstate()));
+    }
+
     vector<PhaseAState> states(K);
     {
       LambdaBatchGuard lam_guard(task_->smith(), K >= 2);
-      if (K >= 2)
-        task_->smith()->precompute_lambda_batch(batch_pairs);
+      if (K >= 2) {
+        if (check_ci_batch) {
+          // Consecutively duplicate each target (including when lambda_batch=="check") so check-mode
+          // Call 1 (deferred) and Call 2 (scalar ref) consume the bit-identical cached lambda solution.
+          vector<pair<int, int>> lambda_pairs;
+          lambda_pairs.reserve(2 * K);
+          for (size_t k = 0; k < K; ++k) {
+            lambda_pairs.push_back(batch_pairs[k]);
+            lambda_pairs.push_back(batch_pairs[k]);
+          }
+          task_->smith()->precompute_lambda_batch(lambda_pairs);
+        } else {
+          task_->smith()->precompute_lambda_batch(batch_pairs);
+        }
+      }
 
+      SMITH::MSCASPT2::ScopedDeferredFusedBatch ci_batch_scope(ci_batch.get());
       for (size_t k = 0; k < K; ++k) {
         const size_t idx = chunk_idxs[k];
         PhaseAState& st = states[k];
@@ -1800,8 +1855,14 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
           st.native_ctx->table_path = task_->idata()->get<string>("csf_table");
           st.native_ctx->audit = task_->idata()->get<bool>("csf_audit", false);
         }
-        native_csf::TargetScope nat_scope(st.native_ctx.get());
-        task_->compute_gradient(st.istate, st.jstate, st.gradinfo->nacmtype(), /*nocider=*/false);
+        {
+          native_csf::TargetScope nat_scope(st.native_ctx.get());
+          if (ci_batch) {
+            ci_batch->set_current_slot(k);
+            ci_batch->set_capture_mode(/*defer_capture=*/true, /*record_scalar_ref=*/false);
+          }
+          task_->compute_gradient(st.istate, st.jstate, st.gradinfo->nacmtype(), /*nocider=*/false);
+        }
 
         shared_ptr<const Reference> ref = task_->ref();
         const int nclosed = ref->nclosed();
@@ -1832,6 +1893,222 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
             st.d0ms->element(i, i) = 2.0;
         }
 
+        // In check mode, immediately run the independent unsplit reference pass while lambda_batch_cache is live.
+        if (check_ci_batch && ci_batch && ci_batch->slot_captured(k)) {
+          unique_ptr<native_csf::Context> ref_ctx(new native_csf::Context());
+          ref_ctx->table_path = task_->idata()->get<string>("csf_table");
+          ref_ctx->audit = false;
+          native_csf::TargetScope ref_scope(ref_ctx.get());
+          ci_batch->set_current_slot(k);
+          ci_batch->set_capture_mode(/*defer_capture=*/false, /*record_scalar_ref=*/true);
+          task_->compute_gradient(st.istate, st.jstate, st.gradinfo->nacmtype(), /*nocider=*/false);
+          check_refs[k].valid = true;
+          check_refs[k].d1 = task_->d1();
+          check_refs[k].dcheck = task_->dcheck();
+          check_refs[k].source = ref_ctx->source;
+        }
+      }
+    } // LambdaBatchGuard releases lambda_batch_cache RMA memory BEFORE Phase A2 starts!
+
+    // ===================== PHASE A2: Batched Fused direct4 + CI_contr + exact affine patch =====================
+    if (ci_batch && ci_batch->captured_count() > 0) {
+      Timer a2_patch_timer;
+      SMITH::MSCASPT2::FusedBatchSharedRef shared_ref;
+      vector<SMITH::MSCASPT2::FusedBatchTargetOutput> batch_outs = ci_batch->execute(shared_ref);
+
+      if (!shared_ref.info || shared_ref.nact == 0 || shared_ref.nstates <= 0 || shared_ref.rows == 0)
+        throw logic_error("invalid shared reference metadata returned from batched Fused direct4 + CI_contr");
+
+      shared_ptr<const Reference> ref_xms = shared_ref.info->ref();
+      shared_ptr<const Matrix> coeff = task_->coeff();
+      const int nclosed_full = shared_ref.info->nclosed();
+      const int nact = static_cast<int>(shared_ref.nact);
+      const int nstates = shared_ref.nstates;
+      const int rows = static_cast<int>(shared_ref.rows);
+      const MatView acoeff = coeff->slice(nclosed_full, nclosed_full + nact);
+
+      auto focksub_gen = [&](shared_ptr<const Matrix> moden, const MatView cview, const bool add) {
+        shared_ptr<const Matrix> jop = ref_xms->geom()->df()->compute_Jop(make_shared<Matrix>(cview * *moden ^ cview));
+        auto out = make_shared<Matrix>(acoeff % (add ? (*ref_xms->hcore() + *jop) : *jop) * acoeff);
+        shared_ptr<const DFFullDist> full = ref_xms->geom()->df()->compute_half_transform(acoeff)->apply_J()->compute_second_transform(cview)->swap();
+        shared_ptr<DFFullDist> full2 = full->copy();
+        full2 = full2->transform_occ1(moden);
+        *out += *full->form_2index(full2, -0.5);
+        return out;
+      };
+
+      shared_ptr<const Matrix> fock_act_full = shared_ref.xmsmat
+          ? focksub_gen(ref_xms->rdm1_mat(), coeff->slice(0, ref_xms->nocc()), true)
+          : nullptr;
+      shared_ptr<const DFFullDist> full_act =
+          ref_xms->geom()->df()->compute_half_transform(acoeff)->apply_J()->compute_second_transform(acoeff)->swap();
+      auto focksub_act = [&](shared_ptr<const Matrix> moden_act) {
+        shared_ptr<const Matrix> jop = ref_xms->geom()->df()->compute_Jop(make_shared<Matrix>(acoeff * *moden_act ^ acoeff));
+        auto out = make_shared<Matrix>(acoeff % *jop * acoeff);
+        shared_ptr<DFFullDist> full2 = full_act->copy();
+        full2 = full2->transform_occ1(moden_act);
+        *out += *full_act->form_2index(full2, -0.5);
+        return out;
+      };
+
+      double fock_act_max = 0.0;
+      if (fock_act_full) {
+        for (size_t i = 0; i < fock_act_full->size(); ++i)
+          fock_act_max = std::max(fock_act_max, std::fabs(fock_act_full->data()[i]));
+      }
+      string first_affine_err;
+      vector<bool> patched(K, false);
+      for (const auto& out : batch_outs) {
+        if (!out.captured) continue;
+        const size_t k = out.slot;
+        PhaseAState& st = states[k];
+        if (!st.native_ctx || !st.native_ctx->source)
+          throw logic_error("missing native CSF source placeholder before Phase A2 affine patch");
+
+        Matrix delta_source(*out.ci_raw);
+        if (out.has_direct4 && out.d4_act_sym) {
+          const bool sync_task_d1 = (!check_ci_batch && st.d1 && task_->d1() && st.d1.get() == task_->d1().get());
+          auto d1_mut = st.d1->copy();
+          d1_mut->add_block(1.0, nclosed_full, nclosed_full, nact, nact, out.d4_act_sym);
+          if (sync_task_d1)
+            const_pointer_cast<Matrix>(task_->d1())->add_block(1.0, nclosed_full, nclosed_full, nact, nact, out.d4_act_sym);
+          st.d1 = std::move(d1_mut);
+
+          shared_ptr<const Matrix> dgd2 = focksub_act(out.d4_act_sym);
+          if (check_ci_batch) {
+            const int ncore_s = shared_ref.info->ncore();
+            const int nact_off = nclosed_full - ncore_s;
+            const int nmo_nc = coeff->mdim() - ncore_s;
+            auto d4_full = make_shared<Matrix>(nmo_nc, nmo_nc);
+            d4_full->add_block(1.0, nact_off, nact_off, nact, nact, out.d4_act_sym);
+            shared_ptr<const Matrix> gd2_ref = focksub_gen(d4_full, coeff->slice(ncore_s, coeff->mdim()), false);
+            double max_fg = 0.0;
+            for (size_t i = 0; i < gd2_ref->size(); ++i) {
+              const double a = dgd2->data()[i], b = gd2_ref->data()[i];
+              if (!std::isfinite(a) || !std::isfinite(b))
+                throw runtime_error("CI_CONTRACT_BATCH_CHECK failed: non-finite focksub_act entry");
+              max_fg = std::max(max_fg, std::fabs(a - b));
+            }
+            if (max_fg > 1.0e-13) {
+              ostringstream oss;
+              oss << "CI_CONTRACT_BATCH_CHECK failed: focksub_act vs focksub_full diff=" << scientific << max_fg << " > 1e-13";
+              throw runtime_error(oss.str());
+            }
+          }
+          const Matrix op_gd2(*dgd2 * (1.0 / static_cast<double>(nstates)));
+          for (int ist = 0; ist < nstates; ++ist) {
+            dgemv_("N", rows, nact * nact, 2.0, shared_ref.first_ptrs[static_cast<size_t>(ist)], rows,
+                   op_gd2.data(), 1, 1.0, delta_source.element_ptr(0, ist), 1);
+          }
+        }
+
+        if (shared_ref.xmsmat) {
+          Matrix dwmn(nstates, nstates);
+          auto ddc = make_shared<Matrix>(nact, nact);
+          for (int i = 0; i < nstates; ++i) {
+            for (int j = 0; j < i; ++j) {
+              const double dcy =
+                  ddot_(rows, shared_ref.c_ptrs[static_cast<size_t>(j)], 1, delta_source.element_ptr(0, i), 1)
+                - ddot_(rows, shared_ref.c_ptrs[static_cast<size_t>(i)], 1, delta_source.element_ptr(0, j), 1);
+              const double de = shared_ref.e0all[static_cast<size_t>(j)] - shared_ref.e0all[static_cast<size_t>(i)];
+              const double w = (std::fabs(de) > 1.0e-12) ? (-0.5 * dcy / de) : 0.0;
+              dwmn(j, i) = w;
+              dwmn(i, j) = w;
+              ddc->ax_plus_y(w, *shared_ref.rdm1_xms[static_cast<size_t>(j) * nstates + i]);
+              ddc->ax_plus_y(w, *shared_ref.rdm1_xms[static_cast<size_t>(i) * nstates + j]);
+            }
+          }
+          const bool sync_task_dcheck = (!check_ci_batch && st.dcheck && task_->dcheck() && st.dcheck.get() == task_->dcheck().get());
+          auto dcheck_mut = st.dcheck ? st.dcheck->copy() : make_shared<Matrix>(ref_xms->nocc(), ref_xms->nocc());
+          dcheck_mut->add_block(1.0, nclosed_full, nclosed_full, nact, nact, ddc);
+          if (sync_task_dcheck)
+            const_pointer_cast<Matrix>(task_->dcheck())->add_block(1.0, nclosed_full, nclosed_full, nact, nact, ddc);
+          st.dcheck = std::move(dcheck_mut);
+
+          shared_ptr<const Matrix> dgdc = focksub_act(ddc);
+          for (int ist = 0; ist < nstates; ++ist) {
+            for (int jst = 0; jst < nstates; ++jst) {
+              Matrix op(*fock_act_full * dwmn(jst, ist));
+              if (ist == jst)
+                op += *dgdc * (1.0 / static_cast<double>(nstates)) * 0.5;
+              dgemv_("N", rows, nact * nact, 2.0, shared_ref.first_ptrs[static_cast<size_t>(ist)], rows,
+                     op.data(), 1, 1.0, delta_source.element_ptr(0, jst), 1);
+            }
+          }
+          Matrix delta_rot(delta_source ^ *shared_ref.xmsmat);
+          *st.native_ctx->source += delta_rot;
+        } else {
+          *st.native_ctx->source += delta_source;
+        }
+        patched[k] = true;
+
+        if (check_ci_batch && check_refs[k].valid) {
+          auto max_mat_diff_ref = [](const shared_ptr<const Matrix>& a, const shared_ptr<const Matrix>& b,
+                                     const char* lbl, double& ref_max_out) -> double {
+            ref_max_out = 0.0;
+            if (!a && !b) return 0.0;
+            if (!a || !b || a->ndim() != b->ndim() || a->mdim() != b->mdim())
+              throw runtime_error(string("CI_CONTRACT_BATCH_AFFINE_CHECK failed: shape mismatch for ") + lbl);
+            double md = 0.0, rm = 0.0;
+            for (size_t i = 0; i < a->size(); ++i) {
+              const double va = a->data()[i], vb = b->data()[i];
+              if (!std::isfinite(va) || !std::isfinite(vb))
+                throw runtime_error(string("CI_CONTRACT_BATCH_AFFINE_CHECK failed: non-finite ") + lbl);
+              md = std::max(md, std::fabs(va - vb));
+              rm = std::max(rm, std::fabs(vb));
+            }
+            ref_max_out = rm;
+            return md;
+          };
+          double ref_d1_max = 0.0, ref_dc_max = 0.0, ref_src_max = 0.0;
+          const double max_dd1 = max_mat_diff_ref(st.d1, check_refs[k].d1, "d1", ref_d1_max);
+          const double max_ddcheck = max_mat_diff_ref(st.dcheck, check_refs[k].dcheck, "dcheck", ref_dc_max);
+          const double max_dsrc = max_mat_diff_ref(st.native_ctx->source, check_refs[k].source, "source", ref_src_max);
+
+          // Exact linear error-propagation bounds for split XMS postprocessing:
+          //   dwmn_err ~ O(cy_eps / min_de0), src_err ~ O(2 * nact * ||fock_act|| * dwmn_err)
+          const double d1_tol = 1.0e-13 * std::max<double>(1.0, ref_d1_max);
+          const double de0_eff = std::max<double>(1.0e-4, shared_ref.min_de0);
+          const double cy_eps = 1.0e-13 * std::max<double>(1.0, 0.01 * ref_src_max);
+          const double dcheck_tol = shared_ref.xmsmat
+              ? std::min<double>(1.0e-9, std::max<double>(1.0e-13, cy_eps / de0_eff))
+              : 1.0e-13;
+          const double fock_amp = shared_ref.xmsmat
+              ? (1.0 + 2.0 * static_cast<double>(nact) * std::max<double>(1.0, fock_act_max))
+              : 1.0;
+          const double src_tol = std::min<double>(
+              1.0e-8,
+              std::max<double>(1.0e-13 * std::max<double>(1.0, ref_src_max), fock_amp * dcheck_tol));
+          const bool ok = (max_dd1 <= d1_tol) && (max_ddcheck <= dcheck_tol) && (max_dsrc <= src_tol);
+          ostringstream oss;
+          oss << "CI_CONTRACT_BATCH_AFFINE_CHECK slot=" << k
+              << scientific << setprecision(3)
+              << " max_dd1=" << max_dd1 << " (tol=" << d1_tol << ")"
+              << " max_ddcheck=" << max_ddcheck << " (ref=" << ref_dc_max << " tol=" << dcheck_tol << ")"
+              << " max_dsrc=" << max_dsrc << " (ref=" << ref_src_max << " tol=" << src_tol << ")"
+              << " min_de0=" << shared_ref.min_de0
+              << (ok ? " PASS" : " FAIL");
+          cout << oss.str() << endl;
+          if (!ok && first_affine_err.empty()) first_affine_err = oss.str();
+        }
+      }
+      if (!first_affine_err.empty())
+        throw runtime_error(first_affine_err);
+
+      for (size_t k = 0; k < K; ++k) {
+        if (ci_batch->slot_captured(k) && !patched[k])
+          throw logic_error("deferred CI slot was captured in Phase A1 but not patched in Phase A2");
+      }
+      a2_patch_timer.tick_print("Phase A2 affine postprocessing patch");
+    }
+    ci_batch.reset();
+    check_refs.clear();
+
+    // Unrelaxed dipoles / transition dipoles evaluated AFTER Phase A2 patches st.d1.
+    {
+      shared_ptr<const Matrix> coeff = task_->coeff();
+      for (size_t k = 0; k < K; ++k) {
+        const PhaseAState& st = states[k];
         if (st.jobtitle == "nacme") {
           const string tdmlabel = "Transition dipole moment between " + to_string(st.istate) + " - " + to_string(st.jstate);
           auto dtotao = make_shared<Matrix>(*coeff * (*st.d0ms + *st.d11 + *st.d1) ^ *coeff);
@@ -1901,6 +2178,8 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
               throw logic_error("missing native CSF derivative before NACME augment_Y");
             const auto refs = st.native_ctx->reference(*ref->ciwfn()->civectors());
             const int nst = ref->nstate();
+            if (static_cast<int>(st.native_ctx->source->mdim()) != nst || task_->nstates() != nst)
+              throw logic_error("native CSF derivative column count does not match CASSCF nstate");
             for (int ist = 0; ist != nst; ++ist)
               for (int jst = 0; jst != nst; ++jst)
                 if (ist != jst) {

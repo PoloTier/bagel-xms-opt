@@ -2496,24 +2496,34 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
 
   bool direct4_done = false;
   bool do_rdm_deriv_done = false;
+  DeferredFusedBatch* deferred_batch = current_deferred_fused_batch();
   if (direct4 && !nocider && info_->nact()) {
     auto factored_ptr = ::bagel::SMITH::MSCASPT2::detail::get_factored_sssr_deci(this);
     const bool csf_wanted = (native_csf::current() != nullptr) || (opt_cfg.ci_csf != "0");
     if (factored_ptr && csf_wanted && opt_cfg.ci_derivative == "packed" && mpi__->size() == 1 &&
         static_cast<int>(four_weights.size()) == nstates) {
-      vector<shared_ptr<RDM<2>>> diag_r2(static_cast<size_t>(nstates));
-      vector<shared_ptr<RDM<3>>> diag_r3(static_cast<size_t>(nstates));
-      for (int state = 0; state < nstates; ++state) {
-        auto lower = feed_rdm(state, state, false);
-        diag_r2[static_cast<size_t>(state)] = get<1>(lower);
-        diag_r3[static_cast<size_t>(state)] = get<2>(lower);
+      vector<shared_ptr<RDM<2>>> diag_r2_local;
+      vector<shared_ptr<RDM<3>>> diag_r3_local;
+      const vector<shared_ptr<RDM<2>>>* diag_r2_ptr = nullptr;
+      const vector<shared_ptr<RDM<3>>>* diag_r3_ptr = nullptr;
+      if (!deferred_batch || !deferred_batch->try_get_shared_rdm23(info_->ciwfn(), nstates, diag_r2_ptr, diag_r3_ptr)) {
+        diag_r2_local.resize(static_cast<size_t>(nstates));
+        diag_r3_local.resize(static_cast<size_t>(nstates));
+        for (int state = 0; state < nstates; ++state) {
+          auto lower = feed_rdm(state, state, false);
+          diag_r2_local[static_cast<size_t>(state)] = get<1>(lower);
+          diag_r3_local[static_cast<size_t>(state)] = get<2>(lower);
+        }
+        diag_r2_ptr = &diag_r2_local;
+        diag_r3_ptr = &diag_r3_local;
       }
       ::bagel::SMITH::MSCASPT2::detail::FusedDirect4Context fused_ctx;
       fused_ctx.four_weights = &four_weights;
-      fused_ctx.rdm2_diag = &diag_r2;
-      fused_ctx.rdm3_diag = &diag_r3;
+      fused_ctx.rdm2_diag = diag_r2_ptr;
+      fused_ctx.rdm3_diag = diag_r3_ptr;
       fused_ctx.executed = false;
       factored_ptr->fused_direct4 = &fused_ctx;
+      if (deferred_batch) deferred_batch->begin_do_rdm_deriv();
       try {
         do_rdm_deriv(1.0);
       } catch (...) {
@@ -2522,7 +2532,10 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
       }
       factored_ptr->fused_direct4 = nullptr;
       do_rdm_deriv_done = true;
-      if (fused_ctx.executed) {
+      if (deferred_batch && deferred_batch->last_call_deferred()) {
+        direct4_done = true;
+        timer.tick_print("Fused direct4 + CI derivative contraction (deferred)");
+      } else if (fused_ctx.executed) {
         const int active_begin = info_->nclosed() - info_->ncore();
         const int nact = info_->nact();
         for (int state = 0; state != nstates; ++state)
@@ -2611,8 +2624,12 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
   }
 
   if (!nocider && info_->nact() && !do_rdm_deriv_done) {
+    if (deferred_batch) deferred_batch->begin_do_rdm_deriv();
     do_rdm_deriv(1.0);
-    timer.tick_print("CI derivative contraction");
+    if (deferred_batch && deferred_batch->last_call_deferred())
+      timer.tick_print("CI derivative contraction (deferred)");
+    else
+      timer.tick_print("CI derivative contraction");
   }
 }
 

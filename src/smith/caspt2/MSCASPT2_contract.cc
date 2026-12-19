@@ -34,11 +34,14 @@
 #include <src/ci/fci/native_csf/csf_ci_kernel.h>
 #include <src/util/parallel/thread_budget.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <exception>
+#include <iomanip>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -150,6 +153,117 @@ struct V3CSFCache {
     payload = std::move(data);
   }
 };
+
+// Target-independent U4 cache: U_{n,m} = L(D4_m) |c_n> ([n * nstates + m] * rows), <= 64 MiB.
+struct U4CSFCache {
+  std::mutex mu;
+  std::weak_ptr<const SMITH_Info<double>> info_key;
+  std::weak_ptr<const Tensor> v2_key;
+  std::weak_ptr<const Tensor> h1_key;
+  std::weak_ptr<const Tensor> f1_key;
+  std::vector<std::weak_ptr<const Tensor>> t2_keys;
+  std::weak_ptr<const Dvec> ci_key;
+  std::weak_ptr<const csf_rdm4::Table> table_key;
+  int cached_nstates = 0;
+  size_t cached_nact = 0;
+  size_t cached_rows = 0;
+  std::shared_ptr<const std::vector<double>> payload; // [nstates * nstates * rows]
+
+  static U4CSFCache& instance() {
+    static U4CSFCache inst;
+    return inst;
+  }
+
+  void clear_locked() {
+    info_key.reset();
+    v2_key.reset();
+    h1_key.reset();
+    f1_key.reset();
+    t2_keys.clear();
+    ci_key.reset();
+    table_key.reset();
+    cached_nstates = 0;
+    cached_nact = 0;
+    cached_rows = 0;
+    payload.reset();
+  }
+
+  std::shared_ptr<const std::vector<double>> lookup(
+      const std::shared_ptr<const SMITH_Info<double>>& info,
+      const std::shared_ptr<const Tensor>& v2,
+      const std::shared_ptr<const Tensor>& h1,
+      const std::shared_ptr<const Tensor>& f1,
+      const std::vector<std::shared_ptr<MultiTensor>>& t2all,
+      const std::shared_ptr<const Dvec>& ci,
+      const std::shared_ptr<const csf_rdm4::Table>& table,
+      const int nstates, const size_t nact, const size_t rows) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!payload) return nullptr;
+    auto info_sp = info_key.lock();
+    auto v2_sp = v2_key.lock();
+    auto h1_sp = h1_key.lock();
+    auto f1_sp = f1_key.lock();
+    auto ci_sp = ci_key.lock();
+    auto tab_sp = table_key.lock();
+    if (!info_sp || !v2_sp || !ci_sp || !tab_sp) {
+      clear_locked();
+      return nullptr;
+    }
+    if (info_sp != info || v2_sp != v2 || h1_sp != h1 || f1_sp != f1 ||
+        ci_sp != ci || tab_sp != table ||
+        cached_nstates != nstates || cached_nact != nact || cached_rows != rows ||
+        static_cast<int>(t2_keys.size()) != nstates || static_cast<int>(t2all.size()) < nstates)
+      return nullptr;
+    for (int k = 0; k < nstates; ++k) {
+      auto tk = t2_keys[k].lock();
+      if (!tk || !t2all[k] || tk != t2all[k]->at(k)) {
+        if (!tk) clear_locked();
+        return nullptr;
+      }
+    }
+    return payload;
+  }
+
+  void store(
+      const std::shared_ptr<const SMITH_Info<double>>& info,
+      const std::shared_ptr<const Tensor>& v2,
+      const std::shared_ptr<const Tensor>& h1,
+      const std::shared_ptr<const Tensor>& f1,
+      const std::vector<std::shared_ptr<MultiTensor>>& t2all,
+      const std::shared_ptr<const Dvec>& ci,
+      const std::shared_ptr<const csf_rdm4::Table>& table,
+      const int nstates, const size_t nact, const size_t rows,
+      std::shared_ptr<const std::vector<double>> data) {
+    std::lock_guard<std::mutex> lk(mu);
+    info_key = info;
+    v2_key = v2;
+    h1_key = h1;
+    f1_key = f1;
+    t2_keys.resize(static_cast<size_t>(nstates));
+    for (int k = 0; k < nstates; ++k)
+      t2_keys[static_cast<size_t>(k)] = t2all[static_cast<size_t>(k)]->at(k);
+    ci_key = ci;
+    table_key = table;
+    cached_nstates = nstates;
+    cached_nact = nact;
+    cached_rows = rows;
+    payload = std::move(data);
+  }
+};
+
+// Choose a fixed logical 256-row slab across all schedules so Direct4 slab reduction
+// grouping is thread-count-independent and matches fill_from_transposed_hi_outer's R_CHUNK=256.
+size_t choose_fixed_slab_for_inner_par(
+    const size_t slab_limit, const size_t rows, const size_t pairs,
+    const int nthreads, const size_t budget_bytes) {
+  size_t s = std::min<size_t>(slab_limit, 256);
+  if (nthreads > 1 && pairs > 0 && budget_bytes > 0) {
+    const size_t panel_cap = budget_bytes / 3ull;
+    while (s > 128 && static_cast<size_t>(nthreads) * s * pairs * sizeof(double) > panel_cap)
+      s /= 2;
+  }
+  return std::max<size_t>(1, std::min<size_t>(s, rows));
+}
 
 FlatDeci3 adjoint_flat_deci3(const FlatDeci3& src, const size_t nact) {
   FlatDeci3 dst;
@@ -570,7 +684,864 @@ void contract_ci_chunk(size_t offset, size_t count, double factor, const Civec& 
   }
 }
 
+bool matrices_exact_equal(const std::shared_ptr<const Matrix>& a, const std::shared_ptr<const Matrix>& b) {
+  if (a == b) return true;
+  if (!a || !b || a->ndim() != b->ndim() || a->mdim() != b->mdim()) return false;
+  const size_t n = a->size();
+  const double* const pa = a->data();
+  const double* const pb = b->data();
+  for (size_t i = 0; i < n; ++i)
+    if (pa[i] != pb[i]) return false;
+  return true;
+}
+
 } // namespace
+
+namespace bagel {
+namespace SMITH {
+namespace MSCASPT2 {
+
+namespace {
+inline DeferredFusedBatch*& tls_deferred_fused_batch() {
+  static thread_local DeferredFusedBatch* ptr = nullptr;
+  return ptr;
+}
+} // namespace
+
+struct DeferredSlotData {
+  bool captured = false;
+  bool has_direct4 = false;
+  size_t slot = 0;
+  int targetJ = 0;
+  int targetI = 0;
+  double factor = 1.0;
+  std::vector<double> c_nm;
+  std::vector<double> h_J;
+  std::vector<double> h_I;
+  std::vector<csf_ci::CompactCanonicalState> delta_can;
+  std::vector<csf_ci::direct4::CompactRdm4Can> d4_can;
+
+  // Independent check-mode scalar reference outputs (never retains raw rank-6 inputs)
+  bool has_ref = false;
+  std::shared_ptr<Matrix> ref_d4_act_sym;
+  std::shared_ptr<Matrix> ref_ci_raw;
+};
+
+struct DeferredFusedBatchImpl {
+  size_t num_slots = 0;
+  bool check_mode = false;
+  int expected_nstates = 0;
+  size_t current_slot = 0;
+  bool defer_capture = false;
+  bool record_scalar_ref = false;
+  bool last_call_deferred = false;
+  bool shared_initialized = false;
+
+  int nstates = 0;
+  size_t nact = 0;
+  size_t rows = 0;
+  size_t ndet = 0;
+  size_t slab_limit = 0;
+  double min_de0 = 0.0;
+  std::shared_ptr<const csf_rdm4::Table> table;
+  std::shared_ptr<const SMITH_Info<double>> info;
+  std::shared_ptr<const Matrix> fockact;
+  std::shared_ptr<const Matrix> xmsmat;
+  std::vector<double> e0all;
+  std::shared_ptr<const std::vector<FlatDeci3>> deci3_rdm;
+  std::shared_ptr<const csf_rdm4::StateRdmCache> rdm_cache;
+  std::vector<std::vector<double>> c_owned;
+  std::shared_ptr<const CIWfn> rdm23_ciwfn;
+  std::vector<std::shared_ptr<RDM<2>>> rdm2_diag;
+  std::vector<std::shared_ptr<RDM<3>>> rdm3_diag;
+  std::vector<std::shared_ptr<Matrix>> rdm1_xms;
+
+  // Non-owning weak keys for V3/U4 cache lookup/store (zero RMA lifetime retention)
+  std::weak_ptr<const Tensor> v2_key;
+  std::weak_ptr<const Tensor> h1_key;
+  std::weak_ptr<const Tensor> f1_key;
+  std::vector<std::weak_ptr<MultiTensor>> t2_mt_keys;
+  std::weak_ptr<const Dvec> ci_key;
+
+  std::vector<DeferredSlotData> slots;
+};
+
+DeferredFusedBatch::DeferredFusedBatch(const size_t num_slots, const bool check_mode, const int expected_nstates)
+    : impl_(std::make_shared<DeferredFusedBatchImpl>()) {
+  impl_->num_slots = num_slots;
+  impl_->check_mode = check_mode;
+  impl_->expected_nstates = expected_nstates;
+  impl_->slots.resize(num_slots);
+  for (size_t k = 0; k < num_slots; ++k) impl_->slots[k].slot = k;
+}
+
+DeferredFusedBatch::~DeferredFusedBatch() {}
+
+void DeferredFusedBatch::set_current_slot(const size_t slot) {
+  if (impl_) impl_->current_slot = slot;
+}
+
+void DeferredFusedBatch::set_capture_mode(const bool defer_capture, const bool record_scalar_ref) {
+  if (!impl_) return;
+  impl_->defer_capture = defer_capture;
+  impl_->record_scalar_ref = record_scalar_ref;
+  impl_->last_call_deferred = false;
+}
+
+void DeferredFusedBatch::begin_do_rdm_deriv() {
+  if (impl_) impl_->last_call_deferred = false;
+}
+
+bool DeferredFusedBatch::last_call_deferred() const {
+  return impl_ ? impl_->last_call_deferred : false;
+}
+
+bool DeferredFusedBatch::try_get_shared_rdm23(
+    const std::shared_ptr<const CIWfn>& ciwfn, const int nstates,
+    const std::vector<std::shared_ptr<RDM<2>>>*& r2_out,
+    const std::vector<std::shared_ptr<RDM<3>>>*& r3_out) const {
+  if (!impl_ || !impl_->defer_capture || !impl_->rdm23_ciwfn || impl_->rdm23_ciwfn != ciwfn ||
+      static_cast<int>(impl_->rdm2_diag.size()) != nstates ||
+      static_cast<int>(impl_->rdm3_diag.size()) != nstates)
+    return false;
+  r2_out = &impl_->rdm2_diag;
+  r3_out = &impl_->rdm3_diag;
+  return true;
+}
+
+bool DeferredFusedBatch::slot_captured(const size_t slot) const {
+  return (impl_ && slot < impl_->slots.size()) ? impl_->slots[slot].captured : false;
+}
+
+bool DeferredFusedBatch::slot_has_ref(const size_t slot) const {
+  return (impl_ && slot < impl_->slots.size()) ? impl_->slots[slot].has_ref : false;
+}
+
+size_t DeferredFusedBatch::captured_count() const {
+  if (!impl_) return 0;
+  size_t cnt = 0;
+  for (const auto& s : impl_->slots) if (s.captured) ++cnt;
+  return cnt;
+}
+
+ScopedDeferredFusedBatch::ScopedDeferredFusedBatch(DeferredFusedBatch* const batch)
+    : prev_(tls_deferred_fused_batch()) {
+  tls_deferred_fused_batch() = batch;
+}
+
+ScopedDeferredFusedBatch::~ScopedDeferredFusedBatch() {
+  tls_deferred_fused_batch() = prev_;
+}
+
+DeferredFusedBatch* current_deferred_fused_batch() {
+  return tls_deferred_fused_batch();
+}
+
+std::vector<FusedBatchTargetOutput> DeferredFusedBatch::execute(FusedBatchSharedRef& shared_out) {
+  Timer timer;
+  std::vector<FusedBatchTargetOutput> outputs;
+  if (!impl_ || !impl_->shared_initialized) return outputs;
+
+  std::vector<size_t> cap_slots;
+  cap_slots.reserve(impl_->slots.size());
+  for (size_t k = 0; k < impl_->slots.size(); ++k) {
+    if (impl_->slots[k].captured) cap_slots.push_back(k);
+  }
+  const size_t K_cap = cap_slots.size();
+  if (K_cap == 0) return outputs;
+
+  const int nstates = impl_->nstates;
+  const size_t nact = impl_->nact;
+  const size_t rows = impl_->rows;
+  const size_t ndet = impl_->ndet;
+  const size_t p = nact * nact;
+  const size_t pairs = p * (p + 1) / 2;
+  const size_t total_triples = p * (p + 1) * (p + 2) / 6;
+  const auto& table = *impl_->table;
+  const auto& fockact = *impl_->fockact;
+  const auto& d3_all = *impl_->deci3_rdm;
+  const auto& opt_cfg = ::bagel::smith_opt::active_config();
+  const bool use_rdm_cache = static_cast<bool>(impl_->rdm_cache);
+
+  // Populate shared reference metadata for caller's affine postprocessing patch.
+  shared_out.nstates = nstates;
+  shared_out.nact = nact;
+  shared_out.rows = rows;
+  shared_out.min_de0 = impl_->min_de0;
+  shared_out.info = impl_->info;
+  shared_out.xmsmat = impl_->xmsmat;
+  shared_out.e0all = impl_->e0all;
+  shared_out.rdm1_xms = impl_->rdm1_xms;
+  shared_out.c_ptrs.resize(static_cast<size_t>(nstates), nullptr);
+  shared_out.first_ptrs.resize(static_cast<size_t>(nstates), nullptr);
+  if (use_rdm_cache) {
+    shared_out.rdm_cache_keepalive = impl_->rdm_cache;
+    for (int s = 0; s < nstates; ++s) {
+      shared_out.c_ptrs[static_cast<size_t>(s)] = impl_->rdm_cache->c_ptr(s);
+      shared_out.first_ptrs[static_cast<size_t>(s)] = impl_->rdm_cache->d_ptr(s);
+    }
+  } else {
+    shared_out.c_owned = impl_->c_owned;
+    shared_out.first_owned.resize(static_cast<size_t>(nstates));
+    for (int s = 0; s < nstates; ++s) {
+      shared_out.c_ptrs[static_cast<size_t>(s)] = shared_out.c_owned[static_cast<size_t>(s)].data();
+      shared_out.first_owned[static_cast<size_t>(s)].resize(rows * p);
+      table.first(shared_out.c_ptrs[static_cast<size_t>(s)], shared_out.first_owned[static_cast<size_t>(s)].data());
+      shared_out.first_ptrs[static_cast<size_t>(s)] = shared_out.first_owned[static_cast<size_t>(s)].data();
+    }
+  }
+
+  // Temporarily lock weak keys for V3CSFCache / U4CSFCache lookup (zero RMA ownership retained).
+  auto v2_sp = impl_->v2_key.lock();
+  auto h1_sp = impl_->h1_key.lock();
+  auto f1_sp = impl_->f1_key.lock();
+  auto ci_sp = impl_->ci_key.lock();
+  std::vector<std::shared_ptr<MultiTensor>> t2_locked;
+  bool cache_keys_valid = static_cast<bool>(v2_sp && ci_sp && static_cast<int>(impl_->t2_mt_keys.size()) == nstates);
+  if (cache_keys_valid) {
+    t2_locked.resize(static_cast<size_t>(nstates));
+    for (int s = 0; s < nstates; ++s) {
+      t2_locked[static_cast<size_t>(s)] = impl_->t2_mt_keys[static_cast<size_t>(s)].lock();
+      if (!t2_locked[static_cast<size_t>(s)] || !t2_locked[static_cast<size_t>(s)]->at(s)) {
+        cache_keys_valid = false;
+        break;
+      }
+    }
+  }
+
+  constexpr size_t max_v3_cache_bytes = 64ull * 1024ull * 1024ull;
+  constexpr size_t max_u4_cache_bytes = 64ull * 1024ull * 1024ull;
+  const size_t v3_bytes = rows * static_cast<size_t>(nstates) * sizeof(double);
+  const size_t u4_bytes = rows * static_cast<size_t>(nstates) * static_cast<size_t>(nstates) * sizeof(double);
+  const bool can_cache_v3 = cache_keys_valid && (v3_bytes <= max_v3_cache_bytes);
+  const bool can_cache_u4 = cache_keys_valid && (u4_bytes <= max_u4_cache_bytes);
+
+  std::shared_ptr<const std::vector<double>> v3_cached;
+  std::shared_ptr<const std::vector<double>> u4_cached;
+  if (can_cache_v3)
+    v3_cached = V3CSFCache::instance().lookup(impl_->info, v2_sp, h1_sp, f1_sp, t2_locked, ci_sp, impl_->table, nstates, nact, rows);
+  if (can_cache_u4)
+    u4_cached = U4CSFCache::instance().lookup(impl_->info, v2_sp, h1_sp, f1_sp, t2_locked, ci_sp, impl_->table, nstates, nact, rows);
+
+  // Inspect Term 3 sparsity and distinct adiabatic states across all captured targets.
+  std::vector<uint8_t> pair_needed(static_cast<size_t>(nstates) * static_cast<size_t>(nstates), 0);
+  size_t n_a_needed = 0;
+  std::vector<int> uniq_ids;
+  std::vector<std::vector<double>> uniq_h;
+  auto ensure_uniq = [&](const int st_id, const std::vector<double>& h_vec) -> size_t {
+    for (size_t i = 0; i < uniq_ids.size(); ++i)
+      if (uniq_ids[i] == st_id) return i;
+    uniq_ids.push_back(st_id);
+    uniq_h.push_back(h_vec);
+    return uniq_ids.size() - 1;
+  };
+  for (size_t idx = 0; idx < K_cap; ++idx) {
+    const auto& sd = impl_->slots[cap_slots[idx]];
+    ensure_uniq(sd.targetJ, sd.h_J);
+    ensure_uniq(sd.targetI, sd.h_I);
+    for (int n = 0; n < nstates; ++n) {
+      for (int m = 0; m < nstates; ++m) {
+        const size_t nm = static_cast<size_t>(n) * nstates + m;
+        if (sd.c_nm[nm] != 0.0 && !pair_needed[nm]) {
+          pair_needed[nm] = 1;
+          ++n_a_needed;
+        }
+      }
+    }
+  }
+  const size_t s_uniq = uniq_ids.size();
+
+  // Dedicated CI memory planner & thread-schedule selection (strictly honors zero headroom & cimaxchunk).
+  const int total_p = ::bagel::thread_budget::total_threads();
+  const size_t budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
+      opt_cfg, ::bagel::smith_opt::StateMemoryPhase::CIContract, 0, 0);
+  const bool zero_budget = (budget_bytes == 0);
+  const bool explicit_state_sched = (opt_cfg.state_teams > 0 || opt_cfg.state_inner_threads > 0);
+  const size_t ijmax = impl_->info->cimaxchunk();
+  const size_t slab_inner_est = choose_fixed_slab_for_inner_par(impl_->slab_limit, rows, pairs, total_p, budget_bytes);
+  const size_t nslabs_inner_est = (rows + slab_inner_est - 1) / slab_inner_est;
+
+  ::bagel::thread_budget::StateSchedule batch_sched;
+  if (zero_budget) {
+    batch_sched.outer_teams = 1;
+    batch_sched.inner_threads = (opt_cfg.state_inner_threads > 0)
+        ? std::min<int>(total_p, opt_cfg.state_inner_threads) : total_p;
+  } else if (!explicit_state_sched && (total_p <= 1 || (rows >= 2048 && nslabs_inner_est >= 2))) {
+    batch_sched.outer_teams = 1;
+    batch_sched.inner_threads = total_p;
+  } else if (::bagel::smith_opt::can_parallel_local_states(opt_cfg, nstates)) {
+    const size_t est_wbytes = (rows * (K_cap + 2) * (p + 1) + slab_inner_est * pairs) * sizeof(double);
+    batch_sched = ::bagel::thread_budget::choose_state_schedule(
+        nstates, total_p, est_wbytes, budget_bytes,
+        opt_cfg.state_teams, opt_cfg.state_inner_threads);
+  } else {
+    batch_sched.outer_teams = 1;
+    batch_sched.inner_threads = (opt_cfg.state_inner_threads > 0)
+        ? std::min<int>(total_p, opt_cfg.state_inner_threads) : total_p;
+  }
+  size_t slab_batch = choose_fixed_slab_for_inner_par(
+      impl_->slab_limit, rows, pairs, batch_sched.inner_threads,
+      budget_bytes / static_cast<size_t>(std::max<int>(1, batch_sched.outer_teams)));
+
+  // Persistent Stage A/B baseline bytes (sum_batch, v3_built, v3_can/d4_adj_can, uncached first).
+  const size_t prod_ci_col_bytes = (p + 1) * rows * sizeof(double);
+  const size_t persist_bytes =
+      K_cap * static_cast<size_t>(nstates) * rows * sizeof(double)
+      + (!v3_cached ? static_cast<size_t>(nstates) * rows * sizeof(double) : 0ull)
+      + (!use_rdm_cache ? static_cast<size_t>(nstates) * rows * p * sizeof(double) : 0ull)
+      + static_cast<size_t>(nstates) * total_triples * sizeof(double) *
+        ((!v3_cached ? 1ull : 0ull) + ((n_a_needed > 0 && !u4_cached) ? 1ull : 0ull));
+
+  // Hybrid Term 3 selection: T3-A (fused into Stage A + U4 cache) vs T3-B (adiabatic-ket Stage B).
+  size_t max_u4_cols_per_ket = 0;
+  for (int m = 0; m < nstates; ++m) {
+    size_t row_cnt = 0;
+    for (int dest_m = 0; dest_m < nstates; ++dest_m)
+      if (pair_needed[static_cast<size_t>(m) * nstates + dest_m]) ++row_cnt;
+    max_u4_cols_per_ket = std::max(max_u4_cols_per_ket, row_cnt);
+  }
+  const bool populate_full_u4 = can_cache_u4 && (n_a_needed == static_cast<size_t>(nstates) * static_cast<size_t>(nstates));
+  const size_t u4_cols_per_ket = populate_full_u4 ? static_cast<size_t>(nstates) : max_u4_cols_per_ket;
+  const size_t t3a_extra_bytes =
+      static_cast<size_t>(batch_sched.outer_teams) * u4_cols_per_ket * prod_ci_col_bytes
+      + static_cast<size_t>(nstates) * static_cast<size_t>(nstates) * rows * sizeof(double);
+  const bool t3a_fits_mem = !zero_budget &&
+      (persist_bytes + t3a_extra_bytes <= budget_bytes) &&
+      (t3a_extra_bytes <= budget_bytes / 2ull);
+  const size_t n_a_work = populate_full_u4 ? (static_cast<size_t>(nstates) * static_cast<size_t>(nstates)) : n_a_needed;
+  const size_t n_b_work = s_uniq * static_cast<size_t>(nstates);
+  bool use_t3a = (n_a_needed == 0) ? false : (static_cast<bool>(u4_cached) || ((n_a_work <= n_b_work + s_uniq * 4) && t3a_fits_mem));
+
+  // Enforce cimaxchunk (doubles) workspace ceiling on active CI columns + panel.
+  const size_t v3_cols = v3_cached ? 0ull : 1ull;
+  if (use_t3a && !u4_cached && ijmax > 0) {
+    const size_t min_t3a_doubles = (1ull + v3_cols + u4_cols_per_ket) * (p + 1) * rows + slab_batch * pairs;
+    if (min_t3a_doubles > ijmax)
+      use_t3a = false;
+  }
+
+  // Choose K_chunk strictly within budget_bytes, cimaxchunk, and LP64 BLAS limits.
+  const size_t active_u4_cols = (use_t3a && !u4_cached) ? u4_cols_per_ket : 0ull;
+  const size_t fixed_ws_per_team =
+      rows * p * sizeof(double)
+      + static_cast<size_t>(batch_sched.inner_threads) * slab_batch * pairs * sizeof(double)
+      + (v3_cols + active_u4_cols) * (prod_ci_col_bytes + total_triples * sizeof(double));
+  const size_t fixed_ws_total =
+      persist_bytes
+      + (active_u4_cols > 0 ? static_cast<size_t>(nstates) * static_cast<size_t>(nstates) * rows * sizeof(double) : 0ull)
+      + static_cast<size_t>(batch_sched.outer_teams) * fixed_ws_per_team;
+  const size_t per_target_bytes = static_cast<size_t>(batch_sched.outer_teams) * (
+      prod_ci_col_bytes
+      + 3ull * total_triples * sizeof(double)
+      + static_cast<size_t>(batch_sched.inner_threads) * slab_batch * (p + 18) * sizeof(double));
+  const size_t lp64_lim = static_cast<size_t>(std::numeric_limits<int>::max()) / std::max<size_t>(1, p + 1);
+  const size_t lp64_max_k = (lp64_lim > static_cast<size_t>(nstates) + 2)
+      ? (lp64_lim - static_cast<size_t>(nstates) - 2) : 1;
+  size_t K_chunk = std::min<size_t>(K_cap, lp64_max_k);
+  if (zero_budget) {
+    K_chunk = 1;
+  } else if (per_target_bytes > 0) {
+    const size_t avail_for_k = (budget_bytes > fixed_ws_total) ? (budget_bytes - fixed_ws_total) : 0;
+    const size_t mem_k = std::max<size_t>(1, avail_for_k / per_target_bytes);
+    K_chunk = std::min<size_t>(K_chunk, mem_k);
+  }
+  if (ijmax > 0) {
+    const size_t ci_col_doubles = (p + 1) * rows;
+    const size_t fixed_ci_doubles = (v3_cols + active_u4_cols) * ci_col_doubles + slab_batch * pairs;
+    const size_t cimax_k = (ijmax > fixed_ci_doubles && ci_col_doubles > 0)
+        ? std::max<size_t>(1, (ijmax - fixed_ci_doubles) / ci_col_doubles) : 1;
+    K_chunk = std::min<size_t>(K_chunk, cimax_k);
+    const size_t total_ci_doubles = (K_chunk + v3_cols + active_u4_cols) * ci_col_doubles;
+    if (total_ci_doubles + slab_batch * pairs > ijmax && pairs > 0) {
+      const size_t rem = (ijmax > total_ci_doubles) ? (ijmax - total_ci_doubles) : 0;
+      slab_batch = std::max<size_t>(1, std::min<size_t>(slab_batch, rem / pairs));
+    }
+  }
+  const size_t n_chunks = (K_cap + K_chunk - 1) / K_chunk;
+
+  // Effective thread count honoring explicit single-team budgets (P1-5).
+  const int helper_nth = explicit_state_sched
+      ? std::max<int>(1, batch_sched.outer_teams * batch_sched.inner_threads)
+      : total_p;
+
+  // Pack target-independent v3_can[m] (if v3 miss) and adjoint d4_adj_can[m] (if Term 3 needed & u4 miss) ONCE.
+  std::vector<csf_ci::CompactCanonicalState> v3_can;
+  if (!v3_cached) {
+    v3_can.resize(static_cast<size_t>(nstates));
+    ::bagel::thread_budget::ParallelExceptionSlot exc_v3;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(helper_nth) proc_bind(close) if (helper_nth > 1 && nstates > 1)
+#endif
+    for (int m = 0; m < nstates; ++m) {
+      if (exc_v3.has_exception()) continue;
+      exc_v3.run([&]() {
+        v3_can[static_cast<size_t>(m)] = csf_ci::pack_ci_density_compact_can(
+            nact, fockact, d3_all[m].d0,
+            d3_all[m].d1.data(), d3_all[m].d2.data(), d3_all[m].d3.data(), nullptr, 1.0);
+      });
+    }
+    exc_v3.rethrow_if_any();
+  }
+
+  std::vector<csf_ci::CompactCanonicalState> d4_adj_can;
+  if (n_a_needed > 0 && !u4_cached) {
+    d4_adj_can.resize(static_cast<size_t>(nstates));
+    ::bagel::thread_budget::ParallelExceptionSlot exc_d4;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(helper_nth) proc_bind(close) if (helper_nth > 1 && nstates > 1)
+#endif
+    for (int m = 0; m < nstates; ++m) {
+      if (exc_d4.has_exception()) continue;
+      exc_d4.run([&]() {
+        const FlatDeci3 d4_m = adjoint_flat_deci3(d3_all[m], nact);
+        d4_adj_can[static_cast<size_t>(m)] = csf_ci::pack_ci_density_compact_can(
+            nact, fockact, d4_m.d0, d4_m.d1.data(), d4_m.d2.data(), d4_m.d3.data(), nullptr, 1.0);
+      });
+    }
+    exc_d4.rethrow_if_any();
+  }
+
+  std::fprintf(stdout,
+               "CI CSF batched gradient: targets=%zu det=%zu csf=%zu states=%d slab=%zu chunks=%zu teams=%dx%d t3=%s rdm_cache=%s v3_cache=%s u4_cache=%s\n",
+               K_cap, ndet, rows, nstates, slab_batch, n_chunks,
+               batch_sched.outer_teams, batch_sched.inner_threads,
+               (n_a_needed == 0) ? "none" : (use_t3a ? "A_fused" : "B_adiabatic"),
+               use_rdm_cache ? "hit" : "miss",
+               v3_cached ? "hit" : (can_cache_v3 ? "miss" : "bypass"),
+               u4_cached ? "hit" : (use_t3a && populate_full_u4 ? "miss" : "bypass"));
+
+  auto gemm = [](int m, int n, int k, const double* a, const double* b, double beta, double* c, int ldc) {
+    dgemm_("N", "N", m, n, k, 1.0, a, m, b, k, beta, c, ldc);
+  };
+
+  std::vector<std::vector<double>> sum_batch(K_cap, std::vector<double>(rows * static_cast<size_t>(nstates), 0.0));
+  std::vector<std::vector<std::vector<double>>> d4_actions(K_cap);
+  for (size_t idx = 0; idx < K_cap; ++idx) {
+    if (impl_->slots[cap_slots[idx]].has_direct4)
+      d4_actions[idx].assign(static_cast<size_t>(nstates), std::vector<double>(p, 0.0));
+  }
+
+  std::shared_ptr<std::vector<double>> v3_built;
+  if (!v3_cached)
+    v3_built = std::make_shared<std::vector<double>>(rows * static_cast<size_t>(nstates), 0.0);
+  std::shared_ptr<std::vector<double>> u4_built;
+  if (n_a_needed > 0 && use_t3a && !u4_cached)
+    u4_built = std::make_shared<std::vector<double>>(rows * static_cast<size_t>(nstates) * static_cast<size_t>(nstates), 0.0);
+
+  enum TwoKind { TK_DELTA = 0, TK_V3 = 1, TK_U4 = 2 };
+  struct TwoMapEntry {
+    TwoKind kind;
+    size_t index; // delta -> idx in [0, K_cap), v3 -> m, u4 -> dest_m
+  };
+
+  // Stage A: for each target chunk, evaluate ket m = 0 .. nstates-1 (E_hi & E^(f)_hi generated ONCE per ket/chunk!).
+  for (size_t c_beg = 0; c_beg < K_cap; c_beg += K_chunk) {
+    const size_t c_end = std::min<size_t>(K_cap, c_beg + K_chunk);
+    const bool first_chunk = (c_beg == 0);
+
+    auto eval_stage_a_ket = [&](const int m) {
+      std::vector<const csf_ci::CompactCanonicalState*> two_items;
+      std::vector<TwoMapEntry> two_map;
+      std::vector<size_t> three_to_two;
+      std::vector<const csf_ci::direct4::CompactRdm4Can*> d4_items;
+      std::vector<size_t> d4_map;
+
+      for (size_t idx = c_beg; idx < c_end; ++idx) {
+        const auto& sd = impl_->slots[cap_slots[idx]];
+        const auto& dcan = sd.delta_can[static_cast<size_t>(m)];
+        if (dcan.has_two) {
+          const size_t s_slot = two_items.size();
+          two_items.push_back(&dcan);
+          two_map.push_back(TwoMapEntry{TK_DELTA, idx});
+          if (dcan.has_three)
+            three_to_two.push_back(s_slot);
+        }
+        if (sd.has_direct4 && sd.d4_can[static_cast<size_t>(m)].nonzero) {
+          d4_items.push_back(&sd.d4_can[static_cast<size_t>(m)]);
+          d4_map.push_back(idx);
+        }
+      }
+      if (first_chunk && !v3_cached && v3_can[static_cast<size_t>(m)].has_two) {
+        two_items.push_back(&v3_can[static_cast<size_t>(m)]);
+        two_map.push_back(TwoMapEntry{TK_V3, static_cast<size_t>(m)});
+      }
+      if (first_chunk && n_a_needed > 0 && use_t3a && !u4_cached) {
+        for (int dest_m = 0; dest_m < nstates; ++dest_m) {
+          const size_t nm = static_cast<size_t>(m) * nstates + dest_m;
+          if (!populate_full_u4 && !pair_needed[nm]) continue;
+          if (d4_adj_can[static_cast<size_t>(dest_m)].has_two) {
+            two_items.push_back(&d4_adj_can[static_cast<size_t>(dest_m)]);
+            two_map.push_back(TwoMapEntry{TK_U4, static_cast<size_t>(dest_m)});
+          }
+        }
+      }
+
+      if (two_items.empty() && d4_items.empty()) return;
+
+      std::vector<double> ci_tmp(two_items.size() * rows, 0.0);
+      std::vector<double> d4_tmp(d4_items.size() * p, 0.0);
+      const double* const pre_first = shared_out.first_ptrs[static_cast<size_t>(m)];
+      const double* const pre_sec = (use_rdm_cache && !three_to_two.empty()) ? impl_->rdm_cache->f_ptr(m) : nullptr;
+
+      csf_ci::contract_canonical_batch(
+          table, shared_out.c_ptrs[static_cast<size_t>(m)], fockact,
+          pre_first, pre_sec, two_items, three_to_two, d4_items,
+          slab_batch, 1.0,
+          two_items.empty() ? nullptr : ci_tmp.data(),
+          d4_items.empty() ? nullptr : d4_tmp.data(),
+          gemm);
+
+      // Scatter CI outputs (each ket m owns disjoint state slice m in sum_batch[idx], v3_built[m], u4_built[m, *])
+      for (size_t s = 0; s < two_map.size(); ++s) {
+        const double* const src = ci_tmp.data() + s * rows;
+        if (two_map[s].kind == TK_DELTA) {
+          const size_t idx = two_map[s].index;
+          const double fac = impl_->slots[cap_slots[idx]].factor;
+          double* const dst = sum_batch[idx].data() + static_cast<size_t>(m) * rows;
+          for (size_t r = 0; r < rows; ++r) dst[r] += fac * src[r];
+        } else if (two_map[s].kind == TK_V3) {
+          double* const dst = v3_built->data() + static_cast<size_t>(m) * rows;
+          std::copy_n(src, rows, dst);
+        } else {
+          const size_t dest_m = two_map[s].index;
+          double* const dst = u4_built->data() + (static_cast<size_t>(m) * nstates + dest_m) * rows;
+          std::copy_n(src, rows, dst);
+        }
+      }
+
+      // Exact original FP64 Direct4 order: slab accumulation FIRST, then subtract_rdm4_normal_order AFTER!
+      if (!d4_items.empty()) {
+        const double* const r2_ptr = impl_->rdm2_diag[static_cast<size_t>(m)]->data();
+        const double* const r3_ptr = impl_->rdm3_diag[static_cast<size_t>(m)]->data();
+        std::vector<double> w_tilde;
+        for (size_t kd = 0; kd < d4_items.size(); ++kd) {
+          const size_t idx = d4_map[kd];
+          double* const act_m = d4_actions[idx][static_cast<size_t>(m)].data();
+          std::copy_n(d4_tmp.data() + kd * p, p, act_m);
+          csf_ci::direct4::reconstruct_w_tilde(*d4_items[kd], w_tilde);
+          csf_ci::direct4::subtract_rdm4_normal_order(w_tilde.data(), r2_ptr, r3_ptr, static_cast<int>(nact), act_m);
+        }
+      }
+    };
+
+    if (batch_sched.outer_teams > 1) {
+      ::bagel::thread_budget::ScopedNestedBudget nested(batch_sched.outer_teams, batch_sched.inner_threads);
+      ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(batch_sched.outer_teams) proc_bind(spread)
+#endif
+      {
+        ::bagel::thread_budget::ScopedWorkerBudget wb(batch_sched.inner_threads);
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 1)
+#endif
+        for (int m = 0; m < nstates; ++m) {
+          if (exc.has_exception()) continue;
+          exc.run([&]() { eval_stage_a_ket(m); });
+        }
+      }
+      exc.rethrow_if_any();
+    } else {
+      ::bagel::thread_budget::ScopedWorkerBudget wb(batch_sched.inner_threads);
+      for (int m = 0; m < nstates; ++m)
+        eval_stage_a_ket(m);
+    }
+  }
+
+  if (!v3_cached && can_cache_v3)
+    V3CSFCache::instance().store(impl_->info, v2_sp, h1_sp, f1_sp, t2_locked, ci_sp, impl_->table, nstates, nact, rows, v3_built);
+  if (n_a_needed > 0 && use_t3a && !u4_cached && populate_full_u4)
+    U4CSFCache::instance().store(impl_->info, v2_sp, h1_sp, f1_sp, t2_locked, ci_sp, impl_->table, nstates, nact, rows, u4_built);
+
+  // Release temporary strong cache keys now that Stage A cache publication is complete.
+  v2_sp.reset();
+  h1_sp.reset();
+  f1_sp.reset();
+  ci_sp.reset();
+  t2_locked.clear();
+
+  // In check mode, track max partial/term magnitude across Terms 1/2/3 before cancellation
+  // so relative <= 1e-13 tolerance reflects true FP64 rounding floor.
+  std::vector<double> check_term_scale(impl_->check_mode ? K_cap : 0, 0.0);
+  if (impl_->check_mode) {
+    for (size_t idx = 0; idx < K_cap; ++idx) {
+      double m1 = 0.0;
+      for (double v : sum_batch[idx]) m1 = std::max(m1, std::fabs(v));
+      check_term_scale[idx] = std::max(check_term_scale[idx], m1);
+    }
+  }
+
+  // Term 2 across all K_cap targets: sum_batch[idx][m] += factor * sum_n c_nm[n, m] * v3[n]
+  {
+    const double* const v3_ptr = v3_cached ? v3_cached->data() : v3_built->data();
+    const size_t total_tm = K_cap * static_cast<size_t>(nstates);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(helper_nth) proc_bind(close) if (helper_nth > 1 && total_tm > 1 && rows * total_tm >= 16384)
+#endif
+    for (size_t tm = 0; tm < total_tm; ++tm) {
+      const size_t idx = tm / static_cast<size_t>(nstates);
+      const int m = static_cast<int>(tm % static_cast<size_t>(nstates));
+      const auto& sd = impl_->slots[cap_slots[idx]];
+      double* const dst = sum_batch[idx].data() + static_cast<size_t>(m) * rows;
+      for (int n = 0; n < nstates; ++n) {
+        const double w_nm = sd.factor * sd.c_nm[static_cast<size_t>(n) * nstates + m];
+        if (w_nm == 0.0) continue;
+        const double* const src = v3_ptr + static_cast<size_t>(n) * rows;
+        for (size_t r = 0; r < rows; ++r) dst[r] += w_nm * src[r];
+      }
+    }
+    if (impl_->check_mode) {
+      for (size_t idx = 0; idx < K_cap; ++idx) {
+        double m2 = 0.0;
+        for (double v : sum_batch[idx]) m2 = std::max(m2, std::fabs(v));
+        check_term_scale[idx] = std::max(check_term_scale[idx], m2);
+      }
+    }
+  }
+
+  // Term 3 across all K_cap targets: T3-A (U_{n,m} linear combination) or T3-B (adiabatic-ket Stage B).
+  if (n_a_needed > 0) {
+    if (use_t3a) {
+      const double* const u4_ptr = u4_cached ? u4_cached->data() : u4_built->data();
+      const size_t total_tm = K_cap * static_cast<size_t>(nstates);
+#ifdef _OPENMP
+      #pragma omp parallel for schedule(static) num_threads(helper_nth) proc_bind(close) if (helper_nth > 1 && total_tm > 1 && rows * total_tm >= 16384)
+#endif
+      for (size_t tm = 0; tm < total_tm; ++tm) {
+        const size_t idx = tm / static_cast<size_t>(nstates);
+        const int m = static_cast<int>(tm % static_cast<size_t>(nstates));
+        const auto& sd = impl_->slots[cap_slots[idx]];
+        double* const dst = sum_batch[idx].data() + static_cast<size_t>(m) * rows;
+        for (int n = 0; n < nstates; ++n) {
+          const double w_nm = sd.factor * sd.c_nm[static_cast<size_t>(n) * nstates + m];
+          if (w_nm == 0.0) continue;
+          // U_{n,m} = L(D4_m) |c_n> stored at (n * nstates + m) * rows
+          const double* const src = u4_ptr + (static_cast<size_t>(n) * nstates + m) * rows;
+          for (size_t r = 0; r < rows; ++r) dst[r] += w_nm * src[r];
+        }
+      }
+      if (impl_->check_mode) {
+        for (size_t idx = 0; idx < K_cap; ++idx) {
+          const auto& sd = impl_->slots[cap_slots[idx]];
+          double m3 = 0.0;
+          for (int m = 0; m < nstates; ++m) {
+            for (int n = 0; n < nstates; ++n) {
+              const double w_nm = std::fabs(sd.factor * sd.c_nm[static_cast<size_t>(n) * nstates + m]);
+              if (w_nm == 0.0) continue;
+              const double* const src = u4_ptr + (static_cast<size_t>(n) * nstates + m) * rows;
+              for (size_t r = 0; r < rows; ++r) m3 = std::max(m3, w_nm * std::fabs(src[r]));
+            }
+          }
+          check_term_scale[idx] = std::max(check_term_scale[idx], m3);
+        }
+      }
+    } else {
+      // T3-B: compute W^{(A)}_m = L(D4_m) |C^{(A)}> once per distinct adiabatic state A in uniq_ids.
+      const int t3b_threads = explicit_state_sched ? batch_sched.inner_threads : total_p;
+      size_t slab_t3b = choose_fixed_slab_for_inner_par(impl_->slab_limit, rows, pairs, t3b_threads, budget_bytes);
+      if (ijmax > 0 && pairs > 0) {
+        const size_t t3b_ci_doubles = static_cast<size_t>(nstates) * (p + 1) * rows;
+        if (t3b_ci_doubles + slab_t3b * pairs > ijmax) {
+          const size_t rem = (ijmax > t3b_ci_doubles) ? (ijmax - t3b_ci_doubles) : 0;
+          slab_t3b = std::max<size_t>(1, std::min<size_t>(slab_t3b, rem / pairs));
+        }
+      }
+      ::bagel::thread_budget::ScopedWorkerBudget wb_t3b(t3b_threads);
+      std::vector<std::vector<double>> w_adiab(s_uniq, std::vector<double>(static_cast<size_t>(nstates) * rows, 0.0));
+      const std::vector<size_t> empty_three;
+      const std::vector<const csf_ci::direct4::CompactRdm4Can*> empty_d4;
+      for (size_t u = 0; u < s_uniq; ++u) {
+        const int st_id = uniq_ids[u];
+        const auto& h_u = uniq_h[u];
+        std::vector<uint8_t> need_m(static_cast<size_t>(nstates), 0);
+        for (size_t idx = 0; idx < K_cap; ++idx) {
+          const auto& sd = impl_->slots[cap_slots[idx]];
+          if (sd.targetJ == st_id) {
+            for (int m = 0; m < nstates; ++m) if (sd.h_I[m] != 0.0) need_m[static_cast<size_t>(m)] = 1;
+          }
+          if (sd.targetI == st_id) {
+            for (int m = 0; m < nstates; ++m) if (sd.h_J[m] != 0.0) need_m[static_cast<size_t>(m)] = 1;
+          }
+        }
+        std::vector<const csf_ci::CompactCanonicalState*> d4_items_u;
+        std::vector<int> active_m;
+        for (int m = 0; m < nstates; ++m) {
+          if (need_m[static_cast<size_t>(m)] && d4_adj_can[static_cast<size_t>(m)].has_two) {
+            d4_items_u.push_back(&d4_adj_can[static_cast<size_t>(m)]);
+            active_m.push_back(m);
+          }
+        }
+        if (d4_items_u.empty()) continue;
+
+        std::vector<double> c_u(rows, 0.0);
+        for (int n = 0; n < nstates; ++n) {
+          const double hn = h_u[static_cast<size_t>(n)];
+          if (hn == 0.0) continue;
+          const double* const pn = shared_out.c_ptrs[static_cast<size_t>(n)];
+          for (size_t r = 0; r < rows; ++r) c_u[r] += hn * pn[r];
+        }
+        std::vector<double> first_u;
+        if (use_rdm_cache)
+          combine_cached_first(*impl_->rdm_cache, nstates, h_u.data(), first_u);
+
+        std::vector<double> tmp_u(d4_items_u.size() * rows, 0.0);
+        csf_ci::contract_canonical_batch(
+            table, c_u.data(), fockact,
+            use_rdm_cache ? first_u.data() : nullptr, nullptr,
+            d4_items_u, empty_three, empty_d4,
+            slab_t3b, 1.0, tmp_u.data(), nullptr, gemm);
+        for (size_t a = 0; a < active_m.size(); ++a) {
+          std::copy_n(tmp_u.data() + a * rows, rows,
+                      w_adiab[u].data() + static_cast<size_t>(active_m[a]) * rows);
+        }
+      }
+
+      // Combine into sum_batch[idx]:
+      //   Force (J == I): factor * h_I[m] * W^{(I)}_m
+      //   NACME (J != I): factor * 0.5 * (h_I[m] * W^{(J)}_m + h_J[m] * W^{(I)}_m)
+      auto find_u = [&](const int st_id) -> size_t {
+        for (size_t u = 0; u < s_uniq; ++u) if (uniq_ids[u] == st_id) return u;
+        throw std::logic_error("missing adiabatic state in T3-B lookup");
+      };
+      const size_t total_tm = K_cap * static_cast<size_t>(nstates);
+#ifdef _OPENMP
+      #pragma omp parallel for schedule(static) num_threads(helper_nth) proc_bind(close) if (helper_nth > 1 && total_tm > 1 && rows * total_tm >= 16384)
+#endif
+      for (size_t tm = 0; tm < total_tm; ++tm) {
+        const size_t idx = tm / static_cast<size_t>(nstates);
+        const int m = static_cast<int>(tm % static_cast<size_t>(nstates));
+        const auto& sd = impl_->slots[cap_slots[idx]];
+        double* const dst = sum_batch[idx].data() + static_cast<size_t>(m) * rows;
+        const size_t uJ = find_u(sd.targetJ);
+        const size_t uI = find_u(sd.targetI);
+        if (sd.targetJ == sd.targetI) {
+          const double w = sd.factor * sd.h_I[static_cast<size_t>(m)];
+          if (w == 0.0) continue;
+          const double* const src = w_adiab[uI].data() + static_cast<size_t>(m) * rows;
+          for (size_t r = 0; r < rows; ++r) dst[r] += w * src[r];
+        } else {
+          const double wJ = sd.factor * 0.5 * sd.h_I[static_cast<size_t>(m)];
+          const double wI = sd.factor * 0.5 * sd.h_J[static_cast<size_t>(m)];
+          const double* const srcJ = w_adiab[uJ].data() + static_cast<size_t>(m) * rows;
+          const double* const srcI = w_adiab[uI].data() + static_cast<size_t>(m) * rows;
+          if (wJ != 0.0 && wI != 0.0) {
+            for (size_t r = 0; r < rows; ++r) dst[r] += wJ * srcJ[r] + wI * srcI[r];
+          } else if (wJ != 0.0) {
+            for (size_t r = 0; r < rows; ++r) dst[r] += wJ * srcJ[r];
+          } else if (wI != 0.0) {
+            for (size_t r = 0; r < rows; ++r) dst[r] += wI * srcI[r];
+          }
+        }
+      }
+      if (impl_->check_mode) {
+        for (size_t idx = 0; idx < K_cap; ++idx) {
+          const auto& sd = impl_->slots[cap_slots[idx]];
+          const size_t uJ = find_u(sd.targetJ), uI = find_u(sd.targetI);
+          double m3 = 0.0;
+          for (int m = 0; m < nstates; ++m) {
+            if (sd.targetJ == sd.targetI) {
+              const double w = std::fabs(sd.factor * sd.h_I[static_cast<size_t>(m)]);
+              if (w == 0.0) continue;
+              const double* const src = w_adiab[uI].data() + static_cast<size_t>(m) * rows;
+              for (size_t r = 0; r < rows; ++r) m3 = std::max(m3, w * std::fabs(src[r]));
+            } else {
+              const double wJ = sd.factor * 0.5 * sd.h_I[static_cast<size_t>(m)];
+              const double wI = sd.factor * 0.5 * sd.h_J[static_cast<size_t>(m)];
+              const double* const srcJ = w_adiab[uJ].data() + static_cast<size_t>(m) * rows;
+              const double* const srcI = w_adiab[uI].data() + static_cast<size_t>(m) * rows;
+              for (size_t r = 0; r < rows; ++r) m3 = std::max(m3, std::fabs(wJ * srcJ[r] + wI * srcI[r]));
+            }
+          }
+          check_term_scale[idx] = std::max(check_term_scale[idx], m3);
+        }
+      }
+    }
+  }
+
+  // Assemble outputs & run strict <= 1e-13 (abs/rel) check-mode parity audit against independent scalar ref.
+  outputs.resize(K_cap);
+  std::string first_check_err;
+  for (size_t idx = 0; idx < K_cap; ++idx) {
+    const size_t slot = cap_slots[idx];
+    const auto& sd = impl_->slots[slot];
+    auto& out = outputs[idx];
+    out.slot = slot;
+    out.captured = true;
+    out.has_direct4 = sd.has_direct4;
+    if (sd.has_direct4) {
+      auto d4_mat = std::make_shared<Matrix>(static_cast<int>(nact), static_cast<int>(nact), true);
+      for (int m = 0; m < nstates; ++m) {
+        const double* const act_m = d4_actions[idx][static_cast<size_t>(m)].data();
+        for (size_t col = 0; col < nact; ++col)
+          for (size_t row = 0; row < nact; ++row)
+            d4_mat->element(static_cast<int>(row), static_cast<int>(col)) += act_m[row + nact * col];
+      }
+      d4_mat->symmetrize();
+      out.d4_act_sym = std::move(d4_mat);
+    }
+    out.ci_raw = std::make_shared<Matrix>(static_cast<int>(rows), nstates, true);
+    std::copy(sum_batch[idx].begin(), sum_batch[idx].end(), out.ci_raw->data());
+
+    if (impl_->check_mode) {
+      if (!sd.has_ref || !sd.ref_ci_raw || (sd.has_direct4 && !sd.ref_d4_act_sym))
+        throw std::runtime_error("CI_CONTRACT_BATCH_CHECK failed: missing independent scalar reference for slot " + std::to_string(slot));
+      double max_dd4 = 0.0, max_ref_d4 = 0.0;
+      if (sd.has_direct4) {
+        const size_t n2 = out.d4_act_sym->size();
+        const double* const a = out.d4_act_sym->data();
+        const double* const b = sd.ref_d4_act_sym->data();
+        for (size_t i = 0; i < n2; ++i) {
+          if (!std::isfinite(a[i]) || !std::isfinite(b[i]))
+            throw std::runtime_error("CI_CONTRACT_BATCH_CHECK failed: non-finite direct4 entry");
+          max_dd4 = std::max(max_dd4, std::fabs(a[i] - b[i]));
+          max_ref_d4 = std::max(max_ref_d4, std::fabs(b[i]));
+        }
+      }
+      double max_dci = 0.0, max_ref_ci = 0.0;
+      {
+        const size_t nci = out.ci_raw->size();
+        const double* const a = out.ci_raw->data();
+        const double* const b = sd.ref_ci_raw->data();
+        for (size_t i = 0; i < nci; ++i) {
+          if (!std::isfinite(a[i]) || !std::isfinite(b[i]))
+            throw std::runtime_error("CI_CONTRACT_BATCH_CHECK failed: non-finite CI contraction entry");
+          max_dci = std::max(max_dci, std::fabs(a[i] - b[i]));
+          max_ref_ci = std::max(max_ref_ci, std::fabs(b[i]));
+        }
+      }
+      const double d4_scale = std::max(1.0, max_ref_d4);
+      const double ci_scale = std::max(1.0, std::max(max_ref_ci, check_term_scale[idx]));
+      const double d4_tol = 1.0e-13 * d4_scale;
+      const double ci_tol = 1.0e-13 * ci_scale;
+      const bool ok = (max_dd4 <= d4_tol) && (max_dci <= ci_tol);
+      std::ostringstream oss;
+      oss << "CI_CONTRACT_BATCH_CHECK slot=" << slot << " targets=" << K_cap
+          << std::scientific << std::setprecision(3)
+          << " max_dd4=" << max_dd4 << " (ref=" << max_ref_d4 << " tol=" << d4_tol << ")"
+          << " max_dci=" << max_dci << " (ref=" << max_ref_ci << " scale=" << ci_scale << " tol=" << ci_tol << ")"
+          << (ok ? " PASS" : " FAIL");
+      std::cout << oss.str() << std::endl;
+      if (!ok && first_check_err.empty())
+        first_check_err = oss.str();
+    }
+  }
+  if (!first_check_err.empty())
+    throw std::runtime_error(first_check_err);
+
+  bool any_d4 = false;
+  for (const auto& out : outputs) if (out.has_direct4) { any_d4 = true; break; }
+  if (any_d4) {
+    for (int m = 0; m < nstates; ++m)
+      std::printf("NATIVE_CSF_RDM4_VJP state=%d rows=%zu\n", m, rows);
+  }
+  std::printf("CSF_PT2_SOURCE rows=%zu roots=%d\n", rows, nstates);
+  timer.tick_print("Fused direct4 + CI derivative contraction (batched)");
+  return outputs;
+}
+
+} // namespace MSCASPT2
+} // namespace SMITH
+} // namespace bagel
 
 void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
   Timer timer(1);
@@ -595,6 +1566,8 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
   const size_t norb2 = nact * nact;
   const size_t ndet = info_->ref()->ciwfn()->det()->size();
   const size_t ijmax = info_->cimaxchunk();
+  if (ijmax == 0)
+    throw std::invalid_argument("cimaxchunk must be positive");
   const size_t ijnum = ndet * norb2 * norb2;
   const size_t requested_passes = ndet < 1000 ? 1 : ((mpi__->size() > ((ijnum-1) / ijmax + 1)) && (mpi__->size() != 1)) ? mpi__->size() : (ijnum - 1) / ijmax + 1;
   // Each compact GEMM has a determinant row count and leading dimension
@@ -731,13 +1704,6 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
         //   1. StateRdmCache reuse (zero project/first/second_fock CSR)
         //   2. A2 exact 3-pair canonical normal-ordered hi-outer adjoint (~2.7-2.85x DGEMM cut)
         //   3. Fused direct4 + CI_contr sharing hot E_hi slabs in Stage A
-        constexpr size_t max_v3_cache_bytes = 64ull * 1024ull * 1024ull;
-        const size_t v3_bytes = rows * static_cast<size_t>(nstates) * sizeof(double);
-        const bool can_cache_v3 = (v3_bytes <= max_v3_cache_bytes);
-        std::shared_ptr<const std::vector<double>> v3_cached;
-        if (can_cache_v3)
-          v3_cached = V3CSFCache::instance().lookup(info_, v2_, h1_, f1_, t2all_, ci, table, nstates, nact, rows);
-
         auto* fused_d4_ctx = factored->fused_direct4;
         const bool do_fused_d4 = (fused_d4_ctx != nullptr &&
             fused_d4_ctx->four_weights != nullptr &&
@@ -746,21 +1712,180 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
             static_cast<int>(fused_d4_ctx->four_weights->size()) == nstates &&
             static_cast<int>(fused_d4_ctx->rdm2_diag->size()) == nstates &&
             static_cast<int>(fused_d4_ctx->rdm3_diag->size()) == nstates);
+
+        // Issue #2 Phase A1 deferred capture (strictly after ALL CSF table/projection/LP64/factored checks).
+        auto* deferred_batch = ::bagel::SMITH::MSCASPT2::current_deferred_fused_batch();
+        const bool is_force = (factored->targetJ == factored->targetI);
+        const bool add_imag = info_->shift_imag() && info_->shift() != 0.0;
+        const size_t n4 = norb2 * norb2, n6 = n4 * norb2;
+        const auto& d3_all = *factored->deci3_rdm;
+
+        if (deferred_batch && deferred_batch->impl() && deferred_batch->impl()->defer_capture &&
+            native != nullptr && info_->sssr() && csf_mode != "check" && opt_cfg.ci_csf != "check") {
+          auto* bimpl = deferred_batch->impl();
+          const size_t cur_slot = bimpl->current_slot;
+          std::string skip_reason;
+          if (cur_slot >= bimpl->slots.size())
+            skip_reason = "invalid batch slot";
+          else if (bimpl->expected_nstates > 0 && nstates != bimpl->expected_nstates)
+            skip_reason = "extract_state nstates mismatch";
+          else if (xmsmat_ && (!rdm1all_ || static_cast<int>(e0all_.size()) != nstates))
+            skip_reason = "missing XMS metadata";
+          else if (add_imag && (!etensor1_ || !etensor2_ || !etensor3_ || !etensor4_))
+            skip_reason = "missing imaginary-shift tensors";
+
+          // Codex P0 #1: XMS energy-gap conditioning guard prevents FP64 cancellation in split wmn.
+          double min_de0 = std::numeric_limits<double>::infinity();
+          if (skip_reason.empty() && xmsmat_) {
+            for (int i = 0; i < nstates; ++i) {
+              for (int j = 0; j < i; ++j) {
+                const double de = std::fabs(e0all_[static_cast<size_t>(j)] - e0all_[static_cast<size_t>(i)]);
+                if (de > 1.0e-12 && de < min_de0) min_de0 = de;
+              }
+            }
+            if (std::isfinite(min_de0) && min_de0 < 1.0e-4)
+              skip_reason = "near-degenerate XMS e0 gap";
+          }
+          if (!std::isfinite(min_de0)) min_de0 = 1.0;
+
+          if (skip_reason.empty() && bimpl->shared_initialized) {
+            if (bimpl->nstates != nstates || bimpl->nact != nact || bimpl->rows != rows ||
+                bimpl->table != table || bimpl->info->ciwfn()->civectors() != ci ||
+                !matrices_exact_equal(bimpl->fockact, fockact_) ||
+                !matrices_exact_equal(bimpl->xmsmat, xmsmat_) ||
+                bimpl->e0all != e0all_) {
+              skip_reason = "batch reference mismatch across targets";
+            }
+          }
+
+          if (!skip_reason.empty()) {
+            std::cout << "    * CI CSF batch defer bypassed (" << skip_reason << "), using unbatched path" << std::endl;
+          } else {
+            // Pack compact canonical triangles (5.77x smaller than raw rank-6 inputs) into local candidate first
+            // so any exception leaves both bimpl and native->source untouched.
+            ::bagel::SMITH::MSCASPT2::DeferredSlotData cand;
+            cand.slot = cur_slot;
+            cand.captured = true;
+            cand.has_direct4 = do_fused_d4;
+            cand.targetJ = factored->targetJ;
+            cand.targetI = factored->targetI;
+            cand.factor = factor;
+            cand.c_nm = factored->c_nm;
+            cand.h_J = factored->h_J;
+            cand.h_I = factored->h_I;
+            cand.delta_can.resize(static_cast<size_t>(nstates));
+            if (do_fused_d4)
+              cand.d4_can.resize(static_cast<size_t>(nstates));
+
+            const int nth_cap = ::bagel::thread_budget::worker_threads();
+            const bool par_cap = (nth_cap > 1 && nstates > 1);
+            ::bagel::thread_budget::ParallelExceptionSlot exc_cap;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) num_threads(nth_cap) proc_bind(close) if (par_cap)
+#endif
+            for (int m = 0; m < nstates; ++m) {
+              if (exc_cap.has_exception()) continue;
+              exc_cap.run([&]() {
+                ::bagel::thread_budget::ScopedWorkerBudget wb(par_cap ? 1 : nth_cap);
+                const double* d1p = factored->delta_d1[m].data();
+                const double* d2p = factored->delta_d2[m].data();
+                const double* d3p = factored->delta_d3[m].data();
+                const double* d4p = factored->delta_d4[m].data();
+                std::vector<double> d1_buf, d2_buf, d3_buf, d4_buf;
+                if (add_imag) {
+                  d1_buf = factored->delta_d1[m];
+                  d2_buf = factored->delta_d2[m];
+                  d3_buf = factored->delta_d3[m];
+                  d4_buf = factored->delta_d4[m];
+                  const double* const e1 = etensor1_->at(m, m)->data();
+                  const double* const e2 = etensor2_->at(m, m)->data();
+                  const double* const e3 = etensor3_->at(m, m)->data();
+                  const double* const e4 = etensor4_->at(m, m)->data();
+                  for (size_t i = 0; i < norb2; ++i) d1_buf[i] += e1[i];
+                  for (size_t i = 0; i < n4; ++i)    d2_buf[i] += e2[i];
+                  for (size_t i = 0; i < n6; ++i)    d3_buf[i] += e3[i];
+                  for (size_t i = 0; i < n6; ++i)    d4_buf[i] += e4[i];
+                  d1p = d1_buf.data();
+                  d2p = d2_buf.data();
+                  d3p = d3_buf.data();
+                  d4p = d4_buf.data();
+                }
+                cand.delta_can[static_cast<size_t>(m)] = csf_ci::pack_ci_density_compact_can(
+                    nact, *fockact_, factored->delta_d0[m], d1p, d2p, d3p, d4p, 1.0);
+                if (do_fused_d4) {
+                  cand.d4_can[static_cast<size_t>(m)] = csf_ci::direct4::build_compact_rdm4_can(
+                      fused_d4_ctx->four_weights->at(static_cast<size_t>(m))->data(), nact);
+                }
+              });
+            }
+            exc_cap.rethrow_if_any();
+
+            if (!bimpl->shared_initialized) {
+              bimpl->nstates = nstates;
+              bimpl->nact = nact;
+              bimpl->rows = rows;
+              bimpl->ndet = ndet;
+              bimpl->slab_limit = slab;
+              bimpl->min_de0 = min_de0;
+              bimpl->table = table;
+              bimpl->info = info_;
+              bimpl->fockact = fockact_;
+              bimpl->xmsmat = xmsmat_;
+              bimpl->e0all = e0all_;
+              bimpl->deci3_rdm = factored->deci3_rdm;
+              if (use_rdm_cache) {
+                bimpl->rdm_cache = rdm_cache;
+              } else {
+                bimpl->c_owned.resize(static_cast<size_t>(nstates));
+                for (int s = 0; s < nstates; ++s)
+                  bimpl->c_owned[static_cast<size_t>(s)].assign(c_ptrs[static_cast<size_t>(s)], c_ptrs[static_cast<size_t>(s)] + rows);
+              }
+              if (xmsmat_) {
+                bimpl->rdm1_xms.resize(static_cast<size_t>(nstates) * static_cast<size_t>(nstates));
+                for (int j = 0; j < nstates; ++j)
+                  for (int i = 0; i < nstates; ++i)
+                    bimpl->rdm1_xms[static_cast<size_t>(j) * nstates + i] = rdm1all_->at(j, i)->matrix();
+              }
+              bimpl->v2_key = v2_;
+              bimpl->h1_key = h1_;
+              bimpl->f1_key = f1_;
+              bimpl->ci_key = ci;
+              bimpl->t2_mt_keys.resize(static_cast<size_t>(nstates));
+              for (int s = 0; s < nstates; ++s)
+                bimpl->t2_mt_keys[static_cast<size_t>(s)] = t2all_[static_cast<size_t>(s)];
+              bimpl->shared_initialized = true;
+            }
+            if (do_fused_d4 && bimpl->rdm2_diag.empty()) {
+              bimpl->rdm23_ciwfn = info_->ciwfn();
+              bimpl->rdm2_diag = *fused_d4_ctx->rdm2_diag;
+              bimpl->rdm3_diag = *fused_d4_ctx->rdm3_diag;
+            }
+            bimpl->slots[cur_slot] = std::move(cand);
+            bimpl->last_call_deferred = true;
+
+            // Install zero placeholder ONLY after capture succeeded so CASPT2::solve_gradient computes exact partial terms.
+            native->source = make_shared<Matrix>(rows, nstates, true);
+            native->table = table;
+            return;
+          }
+        }
+
+        const bool use_scalar_ref =
+            (deferred_batch != nullptr && deferred_batch->impl() != nullptr && deferred_batch->impl()->record_scalar_ref);
+
+        constexpr size_t max_v3_cache_bytes = 64ull * 1024ull * 1024ull;
+        const size_t v3_bytes = rows * static_cast<size_t>(nstates) * sizeof(double);
+        const bool can_cache_v3 = !use_scalar_ref && (v3_bytes <= max_v3_cache_bytes);
+        std::shared_ptr<const std::vector<double>> v3_cached;
+        if (can_cache_v3)
+          v3_cached = V3CSFCache::instance().lookup(info_, v2_, h1_, f1_, t2all_, ci, table, nstates, nact, rows);
+
         if (do_fused_d4) {
           fused_d4_ctx->actions.resize(static_cast<size_t>(nstates));
           for (int m = 0; m < nstates; ++m)
             fused_d4_ctx->actions[static_cast<size_t>(m)] = make_shared<RDM<1>>(nact);
         }
 
-        std::fprintf(stdout,"CI CSF gradient: det=%zu csf=%zu states=%d slab=%zu projection_max=%.12e check=%d factored=1 canonical=1 rdm_cache=%s fused_d4=%d v3_cache=%s\n",
-                     ndet,rows,nstates,slab,max_residual,csf_mode=="check",
-                     use_rdm_cache ? "hit" : "miss", do_fused_d4 ? 1 : 0,
-                     v3_cached ? "hit" : (can_cache_v3 ? "miss" : "bypass"));
-
-        const bool is_force = (factored->targetJ == factored->targetI);
-        const bool add_imag = info_->shift_imag() && info_->shift() != 0.0;
-        const size_t n4 = norb2 * norb2, n6 = n4 * norb2;
-        const auto& d3_all = *factored->deci3_rdm;
         shared_ptr<vector<double>> v3_built;
         if (!v3_cached)
           v3_built = make_shared<vector<double>>(rows * static_cast<size_t>(nstates), 0.0);
@@ -775,18 +1900,57 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
                                    + (do_fused_d4 ? n6 : 0)) * sizeof(double);
         const size_t csf_budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
             opt_cfg, ::bagel::smith_opt::StateMemoryPhase::CIContract, csf_wbytes, 0);
+        const int total_p = ::bagel::thread_budget::total_threads();
         ::bagel::thread_budget::StateSchedule csf_sched;
         if (can_csf_par) {
           csf_sched = ::bagel::thread_budget::choose_state_schedule(
-              nstates, ::bagel::thread_budget::total_threads(),
-              csf_wbytes, csf_budget_bytes,
+              nstates, total_p, csf_wbytes, csf_budget_bytes,
               opt_cfg.state_teams, opt_cfg.state_inner_threads);
+          // Issue #2 Bottleneck #2: eliminate non-divisor nstates tail-wave imbalance (eta < 0.85)
+          // by switching to 1 x P inner slab-parallel while preserving 100%-efficient divisor schedules
+          // (5x1@5c, 8x1@8c, 4x1@SA8, 8x2@16c) and strictly honoring explicit state_teams/inner overrides.
+          if (!use_scalar_ref && opt_cfg.state_teams == 0 && opt_cfg.state_inner_threads == 0 &&
+              csf_sched.outer_teams > 1 && total_p > 1 && rows >= static_cast<size_t>(total_p) * 256) {
+            const int waves = (nstates + csf_sched.outer_teams - 1) / csf_sched.outer_teams;
+            const double eta = static_cast<double>(nstates * csf_sched.inner_threads)
+                             / static_cast<double>(total_p * waves);
+            if (eta < 0.85) {
+              const size_t slab_try = choose_fixed_slab_for_inner_par(slab, rows, pairs, total_p, csf_budget_bytes);
+              const size_t nslabs_try = (rows + slab_try - 1) / slab_try;
+              if (nslabs_try >= static_cast<size_t>(total_p) * 2) {
+                csf_sched.outer_teams = 1;
+                csf_sched.inner_threads = total_p;
+              }
+            }
+          }
         } else {
           csf_sched.outer_teams = 1;
-          csf_sched.inner_threads = ::bagel::thread_budget::total_threads();
+          csf_sched.inner_threads = (opt_cfg.state_inner_threads > 0)
+              ? std::min<int>(total_p, opt_cfg.state_inner_threads) : total_p;
         }
-        const size_t slab_a = std::min<size_t>(slab, csf_sched.outer_teams > 1 ? 1024 : 2048);
+        const size_t slab_a = use_scalar_ref
+            ? std::min<size_t>(slab, csf_sched.outer_teams > 1 ? 1024 : 2048)
+            : choose_fixed_slab_for_inner_par(
+                  slab, rows, pairs, csf_sched.inner_threads,
+                  csf_budget_bytes / static_cast<size_t>(std::max<int>(1, csf_sched.outer_teams)));
         const size_t stage_a_bw = csf_ci::choose_canonical_bw(norb2, stage_a_panels + (do_fused_d4 ? 1 : 0));
+
+        std::fprintf(stdout,"CI CSF gradient: det=%zu csf=%zu states=%d slab=%zu teams=%dx%d projection_max=%.12e check=%d factored=1 canonical=1 rdm_cache=%s fused_d4=%d v3_cache=%s%s\n",
+                     ndet,rows,nstates,slab_a,csf_sched.outer_teams,csf_sched.inner_threads,max_residual,csf_mode=="check",
+                     use_rdm_cache ? "hit" : "miss", do_fused_d4 ? 1 : 0,
+                     v3_cached ? "hit" : (can_cache_v3 ? "miss" : "bypass"),
+                     use_scalar_ref ? " scalar_ref=1" : "");
+
+        auto run_contract = [&](const double* c_ket, const csf_ci::CanonicalWeights& w_in,
+                                const size_t s_in, const double fac_in, double* out_in,
+                                const double* pf_in, const double* ps_in,
+                                const csf_ci::FusedDirect4State* f4_in) {
+          if (use_scalar_ref) {
+            csf_ci::contract_canonical_scalar_ref(*table, c_ket, *fockact_, w_in, s_in, fac_in, out_in, gemm, pf_in, ps_in, f4_in);
+          } else {
+            csf_ci::contract_canonical(*table, c_ket, *fockact_, w_in, s_in, fac_in, out_in, gemm, pf_in, ps_in, f4_in);
+          }
+        };
 
         auto eval_stage_a_state = [&](const int m) {
           const double* d1p = factored->delta_d1[m].data();
@@ -840,9 +2004,8 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
             csf_ci::pack_ci_density_canonical_hi_outer(
                 w, 1, *fockact_, d3_all[m].d0, d3_all[m].d1.data(), d3_all[m].d2.data(), d3_all[m].d3.data(), nullptr, 1.0);
             std::vector<double> out2(rows * 2, 0.0);
-            csf_ci::contract_canonical(
-                *table, c_ptrs[static_cast<size_t>(m)], *fockact_, w, slab_a, 1.0, out2.data(), gemm,
-                pre_first, pre_sec, do_fused_d4 ? &f4s : nullptr);
+            run_contract(c_ptrs[static_cast<size_t>(m)], w, slab_a, 1.0, out2.data(),
+                         pre_first, pre_sec, do_fused_d4 ? &f4s : nullptr);
             double* const v3_m = v3_built->data() + static_cast<size_t>(m) * rows;
             for (size_t r = 0; r < rows; ++r) {
               dst_m[r] += factor * out2[r];
@@ -852,9 +2015,8 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
             csf_ci::CanonicalWeights w(nact, 1, /*alloc_three=*/d4_nz, d4_nz ? 0 : -1, stage_a_bw);
             csf_ci::pack_ci_density_canonical_hi_outer(
                 w, 0, *fockact_, factored->delta_d0[m], d1p, d2p, d3p, d4_nz ? d4p : nullptr, 1.0);
-            csf_ci::contract_canonical(
-                *table, c_ptrs[static_cast<size_t>(m)], *fockact_, w, slab_a, factor, dst_m, gemm,
-                pre_first, pre_sec, do_fused_d4 ? &f4s : nullptr);
+            run_contract(c_ptrs[static_cast<size_t>(m)], w, slab_a, factor, dst_m,
+                         pre_first, pre_sec, do_fused_d4 ? &f4s : nullptr);
           }
 
           if (do_fused_d4) {
@@ -892,9 +2054,8 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
               csf_ci::CanonicalWeights w_d4(nact, 1, /*alloc_three=*/false);
               csf_ci::pack_ci_density_canonical_hi_outer(
                   w_d4, 0, *fockact_, d4_m.d0, d4_m.d1.data(), d4_m.d2.data(), d4_m.d3.data(), nullptr, 1.0);
-              csf_ci::contract_canonical(
-                  *table, c_tilde.data(), *fockact_, w_d4, slab_a, factor, dst_m, gemm,
-                  use_rdm_cache ? first_tilde.data() : nullptr, nullptr, nullptr);
+              run_contract(c_tilde.data(), w_d4, slab_a, factor, dst_m,
+                           use_rdm_cache ? first_tilde.data() : nullptr, nullptr, nullptr);
             }
           }
         };
@@ -917,6 +2078,7 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
           }
           exc.rethrow_if_any();
         } else {
+          ::bagel::thread_budget::ScopedWorkerBudget wb(csf_sched.inner_threads);
           for (int m = 0; m < nstates; ++m)
             eval_stage_a_state(m);
         }
@@ -949,8 +2111,11 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
           }
         }
 
-        // Stage B for Force (targetJ == targetI): rank-1 Term 3 on a single ket |C^{(I)}> using all threads!
+        // Stage B for Force (targetJ == targetI): rank-1 Term 3 on a single ket |C^{(I)}>!
         if (is_force) {
+          const int stage_b_nth = (opt_cfg.state_teams > 0 || opt_cfg.state_inner_threads > 0)
+              ? csf_sched.inner_threads : total_p;
+          ::bagel::thread_budget::ScopedWorkerBudget wb_b(stage_b_nth);
           std::vector<int> active_m;
           active_m.reserve(nstates);
           for (int m = 0; m < nstates; ++m)
@@ -986,16 +2151,16 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
               });
             }
             exc_pack.rethrow_if_any();
-            const size_t slab_b = std::min<size_t>(slab, 2048);
+            const size_t slab_b = use_scalar_ref
+                ? std::min<size_t>(slab, 2048)
+                : choose_fixed_slab_for_inner_par(slab, rows, pairs, ::bagel::thread_budget::worker_threads(), csf_budget_bytes);
             if (n_active == static_cast<size_t>(nstates)) {
-              csf_ci::contract_canonical(
-                  *table, c_I.data(), *fockact_, w_d4, slab_b, factor, sum.data(), gemm,
-                  use_rdm_cache ? first_I.data() : nullptr, nullptr, nullptr);
+              run_contract(c_I.data(), w_d4, slab_b, factor, sum.data(),
+                           use_rdm_cache ? first_I.data() : nullptr, nullptr, nullptr);
             } else {
               std::vector<double> tmp(rows * n_active, 0.0);
-              csf_ci::contract_canonical(
-                  *table, c_I.data(), *fockact_, w_d4, slab_b, factor, tmp.data(), gemm,
-                  use_rdm_cache ? first_I.data() : nullptr, nullptr, nullptr);
+              run_contract(c_I.data(), w_d4, slab_b, factor, tmp.data(),
+                           use_rdm_cache ? first_I.data() : nullptr, nullptr, nullptr);
               for (size_t idx = 0; idx < n_active; ++idx) {
                 double* const dst = sum.data() + static_cast<size_t>(active_m[idx]) * rows;
                 const double* const src = tmp.data() + idx * rows;
@@ -1005,26 +2170,65 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
             }
           }
         }
+
+        // In check mode Call 2, record independent scalar reference outputs for Phase A2 audit.
+        if (use_scalar_ref) {
+          auto* bimpl = deferred_batch->impl();
+          const size_t cur_slot = bimpl->current_slot;
+          if (cur_slot < bimpl->slots.size()) {
+            auto& sd = bimpl->slots[cur_slot];
+            if (do_fused_d4) {
+              auto d4_ref = make_shared<Matrix>(static_cast<int>(nact), static_cast<int>(nact), true);
+              for (int m = 0; m < nstates; ++m)
+                for (size_t col = 0; col < nact; ++col)
+                  for (size_t row = 0; row < nact; ++row)
+                    d4_ref->element(static_cast<int>(row), static_cast<int>(col)) +=
+                        fused_d4_ctx->actions[static_cast<size_t>(m)]->element(row, col);
+              d4_ref->symmetrize();
+              sd.ref_d4_act_sym = std::move(d4_ref);
+            }
+            sd.ref_ci_raw = make_shared<Matrix>(static_cast<int>(rows), nstates, true);
+            std::copy(sum.begin(), sum.end(), sd.ref_ci_raw->data());
+            sd.has_ref = true;
+          }
+        }
       } else {
-        std::fprintf(stdout,"CI CSF gradient: det=%zu csf=%zu states=%d slab=%zu projection_max=%.12e check=%d canonical=1 rdm_cache=%s\n",
-                     ndet,rows,nstates,slab,max_residual,csf_mode=="check",use_rdm_cache ? "hit" : "miss");
         const size_t rhs = static_cast<size_t>(nstates) * (norb2 + 1);
-        const size_t slab_par = std::min<size_t>(slab, 2048);
+        const size_t slab_par_est = std::min<size_t>(slab, 2048);
         const size_t csf_wbytes = (rows * (rhs + (use_rdm_cache ? 1 : 3) * norb2 + static_cast<size_t>(nstates))
-                                   + slab_par * pairs + 2 * (pairs * norb2 / 3) * static_cast<size_t>(nstates)) * sizeof(double);
+                                   + slab_par_est * pairs + 2 * (pairs * norb2 / 3) * static_cast<size_t>(nstates)) * sizeof(double);
         const size_t csf_extra_reserved = static_cast<size_t>(nstates) * rows * static_cast<size_t>(nstates) * sizeof(double);
         const size_t csf_budget_bytes = ::bagel::smith_opt::state_memory_budget_bytes(
             opt_cfg, ::bagel::smith_opt::StateMemoryPhase::CIContract, csf_wbytes, csf_extra_reserved);
+        const int total_p = ::bagel::thread_budget::total_threads();
         ::bagel::thread_budget::StateSchedule csf_sched;
         if (can_csf_par) {
           csf_sched = ::bagel::thread_budget::choose_state_schedule(
-              nstates, ::bagel::thread_budget::total_threads(),
-              csf_wbytes, csf_budget_bytes,
+              nstates, total_p, csf_wbytes, csf_budget_bytes,
               opt_cfg.state_teams, opt_cfg.state_inner_threads);
+          if (opt_cfg.state_teams == 0 && opt_cfg.state_inner_threads == 0 &&
+              csf_sched.outer_teams > 1 && total_p > 1 && rows >= static_cast<size_t>(total_p) * 256) {
+            const int waves = (nstates + csf_sched.outer_teams - 1) / csf_sched.outer_teams;
+            const double eta = static_cast<double>(nstates * csf_sched.inner_threads)
+                             / static_cast<double>(total_p * waves);
+            if (eta < 0.85) {
+              const size_t slab_try = choose_fixed_slab_for_inner_par(slab, rows, pairs, total_p, csf_budget_bytes);
+              if ((rows + slab_try - 1) / slab_try >= static_cast<size_t>(total_p) * 2) {
+                csf_sched.outer_teams = 1;
+                csf_sched.inner_threads = total_p;
+              }
+            }
+          }
         } else {
           csf_sched.outer_teams = 1;
-          csf_sched.inner_threads = ::bagel::thread_budget::total_threads();
+          csf_sched.inner_threads = (opt_cfg.state_inner_threads > 0)
+              ? std::min<int>(total_p, opt_cfg.state_inner_threads) : total_p;
         }
+        const size_t slab_par = choose_fixed_slab_for_inner_par(
+            slab, rows, pairs, csf_sched.inner_threads,
+            csf_budget_bytes / static_cast<size_t>(std::max<int>(1, csf_sched.outer_teams)));
+        std::fprintf(stdout,"CI CSF gradient: det=%zu csf=%zu states=%d slab=%zu teams=%dx%d projection_max=%.12e check=%d canonical=1 rdm_cache=%s\n",
+                     ndet,rows,nstates,slab_par,csf_sched.outer_teams,csf_sched.inner_threads,max_residual,csf_mode=="check",use_rdm_cache ? "hit" : "miss");
         if (csf_sched.outer_teams > 1) {
           ensure_denci();
           std::vector<std::vector<double>> loc_sums(nstates);
@@ -1064,6 +2268,7 @@ void MSCASPT2::MSCASPT2::do_rdm_deriv(double factor) {
             sum[idx] = acc;
           }
         } else {
+          ::bagel::thread_budget::ScopedWorkerBudget wb(csf_sched.inner_threads);
           for (int s=0; s<nstates; ++s) {
             auto weights = make_canonical_weights(s);
             csf_ci::contract_canonical(

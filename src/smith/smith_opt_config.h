@@ -162,6 +162,7 @@ struct SmithOptConfig {
   bool orth_residual_verify = true;     // exact FP64 residual check when metric conditioning exceeds threshold
   double orth_residual_verify_cond = 1.0e12; // Wave 6: condition-number trigger for final V2 verify (0.0 = always)
   std::string lambda_batch = "off";     // Wave 6: multi-RHS PT2_Lambda batch ("off" | "auto" | "on" | "check")
+  std::string ci_contract_batch = "off"; // Issue #2: multi-target Fused direct4 + CI_contr batch ("off" | "auto" | "on" | "check")
 };
 
 enum class StateMemoryPhase {
@@ -520,6 +521,10 @@ inline SmithOptConfig parse_config(const std::shared_ptr<const PTree>& smith_or_
   if (cfg.lambda_batch != "off" && cfg.lambda_batch != "auto" &&
       cfg.lambda_batch != "on" && cfg.lambda_batch != "check")
     throw std::invalid_argument("smith_opt.lambda_batch must be off, auto, on, or check");
+  cfg.ci_contract_batch = sub->get<std::string>("ci_contract_batch", "auto");
+  if (cfg.ci_contract_batch != "off" && cfg.ci_contract_batch != "auto" &&
+      cfg.ci_contract_batch != "on" && cfg.ci_contract_batch != "check")
+    throw std::invalid_argument("smith_opt.ci_contract_batch must be off, auto, on, or check");
 
   return cfg;
 }

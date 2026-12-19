@@ -203,6 +203,66 @@ class MSCASPT2 {
     std::vector<double> nimag() const { return nimag_; }
 };
 
+// Multi-target batched Fused direct4 + CI derivative contraction (Issue #2).
+struct FusedBatchTargetOutput {
+  size_t slot = 0;
+  bool captured = false;
+  bool has_direct4 = false;
+  std::shared_ptr<Matrix> d4_act_sym;  // nact x nact, symmetrized sum over states (null if !has_direct4)
+  std::shared_ptr<Matrix> ci_raw;      // rows x nstates in XMS-rotated CSF basis
+};
+
+struct FusedBatchSharedRef {
+  int nstates = 0;
+  size_t nact = 0;
+  size_t rows = 0;
+  double min_de0 = 0.0;
+  std::shared_ptr<const SMITH_Info<double>> info;
+  std::shared_ptr<const Matrix> xmsmat;
+  std::vector<double> e0all;
+  std::vector<std::shared_ptr<Matrix>> rdm1_xms;
+  std::vector<std::vector<double>> c_owned;
+  std::vector<std::vector<double>> first_owned;
+  std::shared_ptr<const void> rdm_cache_keepalive;
+  std::vector<const double*> c_ptrs;
+  std::vector<const double*> first_ptrs;
+};
+
+struct DeferredFusedBatchImpl;
+
+class DeferredFusedBatch {
+  std::shared_ptr<DeferredFusedBatchImpl> impl_;
+ public:
+  DeferredFusedBatch(size_t num_slots, bool check_mode, int expected_nstates);
+  ~DeferredFusedBatch();
+
+  void set_current_slot(size_t slot);
+  void set_capture_mode(bool defer_capture, bool record_scalar_ref);
+  void begin_do_rdm_deriv();
+  bool last_call_deferred() const;
+  bool try_get_shared_rdm23(const std::shared_ptr<const CIWfn>& ciwfn, int nstates,
+                            const std::vector<std::shared_ptr<RDM<2>>>*& r2_out,
+                            const std::vector<std::shared_ptr<RDM<3>>>*& r3_out) const;
+  bool slot_captured(size_t slot) const;
+  bool slot_has_ref(size_t slot) const;
+  size_t captured_count() const;
+
+  std::vector<FusedBatchTargetOutput> execute(FusedBatchSharedRef& shared_out);
+
+  DeferredFusedBatchImpl* impl() const { return impl_.get(); }
+};
+
+class ScopedDeferredFusedBatch {
+  DeferredFusedBatch* prev_;
+ public:
+  explicit ScopedDeferredFusedBatch(DeferredFusedBatch* batch);
+  ~ScopedDeferredFusedBatch();
+  ScopedDeferredFusedBatch(const ScopedDeferredFusedBatch&) = delete;
+  ScopedDeferredFusedBatch& operator=(const ScopedDeferredFusedBatch&) = delete;
+};
+
+DeferredFusedBatch* current_deferred_fused_batch();
+
 }
 }
 }
