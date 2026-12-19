@@ -76,6 +76,19 @@ struct CsfRelaxedCISchur {
   double last_sigma_sec = 0.0;
   mutable std::vector<csf_sigma::BatchScratch> cg_team_scratch;
 
+  void reset_solve_state() const {
+    r_sub = 0;
+    Q_sub.clear();
+    HQ_sub.clear();
+    T_eigvals.clear();
+    T_eigvecs.clear();
+    T_dirty = false;
+    singular_detected = false;
+    total_cg_iters = 0;
+    total_schur_calls = 0;
+    total_cg_sigma_calls = 0;
+  }
+
   void project_sa(double* v) const {
     const int n = static_cast<int>(ncsf);
     // Twice-applied MGS guarantees machine-precision orthogonality to SA manifold.
@@ -270,7 +283,13 @@ struct CsfRelaxedCISchur {
       last_sigma_sec = (fci->last_csf_sigma_sec() > 0.0) ? fci->last_csf_sigma_sec() : t_build_sec;
       total_build_sigma_calls = 0;
     } else {
-      for (int s = 0; s < nstate; ++s) max_res = std::max(max_res, max_res_s[s]);
+      for (int s = 0; s < nstate; ++s) {
+        if (!std::isfinite(max_res_s[s])) {
+          max_res = max_res_s[s];
+          break;
+        }
+        max_res = std::max(max_res, max_res_s[s]);
+      }
       last_sigma_sec = t_build_sec;
       total_build_sigma_calls = static_cast<size_t>(nstate);
     }
@@ -364,6 +383,10 @@ struct CsfRelaxedCISchur {
         continue;
       }
       b_norm[s] = std::sqrt(ddot_(n_i, b_vec[s].data(), 1, b_vec[s].data(), 1));
+      if (!std::isfinite(b_norm[s])) {
+        singular_detected = true;
+        return false;
+      }
       if (!(b_norm[s] > 1.0e-30)) {
         done[s] = 1;
         continue;
@@ -399,6 +422,10 @@ struct CsfRelaxedCISchur {
           }
           project_sa(r_vec[s].data());
           const double r_nrm = std::sqrt(ddot_(n_i, r_vec[s].data(), 1, r_vec[s].data(), 1));
+          if (!std::isfinite(r_nrm)) {
+            singular_detected = true;
+            return false;
+          }
           if (r_nrm <= tol[s]) done[s] = 1;
         }
       }
@@ -426,7 +453,13 @@ struct CsfRelaxedCISchur {
       p_vec[s] = w_vec[s];
       hp_vec[s].resize(ncsf);
       rz[s] = ddot_(n_i, r_vec[s].data(), 1, w_vec[s].data(), 1);
-      if (!(rz[s] > 0.0) || !std::isfinite(rz[s])) done[s] = 1;
+      const double r_init_nrm = std::sqrt(ddot_(n_i, r_vec[s].data(), 1, r_vec[s].data(), 1));
+      if (!std::isfinite(r_init_nrm) || !std::isfinite(rz[s]) || rz[s] < 0.0 ||
+          (r_init_nrm > tol[s] && !(rz[s] > 0.0))) {
+        singular_detected = true;
+        return false;
+      }
+      if (!(rz[s] > 0.0)) done[s] = 1;
     }
 
     std::vector<int> active_states;
@@ -460,31 +493,49 @@ struct CsfRelaxedCISchur {
         project_sa(hp_vec[s].data());
         const double pAp = ddot_(n_i, p_vec[s].data(), 1, hp_vec[s].data(), 1);
         const double p2 = ddot_(n_i, p_vec[s].data(), 1, p_vec[s].data(), 1);
-        if (!(pAp > gap_floor * p2) || !std::isfinite(pAp)) {
+        if (!std::isfinite(pAp) || !std::isfinite(p2) || !(pAp > gap_floor * p2)) {
           // Exact positivity guard: external state is degenerate or below SA manifold.
           // Abort Schur cleanly on this crossing macro-step instead of truncating directions.
           singular_detected = true;
           return false;
         }
         const double alpha = rz[s] / pAp;
+        if (!std::isfinite(alpha)) {
+          singular_detected = true;
+          return false;
+        }
         daxpy_(n_i, alpha, p_vec[s].data(), 1, z_vec[s].data(), 1);
         daxpy_(n_i, -alpha, hp_vec[s].data(), 1, r_vec[s].data(), 1);
         project_sa(r_vec[s].data());
         const double r_nrm = std::sqrt(ddot_(n_i, r_vec[s].data(), 1, r_vec[s].data(), 1));
-        if (!std::isfinite(r_nrm) || r_nrm <= tol[s]) {
+        if (!std::isfinite(r_nrm)) {
+          singular_detected = true;
+          return false;
+        }
+        if (r_nrm <= tol[s]) {
           done[s] = 1;
           continue;
         }
         apply_precond(s, r_vec[s], w_vec[s]);
         const double rz_new = ddot_(n_i, r_vec[s].data(), 1, w_vec[s].data(), 1);
-        if (!(rz_new > 0.0) || !std::isfinite(rz_new)) {
-          done[s] = 1;
-          continue;
+        if (!std::isfinite(rz_new) || !(rz_new > 0.0)) {
+          singular_detected = true;
+          return false;
         }
         const double beta = rz_new / rz[s];
         for (size_t i = 0; i < ncsf; ++i)
           p_vec[s][i] = w_vec[s][i] + beta * p_vec[s][i];
         rz[s] = rz_new;
+      }
+    }
+
+    // Reject diverged or corrupted CG solves before accumulating into sigma_out.
+    for (int s = 0; s < nstate; ++s) {
+      if (done[s] || weights[s] == 0.0 || !(b_norm[s] > 1.0e-30)) continue;
+      const double final_rnrm = std::sqrt(ddot_(n_i, r_vec[s].data(), 1, r_vec[s].data(), 1));
+      if (!std::isfinite(final_rnrm) || final_rnrm > b_norm[s]) {
+        singular_detected = true;
+        return false;
       }
     }
 

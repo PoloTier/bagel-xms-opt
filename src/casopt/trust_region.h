@@ -10,6 +10,7 @@
 #include <cmath>
 #include <deque>
 #include <iostream>
+#include <limits>
 #include <list>
 #include <memory>
 #include <stdexcept>
@@ -71,6 +72,11 @@ class TrustRegionAugHess {
     VectorB eig_;
     double max_step_;
     double last_mu_min_ = 0.0;
+    double best_err_ = std::numeric_limits<double>::infinity();
+    int best_size_ = 0;
+    VectorB best_vec_;
+    double best_lambda_ = 1.0;
+    double best_dm_ = 0.0;
 
     double& mat(int i, int j) { return mat_->element(i, j); }
     double mat(int i, int j) const { return mat_->element(i, j); }
@@ -259,12 +265,34 @@ class TrustRegionAugHess {
         : max_(max_dim + 4), size_(0), grad_(grad),
           mat_(std::make_shared<Matrix>(max_dim + 5, max_dim + 5)),
           prod_(max_dim + 4), vec_(max_dim + 4), eig_(max_dim + 5),
-          max_step_(std::max(1.0e-4, max_step)) {
+          max_step_(std::max(1.0e-4, max_step)), best_vec_(max_dim + 4) {
       mat_->zero();
     }
 
     int size() const { return size_; }
     double last_min_eig() const { return last_mu_min_; }
+    bool has_best() const { return best_size_ > 0; }
+    double best_err() const { return best_err_; }
+    double best_lambda() const { return best_lambda_; }
+    double best_dm() const { return best_dm_; }
+
+    void record_best(const double err, const double lambda) {
+      if (size_ > 0 && std::isfinite(err) && std::isfinite(lambda) && err < best_err_) {
+        best_err_ = err;
+        best_size_ = size_;
+        for (int i = 0; i < size_; ++i) best_vec_(i) = vec_(i);
+        best_lambda_ = lambda;
+        best_dm_ = model_reduction();
+      }
+    }
+
+    std::shared_ptr<RotFile> best_civec() const {
+      if (best_size_ <= 0) return civec();
+      auto out = c_.front()->clone();
+      for (int i = 0; i != best_size_; ++i)
+        out->ax_plus_y(best_vec_(i), c_[i]);
+      return out;
+    }
 
     void update(std::shared_ptr<const RotFile> c, std::shared_ptr<const RotFile> s) {
       if (size_ + 1 >= max_) throw std::runtime_error("max size reached in TrustRegionAugHess");

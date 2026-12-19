@@ -174,7 +174,10 @@ void CASSecond::compute() {
   bool prev_step_used_csf_schur = false;
   double prev_schur_grad = 1.0e9;
   double prev_schur_macro_sec = 0.0;
+  double measured_schur_macro_sec = 0.0;
   int schur_stall_count = 0;
+  int schur_cooldown = 0;
+  int schur_cooldown_cycles = 0;
   double orb_macro_time_sum = 0.0;
   int orb_macro_count = 0;
   double orb_micro_time_sum = 0.0;
@@ -660,18 +663,37 @@ void CASSecond::compute() {
       }
       const double avg_orb_macro_now = orb_macro_count > 0 ? (orb_macro_time_sum / orb_macro_count) : 0.0;
       const bool slow_without_drop = prev_step_used_csf_schur && avg_orb_macro_now > 0.0 &&
-          (prev_schur_macro_sec > 5.0 * avg_orb_macro_now) && (gradient > 0.25 * prev_schur_grad);
+          (prev_schur_macro_sec > 5.0 * avg_orb_macro_now) && (gradient > 0.50 * prev_schur_grad);
       if (schur_stall_count >= 2 || slow_without_drop) {
-        auto_schur_disabled = true;
-        if (mpi__->rank() == 0 && do_prof) {
-          muffle_->unmute();
-          cout << "    * CASOPT auto disabling coupled Schur (stalls=" << schur_stall_count
-               << ", slow=" << (slow_without_drop ? 1 : 0)
-               << ", grad=" << scientific << setprecision(2) << gradient
-               << "); finishing with exact orbital AugHess" << endl;
-          muffle_->mute();
+        ++schur_cooldown_cycles;
+        if (schur_cooldown_cycles >= 3) {
+          auto_schur_disabled = true;
+          if (mpi__->rank() == 0 && do_prof) {
+            muffle_->unmute();
+            cout << "    * CASOPT auto disabling coupled Schur (cycles=" << schur_cooldown_cycles
+                 << ", stalls=" << schur_stall_count
+                 << ", slow=" << (slow_without_drop ? 1 : 0)
+                 << ", grad=" << scientific << setprecision(2) << gradient
+                 << "); finishing with exact orbital AugHess" << endl;
+            muffle_->mute();
+          }
+        } else {
+          schur_cooldown = 10;
+          schur_stall_count = 0;
+          if (mpi__->rank() == 0 && do_prof) {
+            muffle_->unmute();
+            cout << "    * CASOPT auto cooling down coupled Schur for " << schur_cooldown
+                 << " macros (cycle=" << schur_cooldown_cycles
+                 << ", slow=" << (slow_without_drop ? 1 : 0)
+                 << ", schur=" << fixed << setprecision(2) << prev_schur_macro_sec
+                 << "s vs orb=" << avg_orb_macro_now << "s, grad=" << scientific << gradient << ")" << endl;
+            muffle_->mute();
+          }
         }
       }
+    }
+    if (want_auto_opt && !prev_step_used_schur && schur_cooldown > 0) {
+      --schur_cooldown;
     }
     if (!prev_step_used_schur && prev_ah_valid && prev_orb_grad > 0.0) {
       const double r_raw = (prev_orb_grad > 1.0e-30) ? (gradient / prev_orb_grad) : 0.95;
@@ -695,7 +717,7 @@ void CASSecond::compute() {
       tr_radius = min(casopt_cfg.trust_radius, max(0.25, 1.5 * prev_ah_step_norm));
     }
     const bool try_coupled_schur = fci_exact_this_iter &&
-        (want_relaxed_ah || (want_auto_opt && basin_locked && !auto_schur_disabled));
+        (want_relaxed_ah || (want_auto_opt && basin_locked && !auto_schur_disabled && schur_cooldown == 0));
     // Only skip CsfRelaxedCISchur at the very end when 1 orbital step is already about to finish
     // (avoid blocking linear-creep tails like 0.57x/macro at 5e-9..1e-10 where 1 quadratic Schur step
     // replaces 5-9 uncoupled macros and converges tightly to ~1e-12!).
@@ -738,8 +760,9 @@ void CASSecond::compute() {
           }
           n_schur_est = static_cast<double>(max(1, k_q));
         }
-        const double est_micros = (n_schur_est <= 1.0) ? 6.0 : 10.0;
-        const double est_schur_macro = est_micros * (avg_orb_micro + 6.0 * sigma_sec) + last_fci_rdm_sec;
+        const double est_micros = (n_schur_est <= 1.0) ? 8.0 : 12.0;
+        const double cold_est = est_micros * (avg_orb_micro + 10.0 * sigma_sec) + last_fci_rdm_sec;
+        const double est_schur_macro = (measured_schur_macro_sec > 0.0) ? measured_schur_macro_sec : cold_est;
         const bool ok = (n_schur_est * est_schur_macro < n_orb_est * avg_orb_macro);
         if (!ok && mpi__->rank() == 0 && do_prof) {
           cout << "    * CASOPT auto skipped CsfRelaxedCISchur (" << static_cast<int>(n_schur_est)
@@ -845,7 +868,9 @@ void CASSecond::compute() {
     }
 
     // Optional bilinear symmetry audit for RelaxedCISchur / CsfRelaxedCISchur on first active macro iteration when profiling
+    double diag_audit_sec = 0.0;
     if (any_ci_schur && do_prof && !ci_sym_checked) {
+      const double t_diag0 = casopt::now_sec();
       ci_sym_checked = true;
       auto k1 = grad->copy();
       k1->normalize();
@@ -859,6 +884,8 @@ void CASSecond::compute() {
       } else {
         csf_ci_schur.add_ci_schur_to_sigma(*k1, *coeff_, *cfock, macro_cache, u_nat, *s1);
         csf_ci_schur.add_ci_schur_to_sigma(*k2, *coeff_, *cfock, macro_cache, u_nat, *s2);
+        // Isolate diagnostic symmetry audit from production Krylov recycling, singular latch, and CG counters.
+        csf_ci_schur.reset_solve_state();
       }
       const double d12 = k1->dot_product(*s2);
       const double d21 = k2->dot_product(*s1);
@@ -878,21 +905,31 @@ void CASSecond::compute() {
         }
       }
       muffle_->mute();
+      diag_audit_sec = casopt::now_sec() - t_diag0;
     }
 
     shared_ptr<const RotFile> sol;
     double final_lambda = 1.0;
     double final_dm = 0.0;
     bool final_use_tr_ah = false;
+    bool any_schur_aborted_this_macro = false;
 
     for (int solve_pass = 0; solve_pass < 2; ++solve_pass) {
       const bool any_ci_schur_pass = use_ci_schur || use_csf_ci_schur;
       const bool use_tr_ah = casopt_cfg.enabled &&
           (any_ci_schur_pass || use_thc_hess_eff || force_exact_ah_this_step ||
            (casopt_cfg.adaptive_micro && basin_locked));
-      const int eff_micro_budget = use_tr_ah
+      const bool use_inexact_schur = use_csf_ci_schur && casopt_cfg.adaptive_micro;
+      const double schur_ew_ratio = use_inexact_schur
+          ? min(0.05, max(1.0e-3, 50.0 * gradient))
+          : 0.0;
+      if (use_inexact_schur && !casopt_cfg.ci_krylov_rtol_set) {
+        csf_ci_schur.krylov_rtol = max(2.0e-4, min(1.0e-2, 0.25 * schur_ew_ratio));
+      }
+      const int base_micro_budget = use_tr_ah
           ? adapt_ctrl.compute_budget(casopt_cfg, gradient, max_micro_iter_, tr_shrunk_recently)
           : max_micro_iter_;
+      const int eff_micro_budget = use_inexact_schur ? min(base_micro_budget, 24) : base_micro_budget;
       unique_ptr<casopt::TrustRegionAugHess> tr_solver;
       unique_ptr<AugHess<RotFile>> native_solver;
       if (use_tr_ah)
@@ -905,6 +942,9 @@ void CASSecond::compute() {
 
       bool schur_aborted = false;
       bool schur_indefinite = false;
+      bool schur_used_best = false;
+      int schur_stag_count = 0;
+      double last_err = 1.0e300;
       double step_lambda = 1.0;
 
       for (int miter = 0; miter != eff_micro_budget; ++miter) {
@@ -969,6 +1009,12 @@ void CASSecond::compute() {
           break;
         }
         const double err = residual->norm() / lambda;
+        const double prev_best_err = (use_inexact_schur && use_tr_ah && tr_solver->has_best())
+            ? tr_solver->best_err()
+            : std::numeric_limits<double>::infinity();
+        if (use_inexact_schur && use_tr_ah)
+          tr_solver->record_best(err, lambda);
+        last_err = err;
         muffle_->unmute();
         if (!miter) cout << endl;
         cout << "         res : " << setw(8) << setprecision(2) << scientific << err
@@ -977,11 +1023,28 @@ void CASSecond::compute() {
              <<       "   step: " << setw(8) << setprecision(2) << scientific << stepsize
              << setw(8) << fixed << setprecision(2) << mtimer.tick() << endl;
         muffle_->mute();
-        const double stop_tol = use_tr_ah
+        double stop_tol = use_tr_ah
             ? adapt_ctrl.compute_tol(casopt_cfg, grad_norm, gradient, thresh_micro_, thresh_microstep_, stepsize, tr_radius, miter)
             : max(thresh_micro_, stepsize * thresh_microstep_);
+        if (use_inexact_schur)
+          stop_tol = max(stop_tol, schur_ew_ratio * grad_norm);
         if (err < stop_tol)
           break;
+        if (use_inexact_schur && use_tr_ah && miter >= 5 &&
+            std::isfinite(prev_best_err) && prev_best_err < 0.05 * grad_norm) {
+          if (!std::isfinite(err) || err > 1.25 * prev_best_err) {
+            schur_used_best = true;
+            break;
+          }
+          if (err >= 0.95 * prev_best_err) {
+            if (++schur_stag_count >= 3) {
+              schur_used_best = true;
+              break;
+            }
+          } else {
+            schur_stag_count = 0;
+          }
+        }
 
         trot = apply_denom(residual, denom, -epsilon, 1.0 / lambda);
         double nrm = 0.0;
@@ -993,6 +1056,7 @@ void CASSecond::compute() {
       }
 
       if (schur_aborted && solve_pass == 0) {
+        any_schur_aborted_this_macro = true;
         use_ci_schur = false;
         use_csf_ci_schur = false;
         if (schur_indefinite && want_auto_opt) {
@@ -1011,10 +1075,17 @@ void CASSecond::compute() {
         continue;
       }
 
-      sol = use_tr_ah ? tr_solver->civec() : native_solver->civec();
-      final_lambda = step_lambda;
+      if (use_inexact_schur && use_tr_ah && tr_solver->has_best() &&
+          (schur_used_best || !std::isfinite(last_err) || tr_solver->best_err() < last_err)) {
+        sol = tr_solver->best_civec();
+        final_lambda = tr_solver->best_lambda();
+        final_dm = tr_solver->best_dm();
+      } else {
+        sol = use_tr_ah ? tr_solver->civec() : native_solver->civec();
+        final_lambda = step_lambda;
+        final_dm = use_tr_ah ? tr_solver->model_reduction() : 0.0;
+      }
       final_use_tr_ah = use_tr_ah;
-      final_dm = use_tr_ah ? tr_solver->model_reduction() : 0.0;
       break;
     }
 
@@ -1046,7 +1117,8 @@ void CASSecond::compute() {
     if (do_prof) casopt_prof.orbital_update += casopt::now_sec() - tupd0;
 
     const double macro_wall_sec = casopt::now_sec() - t_macro_wall0;
-    if (do_prof && use_csf_ci_schur) {
+    const double macro_sched_sec = max(0.0, macro_wall_sec - diag_audit_sec);
+    if (do_prof) {
       casopt_prof.schur_build_sigmas += csf_ci_schur.total_build_sigma_calls;
       casopt_prof.schur_cg_sigmas += csf_ci_schur.total_cg_sigma_calls;
     }
@@ -1055,12 +1127,16 @@ void CASSecond::compute() {
     prev_step_used_csf_schur = use_csf_ci_schur;
     if (used_schur_now) {
       prev_schur_grad = gradient;
-      prev_schur_macro_sec = macro_wall_sec;
+      prev_schur_macro_sec = macro_sched_sec;
+      if (use_csf_ci_schur)
+        measured_schur_macro_sec = (measured_schur_macro_sec > 0.0)
+            ? (0.5 * measured_schur_macro_sec + 0.5 * macro_sched_sec)
+            : macro_sched_sec;
       prev_orb_grad = -1.0;
     } else {
       prev_orb_grad = gradient;
-      if (iter >= 1) {
-        orb_macro_time_sum += macro_wall_sec;
+      if (iter >= 1 && !any_schur_aborted_this_macro) {
+        orb_macro_time_sum += macro_sched_sec;
         ++orb_macro_count;
       }
     }
