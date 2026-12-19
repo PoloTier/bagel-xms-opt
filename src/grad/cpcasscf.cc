@@ -1215,6 +1215,8 @@ BlockFgmresResult solve_block_fgmres_flat(
   auto measure_flat = [&](const double* r, double& o_rms, double& c_rms) {
     const double o_n2 = ddot_(i_orb, r, 1, r, 1);
     const double c_n2 = (ci_size > 0) ? ddot_(i_ci, r + orb_size, 1, r + orb_size, 1) : 0.0;
+    if (!std::isfinite(o_n2) || !std::isfinite(c_n2))
+      throw runtime_error("nonfinite Block-FGMRES Z-CASSCF residual");
     o_rms = std::sqrt(std::max(0.0, o_n2)) * c_orb;
     c_rms = std::sqrt(std::max(0.0, c_n2)) * c_ci;
     if (!std::isfinite(o_rms + c_rms)) throw runtime_error("nonfinite Block-FGMRES Z-CASSCF residual");
@@ -4471,6 +4473,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
   }
   const bool use_fgmres = !refine && !zero_rhs && !recycle_already_conv && cfg_use_fgmres;
   bool need_linear_rm = !refine && !zero_rhs && !recycle_already_conv && !use_fgmres;
+  bool seq_converged = refine || zero_rhs || recycle_already_conv;
   if (zero_rhs) {
     result = source->clone();
     result->zero();
@@ -4590,8 +4593,10 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
       const double zn = z->norm();
       if (zn > 0.0) z->scale(1.0 / zn);
       need_linear_rm = true;
-    } else if (used_recycle) {
-      result->ax_plus_y(1.0, x0);
+    } else {
+      seq_converged = true;
+      if (used_recycle)
+        result->ax_plus_y(1.0, x0);
     }
   }
   if (need_linear_rm) {
@@ -4628,7 +4633,10 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
       ci_rms = rhs_scale * z->second()->rms() * lambda;
       cout << setw(10) << iter << " " << setw(17) << setprecision(10) << orbital_rms
            << setw(17) << ci_rms << setw(10) << setprecision(2) << timer.tick() << endl;
-      if (orbital_rms + ci_rms < stop_thresh) break;
+      if (orbital_rms + ci_rms < stop_thresh) {
+        seq_converged = true;
+        break;
+      }
 
       precond_det(z, use_gcro_deflate, gcro_degen);
       if (gcro_degen) break;
@@ -4673,7 +4681,10 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
           ci_rms = fz->second()->rms() * lambda;
           cout << setw(10) << iter << " " << setw(17) << setprecision(10) << orbital_rms
                << setw(17) << ci_rms << setw(10) << setprecision(2) << timer.tick() << endl;
-          if (orbital_rms + ci_rms < zthresh) break;
+          if (orbital_rms + ci_rms < zthresh) {
+            seq_converged = true;
+            break;
+          }
           precond_det(fz, false, dummy_degen);
           const double zn = fz->norm();
           if (!(zn > 0.0) || !std::isfinite(zn)) break;
@@ -4714,7 +4725,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
     auto fresh = fresh_img->copy();
     *fresh += *source;
     double orb = fresh->first()->rms(), ci = fresh->second()->rms()*lambda;
-    const double verify_tol = used_recycle ? zthresh : std::max(zthresh, 1.0e-8);
+    const double verify_tol = zthresh;
     const bool allow_unconv_flag = casopt::active_config().z_allow_unconverged;
 
     // If recurrence or recycling drifted slightly above verify_tol, run one exact unit-scaled defect-correction polish.
@@ -4763,6 +4774,11 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
     if (!allow_unconv_flag &&
         (!std::isfinite(orb) || !std::isfinite(ci) || (orb + ci) > verify_tol)) {
       throw std::runtime_error("Z-CASSCF true residual verification failed: orb+ci exceeds tolerance");
+    }
+  } else if (!casopt::active_config().z_allow_unconverged) {
+    if (!seq_converged || !std::isfinite(orbital_rms) || !std::isfinite(ci_rms) ||
+        (orbital_rms + ci_rms) > zthresh) {
+      throw std::runtime_error("Z-CASSCF sequential solve failed to converge within tolerance");
     }
   }
   profile_timer.tick_print("Z-CASSCF true residual audit");
@@ -5008,7 +5024,9 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
     const bool is_native = bucket_keys[bidx].is_native;
     const bool project_all = bucket_keys[bidx].project_all;
 
+    const bool det_auto_seq = !is_native && (batch_mode == "auto") && detex && (detex->size() > 4096);
     const bool det_legacy_opt = !is_native && (
+        det_auto_seq ||
         z_option("BAGEL_Z_REFINE") ||
         (casopt_cfg.enabled && (!casopt_cfg.z_csf_table.empty() || casopt_cfg.z_preconditioner == "thc")));
     if (K < 2 || det_legacy_opt) {
@@ -5664,6 +5682,8 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
         if (mpi__->rank() == 0)
           std::printf("Z_STOP threshold=%.16e orbital_rms=%.16e scaled_ci_rms=%.16e iterations=%d\n",
                       eff_tols[k], bres.orb_rms[k], bres.ci_rms[k], bres.steps[k]);
+        if (!allow_unconv_flag && !need_verify && !bres.converged[k])
+          throw runtime_error("determinant Block-FGMRES Z-CASSCF did not converge");
         sols[k] = unpack_det(bres.sol_flat[k].data());
         exact_imgs[k] = unpack_det(bres.exact_img_flat[k].data());
 
