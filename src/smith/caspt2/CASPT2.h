@@ -169,6 +169,8 @@ class CASPT2 : public SpinFreeMethod<double> {
 
     struct StateWorkerTag {};
     CASPT2(const CASPT2& parent, StateWorkerTag);
+    bool solve_lambda_batch_chunk(const std::size_t chunk_idx);
+    void transform_lambda_orth_to_redundant(const int targetJ, const int targetI, const bool reuse_lall);
 
   public:
     CASPT2(std::shared_ptr<const SMITH_Info<double>> ref);
