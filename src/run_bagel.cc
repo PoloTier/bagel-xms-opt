@@ -202,7 +202,11 @@ void bagel::impl::run_bagel_(shared_ptr<const PTree> idata) {
           file_namd_ctx.reset(new namd::WarmStartContext(ncfg));
           file_namd_guard.reset(new namd::ScopedWarmStartContext(file_namd_ctx.get()));
           file_namd_history_path = ncfg.history_file;
-          const bool loaded_hist = file_namd_ctx->load_history_file(file_namd_history_path, cur_ref->geom());
+          const bool explicit_no_load = itree->get_child_optional("load_namd_history") &&
+                                        !itree->get<bool>("load_namd_history", true);
+          const bool loaded_hist = explicit_no_load
+              ? false
+              : file_namd_ctx->load_history_file(file_namd_history_path, cur_ref->geom());
           if (!loaded_hist || file_namd_ctx->history_size() == 0)
             file_namd_ctx->seed_from_reference(cur_ref, 0.0);
           const double dt_fs = itree->get<double>("dt_fs", 0.5);
@@ -239,9 +243,12 @@ void bagel::impl::run_bagel_(shared_ptr<const PTree> idata) {
       const string name = itree->get<string>("file", "reference");
       OArchive archive(name);
       archive << cur_ref;
-      const bool save_hist = (itree->get_child_optional("namd") != nullptr) ||
-                             itree->get<bool>("save_namd_history", false) ||
-                             (file_namd_ctx != nullptr);
+      const bool explicit_no_save = itree->get_child_optional("save_namd_history") &&
+                                    !itree->get<bool>("save_namd_history", true);
+      const bool save_hist = !explicit_no_save &&
+                             ((itree->get_child_optional("namd") != nullptr) ||
+                              itree->get<bool>("save_namd_history", false) ||
+                              (file_namd_ctx != nullptr));
       if (save_hist) {
         if (!file_namd_ctx) {
           auto ncfg = namd::parse_namd_config(itree, /*default_enabled=*/true);

@@ -677,11 +677,11 @@ struct BlockPartition {
 
 struct BlockProcrustesAlignment {
   bool valid = false;
-  Matrix U_core;      // ncore x ncore
-  Matrix U_clo_corr;  // nclo_corr x nclo_corr
-  Matrix U_closed;    // full nclosed x nclosed (block_diag(U_core, U_clo_corr))
-  Matrix U_act;       // nact x nact
-  Matrix U_virt;      // nvirt x nvirt
+  Matrix U_core{0, 0, true};      // ncore x ncore
+  Matrix U_clo_corr{0, 0, true};  // nclo_corr x nclo_corr
+  Matrix U_closed{0, 0, true};    // full nclosed x nclosed (block_diag(U_core, U_clo_corr))
+  Matrix U_act{0, 0, true};       // nact x nact
+  Matrix U_virt{0, 0, true};      // nvirt x nvirt
   double sigma_min_core = 1.0;
   double sigma_min_clo_corr = 1.0;
   double sigma_min_closed = 1.0;
@@ -2172,7 +2172,7 @@ class WarmStartContext {
           for (int hidx = 0; hidx < max_h; ++hidx) {
             const auto& h = history_[static_cast<size_t>(hidx)];
             BlockProcrustesAlignment aln;
-            Matrix O_xms;
+            Matrix O_xms(0, 0, true);
             SignedPermutationMatch xm;
             SignedPermutationMatch mm;
             if (h.basis_sig.compatible_with(sig_curr) && h.Q_pt2 &&
@@ -2217,7 +2217,8 @@ class WarmStartContext {
             for (size_t hidx = 0; hidx < nh && hidx < history_.size(); ++hidx) {
               const auto& h = history_[hidx];
               const auto& O_xms = pt2_epoch_cache_.O_xms_cache[hidx];
-              if (static_cast<int>(O_xms.ndim()) == nstate && static_cast<int>(O_xms.mdim()) == nstate &&
+              if (O_xms.rank() == 2 &&
+                  static_cast<int>(O_xms.ndim()) == nstate && static_cast<int>(O_xms.mdim()) == nstate &&
                   h.heff_rot && static_cast<int>(h.heff_rot->ndim()) == nstate &&
                   static_cast<int>(h.heff_rot->mdim()) == nstate) {
                 Matrix tmp_ms(nstate, nstate, true);
@@ -2475,7 +2476,7 @@ class WarmStartContext {
           z_ref_local.Q_curr = std::move(Q_c);
         }
         z_ref_local.block_aln.resize(z_hist.size());
-        z_ref_local.Wst.resize(z_hist.size());
+        z_ref_local.Wst.assign(z_hist.size(), Matrix(0, 0, true));
         z_ref_local.cas_match.resize(z_hist.size());
         z_ref_local.ci_valid.assign(z_hist.size(), false);
         for (size_t hidx = 0; hidx < z_hist.size(); ++hidx) {
