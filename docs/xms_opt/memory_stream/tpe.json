@@ -1,0 +1,300 @@
+{
+  "1tpe-aug-cc-pvdz": {
+    "computed": {
+      "input_sha256": "9fdea18686b46087a5d746a04d87ea12ed189d9216e00ce6031402515b26aa56",
+      "maxrss_kib": 308240,
+      "norms": [
+        43.46720377184147,
+        2.1279265953100137,
+        1.8887297400254537
+      ],
+      "seconds": 1.832615536171943,
+      "source": {
+        "dense_ao_blocks": 0,
+        "generated": 3,
+        "half_transforms": 0,
+        "kind": "ao_panels",
+        "metric_gemms": 3,
+        "read_bytes": 0,
+        "source": "computed",
+        "width": 1,
+        "write_bytes": 0
+      }
+    },
+    "plan": {
+      "allowance": 61537759232,
+      "dims": {
+        "a": 2,
+        "ao_shells": 118,
+        "ao_width": 1,
+        "aux_shells": 164,
+        "canonical_tile": 0,
+        "check_rdm4f": false,
+        "ci_size": 0,
+        "cimaxchunk": 317520001,
+        "closed": 87,
+        "davidson_subspace": 10,
+        "df_pair_tile": 2048,
+        "direct": true,
+        "e": 2,
+        "explicit_rdm4": 0,
+        "factored_ci": true,
+        "frozen": 26,
+        "full_rdm4f": false,
+        "lambda_rhs": 4,
+        "m": 778,
+        "n": 778,
+        "native_csf": false,
+        "packed_limit": 0,
+        "q": 2876,
+        "rdm_batch": true,
+        "response_group": 1,
+        "states": 2,
+        "stream_grad": true,
+        "targets": 2,
+        "threads": 16
+      },
+      "input_sha256": "344137f27dd53df321f0b344682dddd6aae520d9edc200afb9ae9edf89554b7e",
+      "maxrss_kib": 91524,
+      "minima": {
+        "ao": 366655488,
+        "ci": 46573460328,
+        "density_y": 56377021048,
+        "gradint": 60157779752,
+        "lambda": 425796073312,
+        "mo": 4276760704,
+        "pt2": 395375020496,
+        "rdm": 1090526592,
+        "z": 54866575736
+      },
+      "reason": "pt2: no fitting live set among 2 candidates, minimum_bytes=395375020496, allowance=61537759232",
+      "seconds": 0.5226193559356034
+    }
+  },
+  "1tpe-cc-pvdz": {
+    "computed": {
+      "input_sha256": "0e5b5cbe9a5ad27a7f801f92e791fa165266ee19609d64efb9963b35bc22f2ff",
+      "maxrss_kib": 252452,
+      "norms": [
+        22.89040220394406,
+        2.0670574369341073,
+        1.7741229682930213
+      ],
+      "seconds": 1.8870643698610365,
+      "source": {
+        "dense_ao_blocks": 0,
+        "generated": 3,
+        "half_transforms": 0,
+        "kind": "ao_panels",
+        "metric_gemms": 3,
+        "read_bytes": 0,
+        "source": "computed",
+        "width": 1,
+        "write_bytes": 0
+      }
+    },
+    "plan": {
+      "allowance": 61561528320,
+      "dims": {
+        "a": 2,
+        "ao_shells": 118,
+        "ao_width": 1,
+        "aux_shells": 164,
+        "canonical_tile": 0,
+        "check_rdm4f": false,
+        "ci_size": 0,
+        "cimaxchunk": 317520001,
+        "closed": 87,
+        "davidson_subspace": 10,
+        "df_pair_tile": 2048,
+        "direct": true,
+        "e": 2,
+        "explicit_rdm4": 0,
+        "factored_ci": true,
+        "frozen": 26,
+        "full_rdm4f": false,
+        "lambda_rhs": 4,
+        "m": 464,
+        "n": 464,
+        "native_csf": false,
+        "packed_limit": 0,
+        "q": 2280,
+        "rdm_batch": true,
+        "response_group": 1,
+        "states": 2,
+        "stream_grad": true,
+        "targets": 2,
+        "threads": 16
+      },
+      "input_sha256": "3011c3db06d02b4bfc7cd29c5b9ddd65a69752bf8ff960f2db5f397d16571928",
+      "maxrss_kib": 93392,
+      "minima": {
+        "ao": 224862720,
+        "ci": 14023640616,
+        "density_y": 18731426904,
+        "gradint": 20685060040,
+        "lambda": 126954067168,
+        "mo": 1991469312,
+        "pt2": 117874092176,
+        "rdm": 484996992,
+        "z": 17985987096
+      },
+      "reason": "pt2: no fitting live set among 2 candidates, minimum_bytes=117874092176, allowance=61561528320",
+      "seconds": 2.3682072279043496
+    },
+    "resident": {
+      "input_sha256": "61d3214a8e5196edca08d2c98070fd1b9863bbadcbcc85c5e62faee9bd4c91b6",
+      "maxrss_kib": 4126044,
+      "norms": [
+        22.89040220394406,
+        2.0670574369341073,
+        1.7741229682930213
+      ],
+      "seconds": 2.4956669830717146
+    }
+  },
+  "2tpe-aug-cc-pvdz": {
+    "computed": {
+      "input_sha256": "6c9d8a97ec2954d2d4ea96b11632ceff537303157843940a90c1655418bdd5b3",
+      "maxrss_kib": 710104,
+      "norms": [
+        47.016638525392295,
+        2.1279884695089937,
+        1.9894604001223337
+      ],
+      "seconds": 9.056969756726176,
+      "source": {
+        "dense_ao_blocks": 0,
+        "generated": 3,
+        "half_transforms": 0,
+        "kind": "ao_panels",
+        "metric_gemms": 3,
+        "read_bytes": 0,
+        "source": "computed",
+        "width": 1,
+        "write_bytes": 0
+      }
+    },
+    "plan": {
+      "allowance": 61536268288,
+      "dims": {
+        "a": 2,
+        "ao_shells": 236,
+        "ao_width": 1,
+        "aux_shells": 328,
+        "canonical_tile": 0,
+        "check_rdm4f": false,
+        "ci_size": 0,
+        "cimaxchunk": 317520001,
+        "closed": 175,
+        "davidson_subspace": 10,
+        "df_pair_tile": 2048,
+        "direct": true,
+        "e": 2,
+        "explicit_rdm4": 0,
+        "factored_ci": true,
+        "frozen": 52,
+        "full_rdm4f": false,
+        "lambda_rhs": 4,
+        "m": 1556,
+        "n": 1556,
+        "native_csf": false,
+        "packed_limit": 0,
+        "q": 5752,
+        "rdm_batch": true,
+        "response_group": 1,
+        "states": 2,
+        "stream_grad": true,
+        "targets": 2,
+        "threads": 16
+      },
+      "input_sha256": "bcadcf1c81d21e84593ddb34ec688e6d8530b1b59d736a95949287e2032592cb",
+      "maxrss_kib": 91968,
+      "minima": {
+        "ao": 1466621952,
+        "ci": 716614780264,
+        "density_y": 794246322712,
+        "gradint": 824209099576,
+        "lambda": 6677964532384,
+        "mo": 26776113088,
+        "pt2": 6200438467024,
+        "rdm": 1429401664,
+        "z": 782004282328
+      },
+      "reason": "pt2: no fitting live set among 2 candidates, minimum_bytes=6200438467024, allowance=61536268288",
+      "seconds": 0.46575302397832274
+    }
+  },
+  "2tpe-cc-pvdz": {
+    "computed": {
+      "input_sha256": "03488b63b96592e2eb14ff3f6187f889bed1e9a3a1304828131535d7571279f5",
+      "maxrss_kib": 514196,
+      "norms": [
+        24.338596141488,
+        2.0670574393859593,
+        1.7742359830696557
+      ],
+      "seconds": 4.3550510900095105,
+      "source": {
+        "dense_ao_blocks": 0,
+        "generated": 3,
+        "half_transforms": 0,
+        "kind": "ao_panels",
+        "metric_gemms": 3,
+        "read_bytes": 0,
+        "source": "computed",
+        "width": 1,
+        "write_bytes": 0
+      }
+    },
+    "plan": {
+      "allowance": 61536796672,
+      "dims": {
+        "a": 2,
+        "ao_shells": 236,
+        "ao_width": 1,
+        "aux_shells": 328,
+        "canonical_tile": 0,
+        "check_rdm4f": false,
+        "ci_size": 0,
+        "cimaxchunk": 317520001,
+        "closed": 175,
+        "davidson_subspace": 10,
+        "df_pair_tile": 2048,
+        "direct": true,
+        "e": 2,
+        "explicit_rdm4": 0,
+        "factored_ci": true,
+        "frozen": 52,
+        "full_rdm4f": false,
+        "lambda_rhs": 4,
+        "m": 928,
+        "n": 928,
+        "native_csf": false,
+        "packed_limit": 0,
+        "q": 4560,
+        "rdm_batch": true,
+        "response_group": 1,
+        "states": 2,
+        "stream_grad": true,
+        "targets": 2,
+        "threads": 16
+      },
+      "input_sha256": "33d4eea79a49d85349be85f0459e5a93218c242edbe546e4262ab9f4ee50c1d5",
+      "maxrss_kib": 91760,
+      "minima": {
+        "ao": 899450880,
+        "ci": 213909217960,
+        "density_y": 251079310552,
+        "gradint": 266647233272,
+        "lambda": 1986616019232,
+        "mo": 13264951360,
+        "pt2": 1844461929296,
+        "rdm": 1280839360,
+        "z": 245219079640
+      },
+      "reason": "pt2: no fitting live set among 2 candidates, minimum_bytes=1844461929296, allowance=61536796672",
+      "seconds": 0.47335563274100423
+    }
+  }
+}

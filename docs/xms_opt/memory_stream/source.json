@@ -1,0 +1,162 @@
+{
+  "compile_logs": {
+    "src/ci/fci/fci_rdm.cc": [
+      "make7-4804331.out",
+      "make7-4804361.out",
+      "make7-4804528.out",
+      "make7-4804586.out"
+    ],
+    "src/df/ao_panels.cc": [
+      "make7-4804319.out",
+      "make7-4804326.out",
+      "make7-4804361.out",
+      "make7-4804410.out",
+      "make7-4804456.out",
+      "make7-4804753.out"
+    ],
+    "src/df/df.cc": [
+      "make7-4804319.out",
+      "make7-4804361.out"
+    ],
+    "src/df/paralleldf.cc": [
+      "make7-4804319.out",
+      "make7-4804361.out"
+    ],
+    "src/grad/cpcasscf.cc": [
+      "incr-4804091.out",
+      "incr-4804201.out",
+      "incr-4804214.out",
+      "incr-4804235.out",
+      "make7-4804326.out",
+      "make7-4804331.out",
+      "make7-4804456.out",
+      "make7-4804753.out"
+    ],
+    "src/grad/force.cc": [
+      "incr-4804091.out",
+      "incr-4804214.out",
+      "incr-4804235.out"
+    ],
+    "src/grad/gradeval_base.cc": [
+      "incr-4804091.out",
+      "incr-4804214.out",
+      "incr-4804235.out",
+      "make7-4804331.out",
+      "make7-4804410.out",
+      "make7-4804456.out",
+      "make7-4804753.out"
+    ],
+    "src/main.cc": [
+      "incr-4804087.out",
+      "incr-4804091.out",
+      "incr-4804214.out",
+      "incr-4804235.out",
+      "make7-4804586.out"
+    ],
+    "src/multi/casscf/cassecond.cc": [
+      "incr-4804201.out",
+      "incr-4804235.out",
+      "make7-4804319.out",
+      "make7-4804361.out"
+    ],
+    "src/run_bagel.cc": [
+      "incr-4804091.out",
+      "incr-4804201.out",
+      "incr-4804214.out",
+      "incr-4804235.out",
+      "make7-4804326.out",
+      "make7-4804361.out"
+    ],
+    "src/smith/caspt2/CASPT2.cc": [
+      "incr-4804091.out",
+      "incr-4804235.out",
+      "make7-4804410.out",
+      "make7-4804456.out",
+      "make7-4804753.out"
+    ],
+    "src/smith/caspt2/MSCASPT2.cc": [
+      "make7-4804331.out",
+      "make7-4804361.out"
+    ],
+    "src/smith/caspt2/MSCASPT2_contract.cc": [
+      "make7-4804361.out",
+      "make7-4804528.out",
+      "make7-4804586.out",
+      "make7-4804657.out"
+    ],
+    "src/smith/caspt2/MSCASPT2_shift.cc": [
+      "make7-4804331.out",
+      "make7-4804361.out"
+    ],
+    "src/smith/caspt2grad.cc": [
+      "incr-4804091.out",
+      "incr-4804214.out",
+      "incr-4804235.out",
+      "make7-4804331.out",
+      "make7-4804361.out",
+      "make7-4804410.out",
+      "make7-4804456.out",
+      "make7-4804753.out"
+    ],
+    "src/smith/moint.cc": [
+      "incr-4804091.out",
+      "incr-4804235.out",
+      "make7-4804319.out",
+      "make7-4804361.out",
+      "make7-4804410.out",
+      "make7-4804456.out",
+      "make7-4804753.out"
+    ],
+    "src/smith/smith.cc": [
+      "incr-4804091.out",
+      "incr-4804214.out",
+      "incr-4804235.out",
+      "make7-4804361.out"
+    ],
+    "src/smith/spinfreebase.cc": [
+      "incr-4804091.out",
+      "incr-4804235.out",
+      "make7-4804331.out",
+      "make7-4804361.out",
+      "make7-4804410.out",
+      "make7-4804528.out",
+      "make7-4804586.out"
+    ],
+    "src/util/parallel/rmawindow.cc": [
+      "incr-4804091.out",
+      "incr-4804169.out",
+      "incr-4804201.out",
+      "incr-4804214.out",
+      "incr-4804235.out",
+      "make7-4804326.out"
+    ],
+    "src/wfn/geometry.cc": [
+      "incr-4804091.out",
+      "incr-4804139.out",
+      "incr-4804214.out",
+      "incr-4804235.out",
+      "make7-4804319.out",
+      "make7-4804361.out"
+    ],
+    "src/xms_memory_trace.cc": [
+      "incr-4804087.out",
+      "incr-4804091.out",
+      "incr-4804169.out",
+      "incr-4804201.out",
+      "incr-4804214.out",
+      "incr-4804235.out",
+      "make7-4804326.out",
+      "make7-4804361.out",
+      "make7-4804410.out",
+      "make7-4804456.out",
+      "make7-4804753.out"
+    ]
+  },
+  "sha256": {
+    "candidate/tools/xms_memory/tpe1.xyz": "d3229c228bac68e20593f94ff3574415bbbc87637cf5e025e8cb4e42ac26cda7",
+    "gen12-4804470/cas12-12.bgcsf": "6da638bb00e1597470df7756798e13264987e8577051f64f439a40c3939a6673",
+    "install/lib/libbagel.so": "770b5b3d3ef515785ed9c6f76810193b879a186e95d905323a1165fbc326b600",
+    "installed-inc/lib/libbagel.so": "274fea68c6d4415c47d910f6d5ad54585699d5fa94c941c226765bd35230298f"
+  },
+  "source_delta": "d1cfb3452fb15890c363b87daaaf4559fb54ad3ab1af3d5ca2eeaf5ac931f5cf"
+}

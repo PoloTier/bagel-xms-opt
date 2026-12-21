@@ -1,0 +1,482 @@
+{
+  "alt": {
+    "end": "ALT_TIMING_OK",
+    "job": "alt-4804553",
+    "start": "HOST=cu167 JOB=4804553 START=2026-12-20T16:31:38+08:00"
+  },
+  "ao": {
+    "end": "PANEL_CHECKS_OK",
+    "job": "qao-4804457",
+    "start": "HOST=cu049 JOB=4804457 START=2026-12-20T16:20:20+08:00"
+  },
+  "cap6": {
+    "end": "WAVE_GUARD_OK",
+    "job": "cap6-4804639",
+    "start": "HOST=cu224 JOB=4804639 START=2026-12-20T16:48:01+08:00"
+  },
+  "cap8": {
+    "end": "WAVE_GUARD_OK",
+    "job": "cap8-4804640",
+    "start": "HOST=cu219 JOB=4804640 START=2026-12-20T16:48:01+08:00"
+  },
+  "cas12_check": {
+    "end": "SA12_OK 336 11619528704 0.0",
+    "job": "check12-4804819",
+    "start": "HOST=cu029 JOB=4804819 START=2026-12-20T17:09:18+08:00"
+  },
+  "cas12_energy": {
+    "end": "LARGE_CSF_ENERGY_OK 0.0",
+    "job": "t12-4804779",
+    "start": "HOST=cu029 JOB=4804779 START=2026-12-20T17:02:12+08:00"
+  },
+  "combined": {
+    "cold-probe": [
+      {
+        "anon": 48095232,
+        "cgroup_current": 81825792,
+        "cgroup_dirty": 126976,
+        "cgroup_peak": 81825792,
+        "file": 47104000,
+        "host_remaining": 261319512064,
+        "job_remaining": 61765701632,
+        "kind": "budget",
+        "local_ranks": 1,
+        "node_reserve": 95199232,
+        "pending": 0,
+        "per_rank_allowance": 61670502400,
+        "rank": 0,
+        "read_bytes": 0,
+        "requests": [
+          [
+            1,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "reservation_peak": 0,
+        "reserved": 0,
+        "rma_file_mapped": 0,
+        "rma_live": 0,
+        "rma_mapped": 0,
+        "rss": 95199232,
+        "rss_hwm": 95199232,
+        "scratch_available": 134724681728,
+        "seconds": 0.0545141,
+        "stage": "before_ao",
+        "tmpfs": true,
+        "user_limit": 68719476736,
+        "write_bytes": 8192
+      },
+      {
+        "kind": "ao_probe",
+        "metric_power": 0,
+        "norm": 47.016638525392295,
+        "width": 1
+      },
+      {
+        "kind": "ao_probe",
+        "metric_power": 1,
+        "norm": 2.1279884695089937,
+        "width": 1
+      },
+      {
+        "kind": "ao_probe",
+        "metric_power": 2,
+        "norm": 1.9894604001223337,
+        "width": 1
+      },
+      {
+        "dense_ao_blocks": 0,
+        "generated": 3,
+        "half_transforms": 0,
+        "kind": "ao_panels",
+        "metric_gemms": 3,
+        "read_bytes": 0,
+        "source": "computed",
+        "width": 1,
+        "write_bytes": 0
+      },
+      {
+        "anon": 147615744,
+        "ao_probe": true,
+        "cgroup_current": 186273792,
+        "cgroup_dirty": 135168,
+        "cgroup_peak": 742088704,
+        "complete": true,
+        "derivative_counter_active": false,
+        "derivative_groups": 0,
+        "dry_run": false,
+        "evaluations": 0,
+        "file": 51490816,
+        "kind": "summary",
+        "largest_bytes": 264684032,
+        "largest_object": "metric",
+        "pending": 0,
+        "rank": 0,
+        "read_bytes": 1036288,
+        "reservation_peak": 407885824,
+        "reserved": 0,
+        "rma_file_mapped": 0,
+        "rma_live": 0,
+        "rma_mapped": 0,
+        "rss": 199106560,
+        "rss_hwm": 731230208,
+        "sampled_peak_rss": 460537856,
+        "sampled_peak_stage": "ao",
+        "seconds": 8.57531,
+        "stage": "end",
+        "write_bytes": 16384
+      }
+    ],
+    "combined": [
+      {
+        "anon": 45096960,
+        "cgroup_current": 81211392,
+        "cgroup_dirty": 270336,
+        "cgroup_peak": 1774956544,
+        "file": 47210496,
+        "host_remaining": 259591856128,
+        "job_remaining": 61766316032,
+        "kind": "budget",
+        "local_ranks": 1,
+        "node_reserve": 91852800,
+        "pending": 0,
+        "per_rank_allowance": 4111261696,
+        "rank": 0,
+        "read_bytes": 0,
+        "requests": [
+          [
+            1,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "reservation_peak": 0,
+        "reserved": 0,
+        "rma_file_mapped": 0,
+        "rma_live": 0,
+        "rma_mapped": 0,
+        "rss": 92307456,
+        "rss_hwm": 92307456,
+        "scratch_available": 134724677632,
+        "seconds": 0.0153506,
+        "stage": "before_ao",
+        "tmpfs": true,
+        "user_limit": 4294967296,
+        "write_bytes": 4096
+      },
+      {
+        "cached": 7713792,
+        "elements": 152883936,
+        "factor_builds": 10,
+        "factor_hits": 9776,
+        "kind": "direct_df",
+        "limit": 16777216,
+        "requests": 5118,
+        "v2_window": 0
+      },
+      {
+        "dense_ao_blocks": 0,
+        "generated": 9,
+        "half_transforms": 425,
+        "kind": "ao_panels",
+        "metric_gemms": 0,
+        "read_bytes": 78203066112,
+        "source": "file",
+        "width": 13,
+        "write_bytes": 58014144
+      },
+      {
+        "anon": 743223296,
+        "ao_probe": false,
+        "cgroup_current": 792190976,
+        "cgroup_dirty": 376832,
+        "cgroup_peak": 1774956544,
+        "complete": true,
+        "derivative_counter_active": true,
+        "derivative_groups": 1,
+        "dry_run": false,
+        "evaluations": 19530,
+        "file": 65007616,
+        "kind": "summary",
+        "largest_bytes": 53374464,
+        "largest_object": "T",
+        "pending": 0,
+        "rank": 0,
+        "read_bytes": 6696960,
+        "reservation_peak": 563268168,
+        "reserved": 0,
+        "rma_file_mapped": 0,
+        "rma_live": 0,
+        "rma_mapped": 126282240,
+        "rss": 808230912,
+        "rss_hwm": 1077190656,
+        "sampled_peak_rss": 1077190656,
+        "sampled_peak_stage": "GradInt",
+        "seconds": 26.9868,
+        "stage": "end",
+        "write_bytes": 58281984
+      }
+    ],
+    "combined-refusal": [
+      {
+        "anon": 45981696,
+        "cgroup_current": 79654912,
+        "cgroup_dirty": 86016,
+        "cgroup_peak": 79654912,
+        "file": 47108096,
+        "host_remaining": 262898978816,
+        "job_remaining": 61767872512,
+        "kind": "budget",
+        "local_ranks": 1,
+        "node_reserve": 93089792,
+        "pending": 0,
+        "per_rank_allowance": 61674782720,
+        "rank": 0,
+        "read_bytes": 0,
+        "requests": [
+          [
+            1,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "reservation_peak": 0,
+        "reserved": 0,
+        "rma_file_mapped": 0,
+        "rma_live": 0,
+        "rma_mapped": 0,
+        "rss": 93089792,
+        "rss_hwm": 93089792,
+        "scratch_available": 134724681728,
+        "seconds": 0.0557276,
+        "stage": "before_ao",
+        "tmpfs": true,
+        "user_limit": 68719476736,
+        "write_bytes": 8192
+      },
+      {
+        "anon": 46034944,
+        "cgroup_current": 79654912,
+        "cgroup_dirty": 94208,
+        "cgroup_peak": 79654912,
+        "complete": false,
+        "file": 47321088,
+        "kind": "summary",
+        "pending": 0,
+        "rank": 0,
+        "read_bytes": 0,
+        "reservation_peak": 0,
+        "reserved": 0,
+        "rma_file_mapped": 0,
+        "rma_live": 0,
+        "rma_mapped": 0,
+        "rss": 93356032,
+        "rss_hwm": 93356032,
+        "seconds": 0.0569034,
+        "stage": "aborted",
+        "write_bytes": 16384
+      }
+    ],
+    "end": "COMBINED_STREAM_OK",
+    "job": "st-4804481",
+    "start": "HOST=cu077 JOB=4804481 START=2026-12-20T16:20:20+08:00"
+  },
+  "compat": {
+    "end": "Compatibility comparisons passed for grad, grad_imag, nacme, 05, 04, 03",
+    "job": "comp-4804425",
+    "start": "HOST=cu160 JOB=4804425 START=2026-12-20T16:12:15+08:00"
+  },
+  "csf": {
+    "end": "CSF_ROWS_OK cache boundaries, explicit/direct4, native E/F/N parity and row refusals",
+    "job": "csfr-4804659",
+    "start": "HOST=cu364 JOB=4804659 START=2026-12-20T16:51:28+08:00"
+  },
+  "csf_tolerance": {
+    "end": "NACME_0_1.out 2.968000000005966e-07 limit 1.4e-07 False",
+    "job": "diff12-4804896",
+    "start": "HOST=cu003 JOB=4804896 START=2026-12-20T17:17:07+08:00"
+  },
+  "direct": {
+    "end": "PANEL_CHECKS_OK",
+    "job": "m2-4804534",
+    "start": "HOST=cu366 JOB=4804534 START=2026-12-20T16:31:38+08:00"
+  },
+  "efn": {
+    "end": "XMS preflight, lifetime and release parity checks passed",
+    "job": "ef7-4804461",
+    "start": "HOST=cu077 JOB=4804461 START=2026-12-20T16:20:20+08:00"
+  },
+  "example": {
+    "end": "EXAMPLE06_OK {'ENERGY.out': 0.0, 'FORCE_1.out': 2.000000026702864e-10, 'NACME_0_1.out': 2.999999970665357e-10}",
+    "job": "ex-4804549",
+    "start": "HOST=cu383 JOB=4804549 START=2026-12-20T16:31:38+08:00"
+  },
+  "examples": {
+    "end": "EXAMPLE_JSON_AND_SOURCES_OK {'07_cas12_row_efn.json': '274902855e0bb682def83a240e00f3e0b188c5db1e67a75f7f902e80c855bfd9'",
+    "job": "paper3-4804918",
+    "start": "HOST=cu154 JOB=4804918 START=2026-12-20T17:19:06+08:00"
+  },
+  "final_combined": {
+    "end": "COMBINED_STREAM_OK",
+    "job": "stq-4804617",
+    "start": "HOST=cu132 JOB=4804617 START=2026-12-20T16:44:31+08:00"
+  },
+  "finite": {
+    "end": "LiF six-component finite-difference checks passed",
+    "job": "fin-4804423",
+    "start": "HOST=cu268 JOB=4804423 START=2026-12-20T16:12:15+08:00"
+  },
+  "gradient": {
+    "end": "CASPT2 gradient streaming, traversal, and release parity checks passed",
+    "job": "g7-4804460",
+    "start": "HOST=cu142 JOB=4804460 START=2026-12-20T16:20:20+08:00"
+  },
+  "inventory": {
+    "end": "512\t/public/home/jianliu/lhc/opt/issue4_m0_20261220/inv-4804471/diagram_inventory.json",
+    "job": "inv-4804471",
+    "log": [
+      "HOST=cu009 JOB=4804471 START=2026-12-20T16:18:44+08:00",
+      "{\"fused\": 180, \"generated_and_dispatch\": 1731, \"integral_reads\": 98, \"shift\": 179, \"specialized_sites\": 68, \"v2_including_alternatives\": 856, \"wick\": 43}",
+      "512\t/public/home/jianliu/lhc/opt/issue4_m0_20261220/inv-4804471/diagram_inventory.json"
+    ],
+    "start": "HOST=cu009 JOB=4804471 START=2026-12-20T16:18:44+08:00"
+  },
+  "lambda": {
+    "end": "LAMBDA_OK",
+    "job": "m3-4804458",
+    "start": "HOST=cu308 JOB=4804458 START=2026-12-20T16:20:20+08:00"
+  },
+  "large_csf": {
+    "end": "LARGE_CSF_OK {'ENERGY.out': 0.0, 'FORCE_1.out': 1.000000082740371e-10, 'NACME_0_1.out': 2.000000026702864e-10}",
+    "job": "tight-4804915",
+    "start": "HOST=cu256 JOB=4804915 START=2026-12-20T17:27:28+08:00"
+  },
+  "mpi": {
+    "end": "MPI_DRY_RUN_OK",
+    "job": "mpi-4804516",
+    "log": [
+      "HOST=cu041 JOB=4804516 START=2026-12-20T16:23:27+08:00",
+      "{'kind': 'budget', 'stage': 'before_ao', 'rank': 0, 'seconds': 0.0270655, 'rss': 98082816, 'rss_hwm': 98082816, 'anon': 47136768, 'file': 47562752, 'cgroup_current': 157061120, 'cgroup_peak': 157061120, 'cgroup_dirty': 12288, 'read_bytes': 19603456, 'write_bytes': 4096, 'reserved': 0, 'pending': 0, 'reservation_peak': 0, 'rma_live': 0, 'rma_mapped': 0, 'rma_file_mapped': 0, 'user_limit': 4294967296, 'node_reserve': 134217728, 'local_ranks': 2, 'per_rank_allowance': 1987643392, 'host_remaining': 225406726144, 'job_remaining': 7582527488, 'scratch_available': 134216224768, 'tmpfs': True, 'requests': [[1, 1], [0, 1]]}",
+      "{'kind': 'budget', 'stage': 'before_ao', 'rank': 1, 'seconds': 0.0270784, 'rss': 96944128, 'rss_hwm': 96944128, 'anon': 47136768, 'file': 47505408, 'cgroup_current': 157061120, 'cgroup_peak': 157061120, 'cgroup_dirty': 12288, 'read_bytes': 19177472, 'write_bytes': 0, 'reserved': 0, 'pending': 0, 'reservation_peak': 0, 'rma_live': 0, 'rma_mapped': 0, 'rma_file_mapped': 0, 'user_limit': 4294967296, 'node_reserve': 134217728, 'local_ranks': 2, 'per_rank_allowance': 1987643392, 'host_remaining': 225406726144, 'job_remaining': 7582527488, 'scratch_available': 134216224768, 'tmpfs': True, 'requests': [[1, 1], [0, 1]]}",
+      "MPI_DRY_RUN_OK"
+    ],
+    "start": "HOST=cu041 JOB=4804516 START=2026-12-20T16:23:27+08:00"
+  },
+  "native_fd": {
+    "end": "Native CSF LiF release parity and finite differences passed",
+    "job": "fdn-4804582",
+    "start": "HOST=cu217 JOB=4804582 START=2026-12-20T16:38:11+08:00"
+  },
+  "operators": {
+    "end": "OPERATOR_CHECKS_OK",
+    "job": "op-4804533",
+    "start": "HOST=cu122 JOB=4804533 START=2026-12-20T16:31:38+08:00"
+  },
+  "oxazole": {
+    "end": "Oxazole SA8 native CAS(12,10) release parity and single-pass checks passed",
+    "job": "ox-4804447",
+    "start": "HOST=cu331 JOB=4804447 START=2026-12-20T16:15:26+08:00"
+  },
+  "planner": {
+    "end": "UNIT_OK",
+    "job": "uw-4804756",
+    "log": [
+      "HOST=cu029 JOB=4804756 START=2026-12-20T17:01:43+08:00",
+      "Z-CASSCF workspace and restart checks passed",
+      "XMS memory planner checks passed {'feasible': 84, 'sweep': 460, 'refused': 454, 'invalid': 11}",
+      "Orthogonal residual worker, tile, tail and budget checks passed",
+      "XMS memory budget and reservation checks passed",
+      "UNIT_OK"
+    ],
+    "start": "HOST=cu029 JOB=4804756 START=2026-12-20T17:01:43+08:00"
+  },
+  "rdm": {
+    "end": "CI_ROWS_OK scalar/row sources, nonlocal CSR, direct4, diagonal and full channels",
+    "job": "gcir-4804660",
+    "log": [
+      "HOST=cu069 JOB=4804660 START=2026-12-20T16:51:28+08:00",
+      "RDM_BATCH_OK kets=3 tile=173 SA8_tile=2282",
+      "RDM_PANEL_OK rows=2083 tile=2057 full=6 tail=6",
+      "RDM_LARGE_OK n=12 d=226512 p=144 tile=7 middle=113253 tail=6 last_edge=130470911 checked=417600 nonlocal=1252800 max_error=0",
+      "RDM_LARGE_OK n=14 d=2760615 p=196 tile=7 middle=1380302 tail=4 last_edge=2164322159 checked=695016 nonlocal=2085048 max_error=0",
+      "RDM_ROWS_OK explicit fermion ranks 1-4, reverse, adjoint, tile tails and admission",
+      "CI_ROWS_OK scalar/row sources, nonlocal CSR, direct4, diagonal and full channels"
+    ],
+    "start": "HOST=cu069 JOB=4804660 START=2026-12-20T16:51:28+08:00"
+  },
+  "sa5_k": {
+    "end": "LAMBDA_OK",
+    "job": "sk5-4804515",
+    "start": "HOST=cu011 JOB=4804515 START=2026-12-20T16:23:28+08:00"
+  },
+  "sa8": {
+    "end": "LAMBDA_OK",
+    "job": "la8-4804469",
+    "start": "HOST=cu077 JOB=4804469 START=2026-12-20T16:20:20+08:00"
+  },
+  "sa8_k": {
+    "end": "LAMBDA_OK",
+    "job": "sk-4804514",
+    "start": "HOST=cu049 JOB=4804514 START=2026-12-20T16:23:28+08:00"
+  },
+  "source": {
+    "end": "SOURCE_OK",
+    "job": "proofm-4804916",
+    "start": "HOST=cu154 JOB=4804916 START=2026-12-20T17:18:20+08:00"
+  },
+  "tpe": {
+    "end": "TPE_PROBES_OK",
+    "job": "tpex-4804581",
+    "start": "HOST=cu217 JOB=4804581 START=2026-12-20T16:37:36+08:00"
+  },
+  "tpelive": {
+    "end": "TPE_EFN_OK 73611935744 131.476",
+    "job": "tpelive-4804790",
+    "start": "HOST=cu054 JOB=4804790 START=2026-12-20T17:05:18+08:00"
+  },
+  "tpematch": {
+    "end": "TPE_MATCH_OK",
+    "job": "tpematch-4804809",
+    "start": "HOST=cu088 JOB=4804809 START=2026-12-20T17:08:25+08:00"
+  },
+  "tperef": {
+    "end": "CASSCF_OK",
+    "job": "tperef-4804616",
+    "start": "HOST=cu127 JOB=4804616 START=2026-12-20T16:44:31+08:00"
+  },
+  "tpereps": {
+    "end": "TPE_REPEAT_OK",
+    "job": "tpereps-4804817",
+    "start": "HOST=cu085 JOB=4804817 START=2026-12-20T17:11:27+08:00"
+  },
+  "wave": {
+    "end": "WAVE_GUARD_OK",
+    "job": "wave-4804532",
+    "start": "HOST=cu071 JOB=4804532 START=2026-12-20T16:31:38+08:00"
+  },
+  "waverep": {
+    "end": "REPEATED_WAVES_OK",
+    "job": "waverep-4804595",
+    "start": "HOST=cu011 JOB=4804595 START=2026-12-20T16:42:52+08:00"
+  },
+  "wide_csf": {
+    "end": "LARGE_CSF_OK {'ENERGY.out': 0.0, 'FORCE_1.out': 0.0, 'NACME_0_1.out': 0.0}",
+    "job": "cmp12-4804784",
+    "start": "HOST=cu154 JOB=4804784 START=2026-12-20T17:18:27+08:00"
+  },
+  "z": {
+    "end": "Z-CASSCF restart, target tiling, E/F/N and refusal checks passed",
+    "job": "zw-4804755",
+    "start": "HOST=cu362 JOB=4804755 START=2026-12-20T17:01:43+08:00"
+  }
+}

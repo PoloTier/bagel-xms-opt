@@ -1,0 +1,190 @@
+{
+  "release": {
+    "job": "sa12rel-4804651",
+    "host": "cu318",
+    "input_sha256": "59325767bc9211d9311aca693f113f41c8763e39d733ec6147a40927ed8fe564",
+    "pt2": [
+      -150.9651534666,
+      -150.7394918051,
+      -150.6981773256,
+      -150.6579868599,
+      -150.6288306891,
+      -150.6005185507,
+      -150.5740515044,
+      -150.5685491735
+    ],
+    "seconds": 748.72,
+    "maxrss_kib": 12489020,
+    "completed": false,
+    "phases_s": [
+      [
+        "Reference calculation",
+        259.63
+      ],
+      [
+        "RDM + denominator evaluation",
+        83.19
+      ],
+      [
+        "CASPT2 energy evaluation",
+        0.53
+      ],
+      [
+        "Fused direct4 + CI derivative contraction (deferred)",
+        0.37
+      ],
+      [
+        "Fused direct4 + CI derivative contraction (deferred)",
+        0.13
+      ],
+      [
+        "Fused direct4 + CI derivative contraction (batched)",
+        42.41
+      ]
+    ]
+  },
+  "96_early": {
+    "job": "sa12z-4804714",
+    "host": "cu281",
+    "input_sha256": "8f671266d592f0204cc16fe6a394c8a4ccd8d37ff0b932a3c81a07feeef5d493",
+    "pt2": [
+      -150.9651534666,
+      -150.7394918051,
+      -150.6981773256,
+      -150.6579868599,
+      -150.6288306891,
+      -150.6005185507,
+      -150.5740515044,
+      -150.5685491735
+    ],
+    "seconds": 837.4,
+    "maxrss_kib": 11347196,
+    "completed": true,
+    "phases_s": [
+      [
+        "Reference calculation",
+        260.02
+      ],
+      [
+        "RDM + denominator evaluation",
+        66.29
+      ],
+      [
+        "CASPT2 energy evaluation",
+        0.53
+      ],
+      [
+        "Fused direct4 + CI derivative contraction",
+        199.9
+      ],
+      [
+        "Fused direct4 + CI derivative contraction",
+        237.8
+      ],
+      [
+        "Z-CASSCF solution",
+        52.91
+      ],
+      [
+        "Gradient integral contraction",
+        0.09
+      ]
+    ]
+  },
+  "96": {
+    "job": "ta-4804906",
+    "host": "cu016",
+    "input_sha256": "5632ede079cbbb73a0e4e3d2658ff7b31f42c3df85121f94f3b6389effe82e29",
+    "pt2": [
+      -150.9651534666,
+      -150.7394918051,
+      -150.6981773256,
+      -150.6579868599,
+      -150.6288306891,
+      -150.6005185507,
+      -150.5740515044,
+      -150.5685491735
+    ],
+    "seconds": 602.87,
+    "maxrss_kib": 10826884,
+    "completed": true,
+    "phases_s": [
+      [
+        "Reference calculation",
+        193.45
+      ],
+      [
+        "RDM + denominator evaluation",
+        47.63
+      ],
+      [
+        "CASPT2 energy evaluation",
+        1.22
+      ],
+      [
+        "Fused direct4 + CI derivative contraction",
+        116.36
+      ],
+      [
+        "Fused direct4 + CI derivative contraction",
+        134.2
+      ],
+      [
+        "Z-CASSCF solution",
+        66.28
+      ],
+      [
+        "Gradient integral contraction",
+        0.56
+      ]
+    ]
+  },
+  "512": {
+    "job": "tb-4804907",
+    "host": "cu173",
+    "input_sha256": "54d2cc783b171b4caf674b135209b6dacb19e8eea27a9e3486f1b7d1ff85951a",
+    "pt2": [
+      -150.9651534666,
+      -150.7394918051,
+      -150.6981773256,
+      -150.6579868599,
+      -150.6288306891,
+      -150.6005185507,
+      -150.5740515044,
+      -150.5685491735
+    ],
+    "seconds": 588.13,
+    "maxrss_kib": 22450952,
+    "completed": true,
+    "phases_s": [
+      [
+        "Reference calculation",
+        191.87
+      ],
+      [
+        "RDM + denominator evaluation",
+        52.42
+      ],
+      [
+        "CASPT2 energy evaluation",
+        1.11
+      ],
+      [
+        "Fused direct4 + CI derivative contraction",
+        115.15
+      ],
+      [
+        "Fused direct4 + CI derivative contraction",
+        133.45
+      ],
+      [
+        "Z-CASSCF solution",
+        51.75
+      ],
+      [
+        "Gradient integral contraction",
+        0.46
+      ]
+    ]
+  }
+}

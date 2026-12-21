@@ -1,0 +1,358 @@
+{
+  "candidate": {
+    "directory": "tb-4804907",
+    "gradient": {
+      "ao_width": 6,
+      "aux_shell_exceeds_cap": 0,
+      "aux_width": 24,
+      "density_bytes": 442368,
+      "evaluated": 336,
+      "external_read_bytes": 0,
+      "external_write_bytes": 0,
+      "first_target": 0,
+      "kind": "pass",
+      "planned_peak_bytes": 204167232,
+      "regenerated_bytes": 1769280,
+      "response_bytes": 1614816,
+      "schedule": "integral_outer",
+      "scratch_bytes": 451024,
+      "shell_chunk": 16,
+      "shell_schedule": "dynamic",
+      "skipped": 0,
+      "storage": "streamed",
+      "target_tile": 1,
+      "targets": 2,
+      "triples": 336,
+      "tuple_audit": 0,
+      "wall_seconds": 0.443615,
+      "workers": 32
+    },
+    "input_sha256": "54d2cc783b171b4caf674b135209b6dacb19e8eea27a9e3486f1b7d1ff85951a",
+    "outputs": {
+      "ENERGY.out": [
+        -150.9651534666,
+        -150.7394918051,
+        -150.6981773256,
+        -150.6579868599,
+        -150.6288306891,
+        -150.6005185507,
+        -150.5740515044,
+        -150.5685491735
+      ],
+      "FORCE_1.out": [
+        0.3132974082,
+        0.0169276519,
+        -0.0206485222,
+        -0.3146081373,
+        -0.0244820805,
+        0.0071507956,
+        0.0199576059,
+        -0.0250032017,
+        0.0256576858,
+        -0.0186468768,
+        0.0325576302,
+        -0.0121599592
+      ],
+      "NACME_0_1.out": [
+        0.04052312,
+        0.1534814583,
+        -0.1705621178,
+        -0.0607180046,
+        -0.1915873243,
+        0.1061437069,
+        -0.1025646379,
+        0.0504599311,
+        0.0379175674,
+        0.1085272286,
+        0.0093469035,
+        0.0584516181
+      ]
+    },
+    "slabs": [
+      "1877",
+      "1877"
+    ],
+    "summary": {
+      "anon": 4166737920,
+      "ao_probe": false,
+      "cgroup_current": 5075132416,
+      "cgroup_dirty": 32768,
+      "cgroup_peak": 23868653568,
+      "complete": true,
+      "derivative_counter_active": true,
+      "derivative_groups": 1,
+      "dry_run": false,
+      "evaluations": 336,
+      "file": 59797504,
+      "kind": "summary",
+      "largest_bytes": 7467829600,
+      "largest_object": "V",
+      "pending": 0,
+      "rank": 0,
+      "read_bytes": 886890496,
+      "reservation_peak": 38097998864,
+      "reserved": 0,
+      "rma_file_mapped": 0,
+      "rma_live": 0,
+      "rma_mapped": 668860416,
+      "rss": 4226535424,
+      "rss_hwm": 22989774848,
+      "sampled_peak_rss": 22502195200,
+      "sampled_peak_stage": "Z",
+      "seconds": 564.754,
+      "stage": "end",
+      "write_bytes": 872448
+    },
+    "true": [
+      {
+        "native": "1",
+        "orbital_rms": "3.2088797493320099e-12",
+        "scaled_ci_rms": "2.8002753602755999e-12",
+        "target": "0",
+        "threshold": "9.9999999999999994e-12"
+      },
+      {
+        "native": "1",
+        "orbital_rms": "2.1678813298404810e-12",
+        "scaled_ci_rms": "2.0892016064253420e-12",
+        "target": "1",
+        "threshold": "9.9999999999999994e-12"
+      }
+    ],
+    "z": [
+      {
+        "audit_seconds": "0.319093",
+        "audits": "1",
+        "converged": "1",
+        "iterations": "69",
+        "orbital_rms": "3.2088797493320099e-12",
+        "scaled_ci_rms": "2.8002753602755999e-12",
+        "threshold": "9.9999999999999994e-12"
+      },
+      {
+        "audit_seconds": "0.319093",
+        "audits": "1",
+        "converged": "1",
+        "iterations": "69",
+        "orbital_rms": "2.1678813298404810e-12",
+        "scaled_ci_rms": "2.0892016064253420e-12",
+        "threshold": "9.9999999999999994e-12"
+      }
+    ]
+  },
+  "candidate_dir": "tb-4804907",
+  "checks": {
+    "ENERGY.out": {
+      "delta": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "max_abs": 0.0,
+      "phase": 1,
+      "tolerance": 1e-09
+    },
+    "FORCE_1.out": {
+      "delta": [
+        -1.000000082740371e-10,
+        0.0,
+        0.0,
+        1.000000082740371e-10,
+        -9.999999786569624e-11,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "max_abs": 1.000000082740371e-10,
+      "phase": 1,
+      "tolerance": 5e-08
+    },
+    "NACME_0_1.out": {
+      "delta": [
+        -9.999999439624929e-11,
+        1.000000082740371e-10,
+        0.0,
+        2.000000026702864e-10,
+        -1.9999998879249858e-10,
+        0.0,
+        0.0,
+        0.0,
+        9.999999439624929e-11,
+        -1.000000082740371e-10,
+        0.0,
+        0.0
+      ],
+      "max_abs": 2.000000026702864e-10,
+      "phase": 1,
+      "tolerance": 1.4e-07
+    }
+  },
+  "energy_only": false,
+  "reference": {
+    "directory": "ta-4804906",
+    "gradient": {
+      "ao_width": 6,
+      "aux_shell_exceeds_cap": 0,
+      "aux_width": 24,
+      "density_bytes": 442368,
+      "evaluated": 336,
+      "external_read_bytes": 0,
+      "external_write_bytes": 0,
+      "first_target": 0,
+      "kind": "pass",
+      "planned_peak_bytes": 204167232,
+      "regenerated_bytes": 1769280,
+      "response_bytes": 1614816,
+      "schedule": "integral_outer",
+      "scratch_bytes": 451024,
+      "shell_chunk": 16,
+      "shell_schedule": "dynamic",
+      "skipped": 0,
+      "storage": "streamed",
+      "target_tile": 1,
+      "targets": 2,
+      "triples": 336,
+      "tuple_audit": 0,
+      "wall_seconds": 0.543455,
+      "workers": 32
+    },
+    "input_sha256": "5632ede079cbbb73a0e4e3d2658ff7b31f42c3df85121f94f3b6389effe82e29",
+    "outputs": {
+      "ENERGY.out": [
+        -150.9651534666,
+        -150.7394918051,
+        -150.6981773256,
+        -150.6579868599,
+        -150.6288306891,
+        -150.6005185507,
+        -150.5740515044,
+        -150.5685491735
+      ],
+      "FORCE_1.out": [
+        0.3132974083,
+        0.0169276519,
+        -0.0206485222,
+        -0.3146081374,
+        -0.0244820804,
+        0.0071507956,
+        0.0199576059,
+        -0.0250032017,
+        0.0256576858,
+        -0.0186468768,
+        0.0325576302,
+        -0.0121599592
+      ],
+      "NACME_0_1.out": [
+        0.0405231201,
+        0.1534814582,
+        -0.1705621178,
+        -0.0607180048,
+        -0.1915873241,
+        0.1061437069,
+        -0.1025646379,
+        0.0504599311,
+        0.0379175673,
+        0.1085272287,
+        0.0093469035,
+        0.0584516181
+      ]
+    },
+    "slabs": [
+      "2142",
+      "2142"
+    ],
+    "summary": {
+      "anon": 4235575296,
+      "ao_probe": false,
+      "cgroup_current": 5143560192,
+      "cgroup_dirty": 40960,
+      "cgroup_peak": 11943464960,
+      "complete": true,
+      "derivative_counter_active": true,
+      "derivative_groups": 1,
+      "dry_run": false,
+      "evaluations": 336,
+      "file": 59822080,
+      "kind": "summary",
+      "largest_bytes": 1528823808,
+      "largest_object": "rdm3",
+      "pending": 0,
+      "rank": 0,
+      "read_bytes": 885657600,
+      "reservation_peak": 26000346128,
+      "reserved": 0,
+      "rma_file_mapped": 0,
+      "rma_live": 0,
+      "rma_mapped": 668860416,
+      "rss": 4295397376,
+      "rss_hwm": 11086729216,
+      "sampled_peak_rss": 11057803264,
+      "sampled_peak_stage": "Z",
+      "seconds": 578.292,
+      "stage": "end",
+      "write_bytes": 888832
+    },
+    "true": [
+      {
+        "native": "1",
+        "orbital_rms": "4.7719014625986335e-12",
+        "scaled_ci_rms": "3.3474926528102955e-12",
+        "target": "0",
+        "threshold": "9.9999999999999994e-12"
+      },
+      {
+        "native": "1",
+        "orbital_rms": "2.2067158923222155e-12",
+        "scaled_ci_rms": "1.6273220903306116e-12",
+        "target": "1",
+        "threshold": "9.9999999999999994e-12"
+      }
+    ],
+    "z": [
+      {
+        "audit_seconds": "0.647754",
+        "audits": "2",
+        "converged": "1",
+        "iterations": "92",
+        "orbital_rms": "4.7719014625986335e-12",
+        "scaled_ci_rms": "3.3474926528102955e-12",
+        "threshold": "9.9999999999999994e-12"
+      },
+      {
+        "audit_seconds": "0.647754",
+        "audits": "2",
+        "converged": "1",
+        "iterations": "92",
+        "orbital_rms": "2.2067158923222155e-12",
+        "scaled_ci_rms": "1.6273220903306116e-12",
+        "threshold": "9.9999999999999994e-12"
+      }
+    ]
+  },
+  "reference_type": "panel",
+  "release_dir": "sa12rel-4804651",
+  "release_root_check": {
+    "delta": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "max_abs": 0.0,
+    "phase": 1,
+    "tolerance": 1e-09
+  }
+}

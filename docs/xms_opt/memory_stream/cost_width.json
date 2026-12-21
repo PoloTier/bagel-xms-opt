@@ -1,0 +1,169 @@
+{
+  "control_job": 4805040,
+  "job": 4805048,
+  "host": "cu188",
+  "threads": 32,
+  "memory_mib": 131072,
+  "control": {
+    "seconds": 130.44,
+    "maxrss_kib": 71775572,
+    "input_sha256": "94e421e5ab3226a9cc837bcb196e7d8b82a6de8bff58ffcbddde70efda2a4d87",
+    "lambda_fallback": false,
+    "max_z": 2.144683058876616e-09,
+    "z_count": 2,
+    "z_label": "Z_TRUE_RESIDUAL",
+    "z_iterations": [
+      17,
+      17
+    ],
+    "stages_s": {
+      "Reference calculation": 44.97,
+      "RDM + denominator evaluation": 0.05,
+      "CASPT2 energy evaluation": 9.25,
+      "dshift": 0.38,
+      "Z-CASSCF solution": 11.0,
+      "Effective densities": 3.26,
+      "Gradient integral contraction": 9.78
+    },
+    "lambda_s": 13.026,
+    "lambda_blocks": 1,
+    "lambda_k": 2,
+    "op_calls": 11,
+    "rhs_cols": 17,
+    "peak_sample_stage": "dshift",
+    "peak_sample_bytes": 73491177472,
+    "process_io_bytes": {
+      "read_bytes": 208896,
+      "write_bytes": 159744
+    },
+    "counters": [],
+    "triples": 1151444,
+    "max_abs": {
+      "ENERGY": 0.0,
+      "FORCE": 2.0000000006820118e-10,
+      "NACME": 8.299999999794583e-09
+    }
+  },
+  "results": [
+    {
+      "seconds": 132.33,
+      "maxrss_kib": 75381672,
+      "input_sha256": "9ce46c4a25fcea4887a14d1ee04c051231fd060a03e58d0743e457876920c94f",
+      "lambda_fallback": false,
+      "max_z": 2.1445780412296896e-09,
+      "z_count": 2,
+      "z_label": "Z_TRUE_RESIDUAL",
+      "z_iterations": [
+        17,
+        17
+      ],
+      "stages_s": {
+        "Reference calculation": 44.94,
+        "RDM + denominator evaluation": 0.05,
+        "CASPT2 energy evaluation": 9.22,
+        "dshift": 0.38,
+        "Z-CASSCF solution": 11.46,
+        "Effective densities": 3.23,
+        "Gradient integral contraction": 9.78
+      },
+      "peak_sample_stage": "dshift",
+      "peak_sample_bytes": 68818575360,
+      "process_io_bytes": {
+        "read_bytes": 8192,
+        "write_bytes": 167936
+      },
+      "counters": [],
+      "triples": 1151444,
+      "max_abs": {
+        "ENERGY": 0.0,
+        "FORCE": 1.000000082740371e-10,
+        "NACME": 2.699999999966618e-08
+      },
+      "max_abs_vs_control": {
+        "ENERGY": 0.0,
+        "FORCE": 2.0000000006820118e-10,
+        "NACME": 2.6499999999929358e-08
+      }
+    },
+    {
+      "seconds": 133.21,
+      "maxrss_kib": 74644016,
+      "input_sha256": "9ce46c4a25fcea4887a14d1ee04c051231fd060a03e58d0743e457876920c94f",
+      "lambda_fallback": false,
+      "max_z": 2.1445704756640295e-09,
+      "z_count": 2,
+      "z_label": "Z_TRUE_RESIDUAL",
+      "z_iterations": [
+        17,
+        17
+      ],
+      "stages_s": {
+        "Reference calculation": 45.06,
+        "RDM + denominator evaluation": 0.05,
+        "CASPT2 energy evaluation": 9.25,
+        "dshift": 0.38,
+        "Z-CASSCF solution": 11.62,
+        "Effective densities": 3.43,
+        "Gradient integral contraction": 9.79
+      },
+      "peak_sample_stage": "dshift",
+      "peak_sample_bytes": 68063215616,
+      "process_io_bytes": {
+        "read_bytes": 0,
+        "write_bytes": 147456
+      },
+      "counters": [],
+      "triples": 1151444,
+      "max_abs": {
+        "ENERGY": 0.0,
+        "FORCE": 2.0000000006820118e-10,
+        "NACME": 2.7399999999802582e-08
+      },
+      "max_abs_vs_control": {
+        "ENERGY": 0.0,
+        "FORCE": 3.0000000053598264e-10,
+        "NACME": 2.690000000006576e-08
+      }
+    },
+    {
+      "seconds": 132.21,
+      "maxrss_kib": 75352004,
+      "input_sha256": "9ce46c4a25fcea4887a14d1ee04c051231fd060a03e58d0743e457876920c94f",
+      "lambda_fallback": false,
+      "max_z": 2.1445792259300114e-09,
+      "z_count": 2,
+      "z_label": "Z_TRUE_RESIDUAL",
+      "z_iterations": [
+        17,
+        17
+      ],
+      "stages_s": {
+        "Reference calculation": 44.72,
+        "RDM + denominator evaluation": 0.05,
+        "CASPT2 energy evaluation": 9.21,
+        "dshift": 0.38,
+        "Z-CASSCF solution": 11.35,
+        "Effective densities": 3.28,
+        "Gradient integral contraction": 9.78
+      },
+      "peak_sample_stage": "dshift",
+      "peak_sample_bytes": 68788383744,
+      "process_io_bytes": {
+        "read_bytes": 0,
+        "write_bytes": 151552
+      },
+      "counters": [],
+      "triples": 1151444,
+      "max_abs": {
+        "ENERGY": 0.0,
+        "FORCE": 1.000000082740371e-10,
+        "NACME": 2.8399999999276226e-08
+      },
+      "max_abs_vs_control": {
+        "ENERGY": 0.0,
+        "FORCE": 2.0000000006820118e-10,
+        "NACME": 2.7899999999539404e-08
+      }
+    }
+  ]
+}

@@ -1,0 +1,117 @@
+{
+  "ao-reference": {
+    "final_iteration_indices": [
+      [
+        6,
+        6,
+        7
+      ],
+      [
+        3,
+        5,
+        5
+      ],
+      [
+        2,
+        6,
+        4
+      ]
+    ],
+    "input_sha256": "1d8dbbece065fbbe77aab03295e0ca2f03c45a3134dc168ca8a73fbfa565146b",
+    "lambda_fallback": true,
+    "max_abs_error": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 0.0,
+      "NACME_0_1.out": 0.0
+    },
+    "maxrss_kib": 1766460,
+    "seconds": 28.849995827302337,
+    "z_iterations": [
+      54,
+      48
+    ],
+    "z_true": [
+      6.6400653414564115e-12,
+      3.910457316713806e-12
+    ]
+  },
+  "computed-1": [
+    18.864227478057604,
+    2.067515406154426,
+    1.773007094452724
+  ],
+  "computed-13": [
+    85.30420903504226,
+    5.869105050167708,
+    8.464600002851663
+  ],
+  "file": {
+    "error": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 1.000000082740371e-10,
+      "NACME_0_1.out": 2.999999970665357e-10
+    },
+    "input_sha256": "6348c0b0b37efa1081e01d2a0da1400360fb5eadf28baffb8123412e9e452e14",
+    "maxrss_kib": 1527284,
+    "seconds": 17.973449679557234,
+    "source": [
+      {
+        "builds": 1,
+        "bytes": 3053376,
+        "calls": 1,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 2,
+        "bytes": 3053376,
+        "calls": 2,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 3,
+        "bytes": 3053376,
+        "calls": 3,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 1,
+        "bytes": 3053376,
+        "calls": 1,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 2,
+        "bytes": 3053376,
+        "calls": 2,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 3,
+        "bytes": 3053376,
+        "calls": 3,
+        "kind": "fock_factor"
+      },
+      {
+        "dense_ao_blocks": 0,
+        "generated": 9,
+        "half_transforms": 367,
+        "kind": "ao_panels",
+        "metric_gemms": 0,
+        "read_bytes": 70545199104,
+        "source": "file",
+        "width": 13,
+        "write_bytes": 58014144
+      }
+    ]
+  },
+  "resident-1": [
+    18.864227478057604,
+    2.067515406154426,
+    1.773007094452724
+  ],
+  "resident-13": [
+    85.30420903504226,
+    5.869105050167708,
+    8.464600002851663
+  ]
+}

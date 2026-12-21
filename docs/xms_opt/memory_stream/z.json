@@ -1,0 +1,442 @@
+{
+  "det-reference": {
+    "input_sha256": "b208cfff06221507d6d8ba3a06e3d91a3a17a42ee2a3b299aeaae9cc41119f2d",
+    "maxrss_kib": 1736436,
+    "residuals": [
+      7.54342881339865e-12,
+      3.744758594161307e-12
+    ],
+    "seconds": 3.6352285500615835
+  },
+  "det-width-1": {
+    "cycles": [
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3861312,
+        "capacity_bytes": 3861312,
+        "columns": 16,
+        "fixed_bytes": 54818304,
+        "length": 14196,
+        "live_bytes": 58739520,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3861312,
+        "capacity_bytes": 3861312,
+        "columns": 16,
+        "fixed_bytes": 54818304,
+        "length": 14196,
+        "live_bytes": 58739520,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3861312,
+        "capacity_bytes": 3861312,
+        "columns": 16,
+        "fixed_bytes": 54818304,
+        "length": 14196,
+        "live_bytes": 58739520,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3861312,
+        "capacity_bytes": 3861312,
+        "columns": 16,
+        "fixed_bytes": 54818304,
+        "length": 14196,
+        "live_bytes": 58739520,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3861312,
+        "capacity_bytes": 3861312,
+        "columns": 16,
+        "fixed_bytes": 54818304,
+        "length": 14196,
+        "live_bytes": 58739520,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3861312,
+        "capacity_bytes": 3861312,
+        "columns": 16,
+        "fixed_bytes": 54818304,
+        "length": 14196,
+        "live_bytes": 58739520,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3861312,
+        "capacity_bytes": 3861312,
+        "columns": 16,
+        "fixed_bytes": 54818304,
+        "length": 14196,
+        "live_bytes": 58739520,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3861312,
+        "capacity_bytes": 3861312,
+        "columns": 16,
+        "fixed_bytes": 54818304,
+        "length": 14196,
+        "live_bytes": 58739520,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3861312,
+        "capacity_bytes": 3861312,
+        "columns": 16,
+        "fixed_bytes": 54818304,
+        "length": 14196,
+        "live_bytes": 58739520,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      }
+    ],
+    "errors": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 1.000000013351432e-10,
+      "NACME_0_1.out": 5.999999941330714e-10
+    },
+    "input_sha256": "779b977b84669447398acf0ebda4635d402d797cf4b7450dd4cdffbba714e8cc",
+    "iterations": [
+      68,
+      64
+    ],
+    "maxrss_kib": 1767400,
+    "residuals": [
+      8.033392143789238e-12,
+      9.790164338243888e-12
+    ],
+    "seconds": 3.885159144178033
+  },
+  "det-width-2": {
+    "cycles": [
+      {
+        "allowance": 134217728,
+        "basis_bytes": 5791968,
+        "capacity_bytes": 5791968,
+        "columns": 24,
+        "fixed_bytes": 72698880,
+        "length": 14196,
+        "live_bytes": 78611808,
+        "qr_bytes": 120960,
+        "rhs": 2,
+        "v_columns": 27
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 5791968,
+        "capacity_bytes": 5791968,
+        "columns": 24,
+        "fixed_bytes": 72698880,
+        "length": 14196,
+        "live_bytes": 78611808,
+        "qr_bytes": 120960,
+        "rhs": 2,
+        "v_columns": 27
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 5791968,
+        "capacity_bytes": 5791968,
+        "columns": 24,
+        "fixed_bytes": 72698880,
+        "length": 14196,
+        "live_bytes": 78611808,
+        "qr_bytes": 120960,
+        "rhs": 2,
+        "v_columns": 27
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 5791968,
+        "capacity_bytes": 5791968,
+        "columns": 24,
+        "fixed_bytes": 72698880,
+        "length": 14196,
+        "live_bytes": 78611808,
+        "qr_bytes": 120960,
+        "rhs": 2,
+        "v_columns": 27
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 5791968,
+        "capacity_bytes": 5791968,
+        "columns": 24,
+        "fixed_bytes": 72698880,
+        "length": 14196,
+        "live_bytes": 78611808,
+        "qr_bytes": 120960,
+        "rhs": 2,
+        "v_columns": 27
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 5678400,
+        "capacity_bytes": 5678400,
+        "columns": 24,
+        "fixed_bytes": 72698880,
+        "length": 14196,
+        "live_bytes": 78490432,
+        "qr_bytes": 113152,
+        "rhs": 1,
+        "v_columns": 26
+      }
+    ],
+    "errors": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 1.000000013351432e-10,
+      "NACME_0_1.out": 1.000000082740371e-10
+    },
+    "input_sha256": "7a01b9086a379f4702e9a387fba8e6dd1371dd55be7f8f64cba228cbe2349c58",
+    "iterations": [
+      76,
+      60
+    ],
+    "maxrss_kib": 1719660,
+    "residuals": [
+      6.674817877649619e-12,
+      3.2055040782146997e-12
+    ],
+    "seconds": 3.9298053830862045
+  },
+  "iteration-limit": {
+    "exit_status": 1,
+    "input_sha256": "c92f59a6055b34c67d42e3bb76f263b842fd588e5cbe7292a555c944032e0503",
+    "maxrss_kib": 1653212,
+    "seconds": 2.9718339410610497
+  },
+  "native-reference": {
+    "input_sha256": "6ae0fefc2cf2d24aba819d2cbdf0372deefc6a3b95b85d149c017b9bf88249b2",
+    "maxrss_kib": 1728416,
+    "residuals": [
+      6.592125237986994e-12,
+      2.661464869302466e-12
+    ],
+    "seconds": 3.5883129970170557
+  },
+  "native-width-1": {
+    "cycles": [
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3677712,
+        "capacity_bytes": 3677712,
+        "columns": 16,
+        "fixed_bytes": 53533104,
+        "length": 13521,
+        "live_bytes": 57270720,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3677712,
+        "capacity_bytes": 3677712,
+        "columns": 16,
+        "fixed_bytes": 53533104,
+        "length": 13521,
+        "live_bytes": 57270720,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3677712,
+        "capacity_bytes": 3677712,
+        "columns": 16,
+        "fixed_bytes": 53533104,
+        "length": 13521,
+        "live_bytes": 57270720,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3677712,
+        "capacity_bytes": 3677712,
+        "columns": 16,
+        "fixed_bytes": 53533104,
+        "length": 13521,
+        "live_bytes": 57270720,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3677712,
+        "capacity_bytes": 3677712,
+        "columns": 16,
+        "fixed_bytes": 53533104,
+        "length": 13521,
+        "live_bytes": 57270720,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3677712,
+        "capacity_bytes": 3677712,
+        "columns": 16,
+        "fixed_bytes": 53533104,
+        "length": 13521,
+        "live_bytes": 57270720,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3677712,
+        "capacity_bytes": 3677712,
+        "columns": 16,
+        "fixed_bytes": 53533104,
+        "length": 13521,
+        "live_bytes": 57270720,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 3677712,
+        "capacity_bytes": 3677712,
+        "columns": 16,
+        "fixed_bytes": 53533104,
+        "length": 13521,
+        "live_bytes": 57270720,
+        "qr_bytes": 59904,
+        "rhs": 1,
+        "v_columns": 18
+      }
+    ],
+    "errors": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 1.000000013351432e-10,
+      "NACME_0_1.out": 4.000000330961484e-10
+    },
+    "input_sha256": "f134a4765e1e32c131f783f9846c2e12c70df7997dd82e186578c774e432eb98",
+    "iterations": [
+      59,
+      58
+    ],
+    "maxrss_kib": 1752560,
+    "residuals": [
+      7.044112420478166e-12,
+      7.303796994582104e-12
+    ],
+    "seconds": 3.532016284763813
+  },
+  "native-width-2": {
+    "cycles": [
+      {
+        "allowance": 134217728,
+        "basis_bytes": 5516568,
+        "capacity_bytes": 5516568,
+        "columns": 24,
+        "fixed_bytes": 70549680,
+        "length": 13521,
+        "live_bytes": 76187208,
+        "qr_bytes": 120960,
+        "rhs": 2,
+        "v_columns": 27
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 5516568,
+        "capacity_bytes": 5516568,
+        "columns": 24,
+        "fixed_bytes": 70549680,
+        "length": 13521,
+        "live_bytes": 76187208,
+        "qr_bytes": 120960,
+        "rhs": 2,
+        "v_columns": 27
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 5516568,
+        "capacity_bytes": 5516568,
+        "columns": 24,
+        "fixed_bytes": 70549680,
+        "length": 13521,
+        "live_bytes": 76187208,
+        "qr_bytes": 120960,
+        "rhs": 2,
+        "v_columns": 27
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 5516568,
+        "capacity_bytes": 5516568,
+        "columns": 24,
+        "fixed_bytes": 70549680,
+        "length": 13521,
+        "live_bytes": 76187208,
+        "qr_bytes": 120960,
+        "rhs": 2,
+        "v_columns": 27
+      },
+      {
+        "allowance": 134217728,
+        "basis_bytes": 5408400,
+        "capacity_bytes": 5408400,
+        "columns": 24,
+        "fixed_bytes": 70549680,
+        "length": 13521,
+        "live_bytes": 76071232,
+        "qr_bytes": 113152,
+        "rhs": 1,
+        "v_columns": 26
+      }
+    ],
+    "errors": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 1.000000013351432e-10,
+      "NACME_0_1.out": 2.0000000006820118e-10
+    },
+    "input_sha256": "fe155b4894aef5de41b5cbf041e539bfbf0e176a0d124d8fb7fa47de2a443799",
+    "iterations": [
+      53,
+      48
+    ],
+    "maxrss_kib": 1634356,
+    "residuals": [
+      8.132077991252497e-12,
+      5.7970419378934755e-12
+    ],
+    "seconds": 3.733107104897499
+  }
+}

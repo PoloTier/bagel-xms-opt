@@ -1,0 +1,17 @@
+{
+  "errors": {
+    "ENERGY.out": 0.0,
+    "FORCE_1.out": 8.79999999987835e-08,
+    "NACME_0_1.out": 2.968000000005966e-07
+  },
+  "jobs": [
+    "sa12z-4804714",
+    "sa12w-4804754"
+  ],
+  "limits": {
+    "ENERGY.out": 1e-09,
+    "FORCE_1.out": 5e-08,
+    "NACME_0_1.out": 1.4e-07
+  },
+  "passed": false
+}

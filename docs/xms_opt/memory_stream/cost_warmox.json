@@ -1,0 +1,194 @@
+{
+  "job": 4805041,
+  "host": "cu011",
+  "threads": 8,
+  "memory_mib": 24576,
+  "libraries": {
+    "release": "770b5b3d3ef515785ed9c6f76810193b879a186e95d905323a1165fbc326b600",
+    "candidate": "274fea68c6d4415c47d910f6d5ad54585699d5fa94c941c226765bd35230298f"
+  },
+  "rounds": [
+    {
+      "index": 1,
+      "order": [
+        "release",
+        "candidate"
+      ],
+      "results": {
+        "4": {
+          "release": {
+            "seconds": 39.086420570034534,
+            "maxrss_kib": 8475300,
+            "lambda_chunks": [
+              [
+                "2",
+                "8",
+                "1",
+                "5.338"
+              ],
+              [
+                "2",
+                "8",
+                "1",
+                "5.418"
+              ]
+            ],
+            "waves": 1,
+            "ci_batch": "CI CSF batched gradient: targets=4 det=44100 csf=13860 states=8 slab=256 chunks=1 teams=1x8 t3=B_adiabatic rdm_cache=hit v3_cache=miss u4_cache=bypass",
+            "input_sha256": "06fd95aabefea05822c8e24668c3cde5ce1388c9210c605bbaa20b63805f714d",
+            "lambda_s": 10.756
+          },
+          "candidate": {
+            "seconds": 36.920863724313676,
+            "maxrss_kib": 8492040,
+            "lambda_chunks": [
+              [
+                "2",
+                "8",
+                "1",
+                "4.733"
+              ],
+              [
+                "2",
+                "8",
+                "1",
+                "5.222"
+              ]
+            ],
+            "waves": 1,
+            "ci_batch": "CI CSF batched gradient: targets=4 det=44100 csf=13860 states=8 slab=256 chunks=1 teams=1x8 t3=B_adiabatic rdm_cache=hit v3_cache=miss u4_cache=bypass",
+            "input_sha256": "06fd95aabefea05822c8e24668c3cde5ce1388c9210c605bbaa20b63805f714d",
+            "lambda_s": 9.955,
+            "max_abs": {
+              "ENERGY": 0.0,
+              "FORCE": 1.0000000046778146e-10,
+              "NACME": 8.10000000406319e-09
+            }
+          }
+        }
+      }
+    },
+    {
+      "index": 2,
+      "order": [
+        "candidate",
+        "release"
+      ],
+      "results": {
+        "4": {
+          "candidate": {
+            "seconds": 38.984185207635164,
+            "maxrss_kib": 8434412,
+            "lambda_chunks": [
+              [
+                "2",
+                "8",
+                "1",
+                "5.460"
+              ],
+              [
+                "2",
+                "8",
+                "1",
+                "5.408"
+              ]
+            ],
+            "waves": 1,
+            "ci_batch": "CI CSF batched gradient: targets=4 det=44100 csf=13860 states=8 slab=256 chunks=1 teams=1x8 t3=B_adiabatic rdm_cache=hit v3_cache=miss u4_cache=bypass",
+            "input_sha256": "06fd95aabefea05822c8e24668c3cde5ce1388c9210c605bbaa20b63805f714d",
+            "lambda_s": 10.868,
+            "max_abs": {
+              "ENERGY": 0.0,
+              "FORCE": 0.0,
+              "NACME": 6.0000000245974405e-09
+            }
+          },
+          "release": {
+            "seconds": 38.03142511378974,
+            "maxrss_kib": 8466984,
+            "lambda_chunks": [
+              [
+                "2",
+                "8",
+                "1",
+                "4.839"
+              ],
+              [
+                "2",
+                "8",
+                "1",
+                "5.671"
+              ]
+            ],
+            "waves": 1,
+            "ci_batch": "CI CSF batched gradient: targets=4 det=44100 csf=13860 states=8 slab=256 chunks=1 teams=1x8 t3=B_adiabatic rdm_cache=hit v3_cache=miss u4_cache=bypass",
+            "input_sha256": "06fd95aabefea05822c8e24668c3cde5ce1388c9210c605bbaa20b63805f714d",
+            "lambda_s": 10.510000000000002
+          }
+        }
+      }
+    },
+    {
+      "index": 3,
+      "order": [
+        "release",
+        "candidate"
+      ],
+      "results": {
+        "4": {
+          "release": {
+            "seconds": 37.983383546583354,
+            "maxrss_kib": 8493148,
+            "lambda_chunks": [
+              [
+                "2",
+                "8",
+                "1",
+                "5.088"
+              ],
+              [
+                "2",
+                "8",
+                "1",
+                "5.329"
+              ]
+            ],
+            "waves": 1,
+            "ci_batch": "CI CSF batched gradient: targets=4 det=44100 csf=13860 states=8 slab=256 chunks=1 teams=1x8 t3=B_adiabatic rdm_cache=hit v3_cache=miss u4_cache=bypass",
+            "input_sha256": "06fd95aabefea05822c8e24668c3cde5ce1388c9210c605bbaa20b63805f714d",
+            "lambda_s": 10.417
+          },
+          "candidate": {
+            "seconds": 37.78259608708322,
+            "maxrss_kib": 8483000,
+            "lambda_chunks": [
+              [
+                "2",
+                "8",
+                "1",
+                "5.335"
+              ],
+              [
+                "2",
+                "8",
+                "1",
+                "5.188"
+              ]
+            ],
+            "waves": 1,
+            "ci_batch": "CI CSF batched gradient: targets=4 det=44100 csf=13860 states=8 slab=256 chunks=1 teams=1x8 t3=B_adiabatic rdm_cache=hit v3_cache=miss u4_cache=bypass",
+            "input_sha256": "06fd95aabefea05822c8e24668c3cde5ce1388c9210c605bbaa20b63805f714d",
+            "lambda_s": 10.523,
+            "max_abs": {
+              "ENERGY": 0.0,
+              "FORCE": 0.0,
+              "NACME": 5.099999977886682e-09
+            }
+          }
+        }
+      }
+    }
+  ],
+  "seed_sha256": "0ea7f4b6327f4df55462244ba48cbe53dd0d311b1065a2b738856f6a46db096b",
+  "source_sha256": "06fd95aabefea05822c8e24668c3cde5ce1388c9210c605bbaa20b63805f714d"
+}

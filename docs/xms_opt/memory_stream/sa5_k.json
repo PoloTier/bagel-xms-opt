@@ -1,0 +1,232 @@
+{
+  "k2": {
+    "canonical-3-2": {
+      "energy_error": 0.0,
+      "errors": [
+        2.000000026702864e-10,
+        1.5000000061493601e-09
+      ],
+      "factor_builds": 2,
+      "factor_bytes": 3053376,
+      "gradint": [
+        {
+          "ao_width": 6,
+          "aux_shell_exceeds_cap": 0,
+          "aux_width": 25,
+          "density_bytes": 86400,
+          "evaluated": 19530,
+          "external_read_bytes": 0,
+          "external_write_bytes": 0,
+          "first_target": 0,
+          "kind": "pass",
+          "planned_peak_bytes": 206271936,
+          "regenerated_bytes": 0,
+          "response_bytes": 121633920,
+          "schedule": "resident",
+          "scratch_bytes": 111744,
+          "shell_chunk": 16,
+          "shell_schedule": "dynamic",
+          "skipped": 0,
+          "storage": "resident",
+          "target_tile": 2,
+          "targets": 2,
+          "triples": 19530,
+          "tuple_audit": 0,
+          "wall_seconds": 0.783108,
+          "workers": 6
+        },
+        {
+          "kind": "summary",
+          "passes": 1,
+          "requests": 2,
+          "response_group": 2
+        }
+      ],
+      "input_sha256": "ed4ccafa319d88c518f6d47db9a8ab50f9d12613b18f445dbe789f3600d79548",
+      "lambda_batches": [
+        {
+          "bytes": 84602880,
+          "kind": "lambda_batch",
+          "live_solution_bytes": 84602880,
+          "max_true_residual": 9.046088256446919e-12,
+          "operator_rhs": 99,
+          "schur": true,
+          "seconds": 1.428853198,
+          "source": true,
+          "states": 5,
+          "waves": 1,
+          "width": 2
+        },
+        {
+          "bytes": 84602880,
+          "kind": "lambda_batch",
+          "live_solution_bytes": 169205760,
+          "max_true_residual": 8.651604441513802e-12,
+          "operator_rhs": 100,
+          "schur": true,
+          "seconds": 1.416648529,
+          "source": true,
+          "states": 5,
+          "waves": 1,
+          "width": 2
+        },
+        {
+          "bytes": 42301440,
+          "kind": "lambda_batch",
+          "live_solution_bytes": 211507200,
+          "max_true_residual": 9.802526615908842e-12,
+          "operator_rhs": 48,
+          "schur": true,
+          "seconds": 0.632815606,
+          "source": true,
+          "states": 5,
+          "waves": 1,
+          "width": 1
+        },
+        {
+          "bytes": 177914880,
+          "kind": "lambda_batch",
+          "live_solution_bytes": 389422080,
+          "max_true_residual": 1.4663786250084745e-11,
+          "operator_rhs": 10,
+          "schur": true,
+          "seconds": 0.177780434,
+          "source": false,
+          "states": 5,
+          "waves": 1,
+          "width": 2
+        }
+      ],
+      "maxrss_kib": 2239464,
+      "seconds": 10.338401509914547,
+      "z_true": [
+        8.596375462516155e-12,
+        5.352326753327965e-12
+      ]
+    },
+    "release": [
+      {
+        "input_sha256": "a89be3f2d4c59873bbe8482138af671e84d32b21734164b7abdd9356144f5640",
+        "maxrss_kib": 2154992,
+        "seconds": 7.8697843393310905
+      }
+    ]
+  },
+  "k4": {
+    "canonical-3-2": {
+      "energy_error": 0.0,
+      "errors": [
+        2.000000026702864e-10,
+        1.500000013088254e-09,
+        1.000000013351432e-10,
+        3.4999999981577545e-09
+      ],
+      "factor_builds": 4,
+      "factor_bytes": 3053376,
+      "gradint": [
+        {
+          "ao_width": 6,
+          "aux_shell_exceeds_cap": 0,
+          "aux_width": 25,
+          "density_bytes": 172800,
+          "evaluated": 19530,
+          "external_read_bytes": 0,
+          "external_write_bytes": 0,
+          "first_target": 0,
+          "kind": "pass",
+          "planned_peak_bytes": 327995712,
+          "regenerated_bytes": 0,
+          "response_bytes": 243267840,
+          "schedule": "resident",
+          "scratch_bytes": 201600,
+          "shell_chunk": 16,
+          "shell_schedule": "dynamic",
+          "skipped": 0,
+          "storage": "resident",
+          "target_tile": 4,
+          "targets": 4,
+          "triples": 19530,
+          "tuple_audit": 0,
+          "wall_seconds": 0.800639,
+          "workers": 6
+        },
+        {
+          "kind": "summary",
+          "passes": 1,
+          "requests": 4,
+          "response_group": 4
+        }
+      ],
+      "input_sha256": "72c6fa82bf8a17f5280cf62312f7a6cd654700a34c91ffc96f1902c5390bff45",
+      "lambda_batches": [
+        {
+          "bytes": 126904320,
+          "kind": "lambda_batch",
+          "live_solution_bytes": 126904320,
+          "max_true_residual": 9.727871876255773e-12,
+          "operator_rhs": 149,
+          "schur": true,
+          "seconds": 2.620922888,
+          "source": true,
+          "states": 5,
+          "waves": 1,
+          "width": 3
+        },
+        {
+          "bytes": 84602880,
+          "kind": "lambda_batch",
+          "live_solution_bytes": 211507200,
+          "max_true_residual": 9.384668678958077e-12,
+          "operator_rhs": 97,
+          "schur": true,
+          "seconds": 1.458594615,
+          "source": true,
+          "states": 5,
+          "waves": 1,
+          "width": 2
+        },
+        {
+          "bytes": 177914880,
+          "kind": "lambda_batch",
+          "live_solution_bytes": 389422080,
+          "max_true_residual": 1.4751904097376113e-11,
+          "operator_rhs": 10,
+          "schur": true,
+          "seconds": 0.175450708,
+          "source": false,
+          "states": 5,
+          "waves": 1,
+          "width": 2
+        },
+        {
+          "bytes": 177914880,
+          "kind": "lambda_batch",
+          "live_solution_bytes": 389422080,
+          "max_true_residual": 5.1234534086918086e-12,
+          "operator_rhs": 10,
+          "schur": true,
+          "seconds": 0.273759204,
+          "source": false,
+          "states": 5,
+          "waves": 1,
+          "width": 2
+        }
+      ],
+      "maxrss_kib": 2512240,
+      "seconds": 16.521950832102448,
+      "z_true": [
+        7.385281365165279e-12,
+        6.577528537418802e-12,
+        9.758250815079505e-12,
+        6.1101040190260046e-12
+      ]
+    },
+    "release": [
+      {
+        "input_sha256": "2164623df094a80eba267841d4b3461fa48b8881346870459280c114b341cb60",
+        "maxrss_kib": 2362444,
+        "seconds": 14.240812209900469
+      }
+    ]
+  }
+}

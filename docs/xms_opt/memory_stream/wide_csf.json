@@ -1,0 +1,358 @@
+{
+  "candidate": {
+    "directory": "sa12w-4804754",
+    "gradient": {
+      "ao_width": 6,
+      "aux_shell_exceeds_cap": 0,
+      "aux_width": 24,
+      "density_bytes": 221184,
+      "evaluated": 336,
+      "external_read_bytes": 0,
+      "external_write_bytes": 0,
+      "first_target": 0,
+      "kind": "pass",
+      "planned_peak_bytes": 202615872,
+      "regenerated_bytes": 1769280,
+      "response_bytes": 1614816,
+      "schedule": "integral_outer",
+      "scratch_bytes": 226768,
+      "shell_chunk": 16,
+      "shell_schedule": "dynamic",
+      "skipped": 0,
+      "storage": "streamed",
+      "target_tile": 1,
+      "targets": 2,
+      "triples": 336,
+      "tuple_audit": 0,
+      "wall_seconds": 0.109462,
+      "workers": 16
+    },
+    "input_sha256": "96f5578f6efe8390c9d4e02fa9d925aec1baf3dee00fc659073cb93559f912d4",
+    "outputs": {
+      "ENERGY.out": [
+        -150.9651534666,
+        -150.7394918051,
+        -150.6981773256,
+        -150.6579868599,
+        -150.6288306891,
+        -150.6005185507,
+        -150.5740515044,
+        -150.5685491735
+      ],
+      "FORCE_1.out": [
+        0.3132973742,
+        0.0169276146,
+        -0.0206485057,
+        -0.3146080879,
+        -0.024482066,
+        0.0071507935,
+        0.0199575869,
+        -0.0250031489,
+        0.0256576729,
+        -0.0186468732,
+        0.0325576003,
+        -0.0121599607
+      ],
+      "NACME_0_1.out": [
+        0.0405229703,
+        0.1534813447,
+        -0.1705620688,
+        -0.0607177806,
+        -0.1915873363,
+        0.1061436653,
+        -0.1025647035,
+        0.0504601055,
+        0.0379175715,
+        0.1085272199,
+        0.0093468548,
+        0.0584516066
+      ]
+    },
+    "slabs": [
+      "1877",
+      "1877"
+    ],
+    "summary": {
+      "anon": 4622172160,
+      "ao_probe": false,
+      "cgroup_current": 5392162816,
+      "cgroup_dirty": 32768,
+      "cgroup_peak": 24467333120,
+      "complete": true,
+      "derivative_counter_active": true,
+      "derivative_groups": 1,
+      "dry_run": false,
+      "evaluations": 336,
+      "file": 27951104,
+      "kind": "summary",
+      "largest_bytes": 7467829600,
+      "largest_object": "V",
+      "pending": 0,
+      "rank": 0,
+      "read_bytes": 753360896,
+      "reservation_peak": 38097914384,
+      "reserved": 0,
+      "rma_file_mapped": 0,
+      "rma_live": 0,
+      "rma_mapped": 668860416,
+      "rss": 4650123264,
+      "rss_hwm": 23690285056,
+      "sampled_peak_rss": 23204282368,
+      "sampled_peak_stage": "Z",
+      "seconds": 840.871,
+      "stage": "end",
+      "write_bytes": 892928
+    },
+    "true": [
+      {
+        "native": "1",
+        "orbital_rms": "4.8615483595816010e-09",
+        "scaled_ci_rms": "3.5383000643767279e-09",
+        "target": "0",
+        "threshold": "1.0000000000000000e-08"
+      },
+      {
+        "native": "1",
+        "orbital_rms": "3.0601460585943176e-09",
+        "scaled_ci_rms": "2.3282122193774706e-09",
+        "target": "1",
+        "threshold": "1.0000000000000000e-08"
+      }
+    ],
+    "z": [
+      {
+        "audit_seconds": "0.405229",
+        "audits": "1",
+        "converged": "1",
+        "iterations": "51",
+        "orbital_rms": "4.8615483595816010e-09",
+        "scaled_ci_rms": "3.5383000643767279e-09",
+        "threshold": "1.0000000000000000e-08"
+      },
+      {
+        "audit_seconds": "0.405229",
+        "audits": "1",
+        "converged": "1",
+        "iterations": "51",
+        "orbital_rms": "3.0601460585943176e-09",
+        "scaled_ci_rms": "2.3282122193774706e-09",
+        "threshold": "1.0000000000000000e-08"
+      }
+    ]
+  },
+  "candidate_dir": "sa12w-4804754",
+  "checks": {
+    "ENERGY.out": {
+      "delta": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "max_abs": 0.0,
+      "phase": 1,
+      "tolerance": 1e-09
+    },
+    "FORCE_1.out": {
+      "delta": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "max_abs": 0.0,
+      "phase": 1,
+      "tolerance": 5e-08
+    },
+    "NACME_0_1.out": {
+      "delta": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "max_abs": 0.0,
+      "phase": 1,
+      "tolerance": 1.4e-07
+    }
+  },
+  "energy_only": false,
+  "reference": {
+    "directory": "sa12v-4804783",
+    "gradient": {
+      "ao_width": 6,
+      "aux_shell_exceeds_cap": 0,
+      "aux_width": 24,
+      "density_bytes": 221184,
+      "evaluated": 336,
+      "external_read_bytes": 0,
+      "external_write_bytes": 0,
+      "first_target": 0,
+      "kind": "pass",
+      "planned_peak_bytes": 202615872,
+      "regenerated_bytes": 1769280,
+      "response_bytes": 1614816,
+      "schedule": "integral_outer",
+      "scratch_bytes": 226768,
+      "shell_chunk": 16,
+      "shell_schedule": "dynamic",
+      "skipped": 0,
+      "storage": "streamed",
+      "target_tile": 1,
+      "targets": 2,
+      "triples": 336,
+      "tuple_audit": 0,
+      "wall_seconds": 0.0341765,
+      "workers": 16
+    },
+    "input_sha256": "ed4ccfc5f3f1761cc6769a425f3704e1abeeed4f3211defd0934dcf60de32f54",
+    "outputs": {
+      "ENERGY.out": [
+        -150.9651534666,
+        -150.7394918051,
+        -150.6981773256,
+        -150.6579868599,
+        -150.6288306891,
+        -150.6005185507,
+        -150.5740515044,
+        -150.5685491735
+      ],
+      "FORCE_1.out": [
+        0.3132973742,
+        0.0169276146,
+        -0.0206485057,
+        -0.3146080879,
+        -0.024482066,
+        0.0071507935,
+        0.0199575869,
+        -0.0250031489,
+        0.0256576729,
+        -0.0186468732,
+        0.0325576003,
+        -0.0121599607
+      ],
+      "NACME_0_1.out": [
+        0.0405229703,
+        0.1534813447,
+        -0.1705620688,
+        -0.0607177806,
+        -0.1915873363,
+        0.1061436653,
+        -0.1025647035,
+        0.0504601055,
+        0.0379175715,
+        0.1085272199,
+        0.0093468548,
+        0.0584516066
+      ]
+    },
+    "slabs": [
+      "2142",
+      "2142"
+    ],
+    "summary": {
+      "anon": 4877033472,
+      "ao_probe": false,
+      "cgroup_current": 5786861568,
+      "cgroup_dirty": 32768,
+      "cgroup_peak": 22783148032,
+      "complete": true,
+      "derivative_counter_active": true,
+      "derivative_groups": 1,
+      "dry_run": false,
+      "evaluations": 336,
+      "file": 59572224,
+      "kind": "summary",
+      "largest_bytes": 6539788640,
+      "largest_object": "V",
+      "pending": 0,
+      "rank": 0,
+      "read_bytes": 886362112,
+      "reservation_peak": 36233853456,
+      "reserved": 0,
+      "rma_file_mapped": 0,
+      "rma_live": 0,
+      "rma_mapped": 668860416,
+      "rss": 4936605696,
+      "rss_hwm": 21902217216,
+      "sampled_peak_rss": 21416280064,
+      "sampled_peak_stage": "Z",
+      "seconds": 866.811,
+      "stage": "end",
+      "write_bytes": 909312
+    },
+    "true": [
+      {
+        "native": "1",
+        "orbital_rms": "4.8615483437563439e-09",
+        "scaled_ci_rms": "3.5383000624116831e-09",
+        "target": "0",
+        "threshold": "1.0000000000000000e-08"
+      },
+      {
+        "native": "1",
+        "orbital_rms": "3.0601459813308094e-09",
+        "scaled_ci_rms": "2.3282121962513486e-09",
+        "target": "1",
+        "threshold": "1.0000000000000000e-08"
+      }
+    ],
+    "z": [
+      {
+        "audit_seconds": "0.426582",
+        "audits": "1",
+        "converged": "1",
+        "iterations": "51",
+        "orbital_rms": "4.8615483437563439e-09",
+        "scaled_ci_rms": "3.5383000624116831e-09",
+        "threshold": "1.0000000000000000e-08"
+      },
+      {
+        "audit_seconds": "0.426582",
+        "audits": "1",
+        "converged": "1",
+        "iterations": "51",
+        "orbital_rms": "3.0601459813308094e-09",
+        "scaled_ci_rms": "2.3282121962513486e-09",
+        "threshold": "1.0000000000000000e-08"
+      }
+    ]
+  },
+  "reference_type": "panel",
+  "release_dir": "sa12rel-4804651",
+  "release_root_check": {
+    "delta": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "max_abs": 0.0,
+    "phase": 1,
+    "tolerance": 1e-09
+  }
+}

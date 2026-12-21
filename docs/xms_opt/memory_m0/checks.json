@@ -1,0 +1,103 @@
+{
+  "mpi_budget": [
+    {
+      "anon": 47136768,
+      "cgroup_current": 251887616,
+      "cgroup_dirty": 8192,
+      "cgroup_peak": 251891712,
+      "file": 47316992,
+      "host_remaining": 243494334464,
+      "job_remaining": 7485599744,
+      "kind": "budget",
+      "local_ranks": 2,
+      "node_reserve": 134217728,
+      "pending": 0,
+      "per_rank_allowance": 1987651584,
+      "rank": 0,
+      "read_bytes": 50900992,
+      "requests": [
+        [
+          1,
+          1
+        ],
+        [
+          0,
+          1
+        ]
+      ],
+      "reservation_peak": 0,
+      "reserved": 0,
+      "rma_file_mapped": 0,
+      "rma_live": 0,
+      "rma_mapped": 0,
+      "rss": 97742848,
+      "rss_hwm": 97742848,
+      "scratch_available": 134511431680,
+      "seconds": 0.0982028,
+      "stage": "before_ao",
+      "tmpfs": true,
+      "user_limit": 4294967296,
+      "write_bytes": 4096
+    },
+    {
+      "anon": 45039616,
+      "cgroup_current": 251887616,
+      "cgroup_dirty": 8192,
+      "cgroup_peak": 251891712,
+      "file": 47292416,
+      "host_remaining": 243494334464,
+      "job_remaining": 7485599744,
+      "kind": "budget",
+      "local_ranks": 2,
+      "node_reserve": 134217728,
+      "pending": 0,
+      "per_rank_allowance": 1987651584,
+      "rank": 1,
+      "read_bytes": 83865600,
+      "requests": [
+        [
+          1,
+          1
+        ],
+        [
+          0,
+          1
+        ]
+      ],
+      "reservation_peak": 0,
+      "reserved": 0,
+      "rma_file_mapped": 0,
+      "rma_live": 0,
+      "rma_mapped": 0,
+      "rss": 94613504,
+      "rss_hwm": 94613504,
+      "scratch_available": 134511431680,
+      "seconds": 0.0979307,
+      "stage": "before_ao",
+      "tmpfs": true,
+      "user_limit": 4294967296,
+      "write_bytes": 0
+    }
+  ],
+  "planner": {
+    "feasible": 85,
+    "feasible_in_sweep": 66,
+    "invalid": 11,
+    "sweep": 460,
+    "valid": 538
+  },
+  "sha256": {
+    "candidate/src/util/parallel/xms_memory_budget.h": "ace42de77f0787a59ced6e82c43dc66ff0c4c9eb1d2c4f4cb45ddebce0aa30e8",
+    "candidate/src/util/parallel/xms_memory_plan.h": "e6846f8064b2f829ee6abeecb5b0f2c528d17607d9a45e280c0edd8f7083e40d",
+    "candidate/src/util/parallel/xms_memory_trace.h": "4079d4ffc0331a433e114af1f4d13e5db1ff0cf0f37fc12e75c531a89068447f",
+    "candidate/src/xms_memory_trace.cc": "1b011db80707f9b5ffb6455ec2d0524faf028e8051820a01b8afedce0c127073",
+    "candidate/tools/xms_memory/plan.cc": "20fd406620d9ffd3baa162cd5c340711f6f8f8322764e8e325d04f014e9e3ee7",
+    "candidate/tools/xms_memory/test_budget.cc": "a232762f83dfaab9f54b728715abb2efd280729b9da9f16a16874d7712a42759",
+    "candidate/tools/xms_memory/test_efn.py": "1f3fb339765b6c8b53527f1fcaf40b464985699c9d10f05370d0de73467b9134",
+    "candidate/tools/xms_memory/test_sweep.py": "1fdc6ab322d95a674768752eab555506bd0b840f206567cb75081eb3e3c8ff62",
+    "candidate/tools/xms_memory/tpe1.xyz": "d3229c228bac68e20593f94ff3574415bbbc87637cf5e025e8cb4e42ac26cda7",
+    "install/lib/libbagel.so": "770b5b3d3ef515785ed9c6f76810193b879a186e95d905323a1165fbc326b600",
+    "installed-inc/lib/libbagel.so": "c882c750c67f687e4dc68652b08d177d4ca8bf160ad1138b1d8b276025c4d2bc",
+    "unit-4804213/results.jsonl": "19e43d0d636f92c315dd530291360fe6dc5e14faa87acf5499433594e0b4004f"
+  }
+}

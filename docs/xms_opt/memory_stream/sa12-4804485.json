@@ -1,0 +1,62 @@
+{
+  "completed": false,
+  "errors": [],
+  "exports": {},
+  "final_lines": [
+    "",
+    "    * SS-SR direct fourth-order density: weighted RDMs for all reference pairs",
+    "",
+    "NATIVE_CSF_RDM_ROWS rows=226512 tile=2282 packed=508080 cdf_words=523695744"
+  ],
+  "job": "sa12-4804485",
+  "markers": [
+    "* Second-order optimization converged. *",
+    "- Reference calculation                   310.29",
+    "++ Extended multi-state CASPT2 (XMS-CASPT2) rotation matrix ++",
+    "* SS-SR direct fourth-order density: weighted RDMs for all reference pairs",
+    "NATIVE_CSF_RDM_ROWS rows=226512 tile=2282 packed=508080 cdf_words=523695744"
+  ],
+  "peaks": {
+    "ao": 125472768,
+    "before_ao": 93327360,
+    "casscf": 1793417216,
+    "csf_table": 1793417216,
+    "mo": 1793593344,
+    "rdm": 2541211648
+  },
+  "records": [
+    {
+      "action": "allocated",
+      "anon": 2487361536,
+      "bytes": 201286656,
+      "cgroup_current": 3377205248,
+      "cgroup_dirty": 57344,
+      "cgroup_peak": 3377205248,
+      "copies": 1,
+      "extents": [
+        25160832
+      ],
+      "file": 53850112,
+      "kind": "object",
+      "object": "row_workspace",
+      "pending": 257857536,
+      "rank": 0,
+      "read_bytes": 877600768,
+      "reservation_peak": 259376488,
+      "reserved": 259376488,
+      "rma_file_mapped": 0,
+      "rma_live": 0,
+      "rma_mapped": 0,
+      "rss": 2541211648,
+      "rss_hwm": 2541211648,
+      "seconds": 312.503,
+      "stage": "rdm",
+      "write_bytes": 778240
+    }
+  ],
+  "sha256_input": "2b0389929857cb96ef077d5c4246928a81e389826d9f2abcb3efbec64f01fddb",
+  "stderr": [],
+  "z_cycles": 0,
+  "z_tail": [],
+  "z_workspace": []
+}

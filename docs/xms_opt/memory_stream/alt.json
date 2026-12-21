@@ -1,0 +1,1062 @@
+{
+  "candidate": [
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1732456,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.25,
+        "CASPT2 lambda equation": 0.25,
+        "CI derivative contraction": 0.0,
+        "Correlated density matrix evaluation": 0.03,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.28,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 3.11,
+        "METHOD: MOLECULE": 0.13,
+        "MO integral evaluation": 0.08,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.07,
+        "Reference calculation": 0.89,
+        "SCF startup": 0.07,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.05,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.28,
+        "Z-CASSCF solve (nested)": 0.27,
+        "computing inverse": 0.05,
+        "dshift": 0.01
+      },
+      "seconds": 3.6954891607165337,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.00259165324507e-09,
+        1.9433269552433705e-09
+      ]
+    },
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 1.000000082740371e-10
+      },
+      "maxrss_kib": 1752316,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.25,
+        "CASPT2 lambda equation": 0.24,
+        "CI derivative contraction": 0.01,
+        "Correlated density matrix evaluation": 0.04,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.27,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 3.04,
+        "METHOD: MOLECULE": 0.09,
+        "MO integral evaluation": 0.09,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.06,
+        "Reference calculation": 0.88,
+        "SCF startup": 0.07,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.05,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.22,
+        "Z-CASSCF solve (nested)": 0.22,
+        "computing inverse": 0.04,
+        "dshift": 0.01
+      },
+      "seconds": 3.5543396188877523,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.002591800872794e-09,
+        1.943327049511686e-09
+      ]
+    },
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1726324,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.24,
+        "CASPT2 lambda equation": 0.2,
+        "CI derivative contraction": 0.01,
+        "Correlated density matrix evaluation": 0.03,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.28,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 3.03,
+        "METHOD: MOLECULE": 0.1,
+        "MO integral evaluation": 0.1,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.07,
+        "Reference calculation": 0.88,
+        "SCF startup": 0.07,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.05,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.26,
+        "Z-CASSCF solve (nested)": 0.26,
+        "computing inverse": 0.05,
+        "dshift": 0.01
+      },
+      "seconds": 3.597510462626815,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.00259186542837e-09,
+        1.943326942349677e-09
+      ]
+    },
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1712664,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.24,
+        "CASPT2 lambda equation": 0.19,
+        "CI derivative contraction": 0.0,
+        "Correlated density matrix evaluation": 0.04,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.28,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 2.94,
+        "METHOD: MOLECULE": 0.11,
+        "MO integral evaluation": 0.07,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.07,
+        "Reference calculation": 0.82,
+        "SCF startup": 0.07,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.05,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.26,
+        "Z-CASSCF solve (nested)": 0.26,
+        "computing inverse": 0.05,
+        "dshift": 0.01
+      },
+      "seconds": 3.500375660136342,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.002591793805844e-09,
+        1.9433270159115148e-09
+      ]
+    },
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1695244,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.21,
+        "CASPT2 lambda equation": 0.23,
+        "CI derivative contraction": 0.0,
+        "Correlated density matrix evaluation": 0.03,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.28,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 2.96,
+        "METHOD: MOLECULE": 0.1,
+        "MO integral evaluation": 0.1,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.06,
+        "Reference calculation": 0.91,
+        "SCF startup": 0.09,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.05,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.26,
+        "Z-CASSCF solve (nested)": 0.26,
+        "computing inverse": 0.05,
+        "dshift": 0.01
+      },
+      "seconds": 3.500196113716811,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.00259206230842e-09,
+        1.9433270218920707e-09
+      ]
+    },
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1746640,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.24,
+        "CASPT2 lambda equation": 0.22,
+        "CI derivative contraction": 0.0,
+        "Correlated density matrix evaluation": 0.03,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.3,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 3.09,
+        "METHOD: MOLECULE": 0.11,
+        "MO integral evaluation": 0.1,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.01,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.07,
+        "Reference calculation": 0.98,
+        "SCF startup": 0.14,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.06,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.26,
+        "Z-CASSCF solve (nested)": 0.25,
+        "computing inverse": 0.06,
+        "dshift": 0.01
+      },
+      "seconds": 3.6349514150060713,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.002592170484455e-09,
+        1.94332701122386e-09
+      ]
+    },
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1744952,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.25,
+        "CASPT2 lambda equation": 0.25,
+        "CI derivative contraction": 0.0,
+        "Correlated density matrix evaluation": 0.04,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.27,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 3.14,
+        "METHOD: MOLECULE": 0.09,
+        "MO integral evaluation": 0.09,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.07,
+        "Reference calculation": 0.9,
+        "SCF startup": 0.08,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.06,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.26,
+        "Z-CASSCF solve (nested)": 0.26,
+        "computing inverse": 0.04,
+        "dshift": 0.01
+      },
+      "seconds": 3.6561301071196795,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.002591762437187e-09,
+        1.9433269888671197e-09
+      ]
+    },
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1738368,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.23,
+        "CASPT2 lambda equation": 0.27,
+        "CI derivative contraction": 0.01,
+        "Correlated density matrix evaluation": 0.04,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.28,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 3.1,
+        "METHOD: MOLECULE": 0.1,
+        "MO integral evaluation": 0.1,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.06,
+        "Reference calculation": 0.91,
+        "SCF startup": 0.07,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.05,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.26,
+        "Z-CASSCF solve (nested)": 0.26,
+        "computing inverse": 0.05,
+        "dshift": 0.01
+      },
+      "seconds": 3.6449129972606897,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.002591861030353e-09,
+        1.9433270460166522e-09
+      ]
+    }
+  ],
+  "release": [
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1778272,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.14,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.82,
+        "CASPT2 lambda equation": 0.25,
+        "CI derivative contraction": 0.01,
+        "Correlated density matrix evaluation": 0.03,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.44,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 6.39,
+        "METHOD: MOLECULE": 0.9,
+        "MO integral evaluation": 0.18,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.24,
+        "Reference calculation": 1.57,
+        "SCF startup": 0.26,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.08,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.03,
+        "Z-CASSCF solution": 0.36,
+        "Z-CASSCF solve (nested)": 0.33,
+        "computing inverse": 0.11,
+        "dshift": 0.01
+      },
+      "seconds": 25.720648030750453,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.002591697086681e-09,
+        1.9433270956989744e-09
+      ]
+    },
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1743216,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.25,
+        "CASPT2 lambda equation": 0.22,
+        "CI derivative contraction": 0.01,
+        "Correlated density matrix evaluation": 0.04,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.08,
+        "Gradient integral contraction": 0.29,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 3.14,
+        "METHOD: MOLECULE": 0.1,
+        "MO integral evaluation": 0.08,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.07,
+        "Reference calculation": 0.89,
+        "SCF startup": 0.08,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.06,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.27,
+        "Z-CASSCF solve (nested)": 0.26,
+        "computing inverse": 0.05,
+        "dshift": 0.01
+      },
+      "seconds": 3.696114948950708,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.002592191565012e-09,
+        1.9433269467207202e-09
+      ]
+    },
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1767656,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.24,
+        "CASPT2 lambda equation": 0.21,
+        "CI derivative contraction": 0.0,
+        "Correlated density matrix evaluation": 0.04,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.29,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 3.33,
+        "METHOD: MOLECULE": 0.1,
+        "MO integral evaluation": 0.07,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.07,
+        "Reference calculation": 0.9,
+        "SCF startup": 0.08,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.05,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.27,
+        "Z-CASSCF solve (nested)": 0.27,
+        "computing inverse": 0.05,
+        "dshift": 0.01
+      },
+      "seconds": 3.847668034955859,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.002591719219887e-09,
+        1.943327035319334e-09
+      ]
+    },
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1760808,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.26,
+        "CASPT2 lambda equation": 0.19,
+        "CI derivative contraction": 0.0,
+        "Correlated density matrix evaluation": 0.03,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.29,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 3.13,
+        "METHOD: MOLECULE": 0.11,
+        "MO integral evaluation": 0.16,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.07,
+        "Reference calculation": 0.88,
+        "SCF startup": 0.08,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.06,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.26,
+        "Z-CASSCF solve (nested)": 0.26,
+        "computing inverse": 0.05,
+        "dshift": 0.01
+      },
+      "seconds": 3.689062240999192,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.00259181999767e-09,
+        1.943327049315068e-09
+      ]
+    },
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1760088,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.24,
+        "CASPT2 lambda equation": 0.24,
+        "CI derivative contraction": 0.0,
+        "Correlated density matrix evaluation": 0.04,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.28,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 3.14,
+        "METHOD: MOLECULE": 0.1,
+        "MO integral evaluation": 0.08,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.07,
+        "Reference calculation": 0.92,
+        "SCF startup": 0.07,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.06,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.26,
+        "Z-CASSCF solve (nested)": 0.26,
+        "computing inverse": 0.05,
+        "dshift": 0.01
+      },
+      "seconds": 3.7054517790675163,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.002591806021118e-09,
+        1.943327002688624e-09
+      ]
+    },
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1737728,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.3,
+        "CASPT2 lambda equation": 0.27,
+        "CI derivative contraction": 0.0,
+        "Correlated density matrix evaluation": 0.03,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.29,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 3.07,
+        "METHOD: MOLECULE": 0.1,
+        "MO integral evaluation": 0.09,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.06,
+        "Reference calculation": 0.91,
+        "SCF startup": 0.07,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.05,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.25,
+        "Z-CASSCF solve (nested)": 0.25,
+        "computing inverse": 0.05,
+        "dshift": 0.01
+      },
+      "seconds": 3.591913043987006,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.002591990650147e-09,
+        1.9433269712004087e-09
+      ]
+    },
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1710252,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.25,
+        "CASPT2 lambda equation": 0.2,
+        "CI derivative contraction": 0.0,
+        "Correlated density matrix evaluation": 0.04,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.29,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 3.03,
+        "METHOD: MOLECULE": 0.1,
+        "MO integral evaluation": 0.1,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.07,
+        "Reference calculation": 0.91,
+        "SCF startup": 0.08,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.05,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.26,
+        "Z-CASSCF solve (nested)": 0.26,
+        "computing inverse": 0.05,
+        "dshift": 0.01
+      },
+      "seconds": 3.567367929033935,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.002591760809203e-09,
+        1.9433270482220655e-09
+      ]
+    },
+    {
+      "final_iteration_indices": [
+        [
+          6,
+          6,
+          7
+        ],
+        [
+          3,
+          5,
+          5
+        ],
+        [
+          2,
+          6,
+          4
+        ]
+      ],
+      "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+      "lambda_fallback": true,
+      "max_abs_error": {
+        "ENERGY.out": 0.0,
+        "FORCE_1.out": 0.0,
+        "NACME_0_1.out": 0.0
+      },
+      "maxrss_kib": 1767700,
+      "phases": {
+        "2-index ints": 0.0,
+        "3-index ints": 0.03,
+        "3-index ints prep": 0.0,
+        "CASPT2 energy evaluation": 0.23,
+        "CASPT2 lambda equation": 0.21,
+        "CI derivative contraction": 0.01,
+        "Correlated density matrix evaluation": 0.03,
+        "Direct four-RDM contraction": 0.0,
+        "Effective densities": 0.07,
+        "Gradient integral contraction": 0.29,
+        "Hcore matrix": 0.0,
+        "METHOD: FORCES": 3.18,
+        "METHOD: MOLECULE": 0.1,
+        "MO integral evaluation": 0.07,
+        "Overlap matrix": 0.0,
+        "Overlap orthog": 0.0,
+        "Postprocessing SMITH": 0.02,
+        "RDM + denominator evaluation": 0.06,
+        "Reference calculation": 0.91,
+        "SCF startup": 0.08,
+        "T1 norm evaluation": 0.0,
+        "Yrs evaluation": 0.05,
+        "Yrs non-Lagrangian terms": 0.0,
+        "Z-CASSCF object construction": 0.0,
+        "Z-CASSCF solution": 0.26,
+        "Z-CASSCF solve (nested)": 0.26,
+        "computing inverse": 0.05,
+        "dshift": 0.01
+      },
+      "seconds": 3.7354327593930066,
+      "z_iterations": [
+        32,
+        32
+      ],
+      "z_true": [
+        8.002591931389254e-09,
+        1.943326976555126e-09
+      ]
+    }
+  ]
+}

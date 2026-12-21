@@ -1,0 +1,275 @@
+{
+  "cdf-at": {
+    "allowance": 4110761984,
+    "cgroup_peak": 1918640128,
+    "cimaxchunk": 38325,
+    "dshift_admitted": true,
+    "evaluations": 19530,
+    "final_iteration_indices": [
+      [
+        6,
+        6,
+        7
+      ],
+      [
+        3,
+        5,
+        5
+      ],
+      [
+        2,
+        6,
+        4
+      ]
+    ],
+    "input_sha256": "82cb47e5383ca16572da0da6a86791141c8bc8fc748cd7f8f3ef95a3f79d8951",
+    "lambda_fallback": true,
+    "max_abs_error": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 0.0,
+      "NACME_0_1.out": 0.0
+    },
+    "maxrss_kib": 1672220,
+    "peak_reserved": 843162480,
+    "peak_stage": "lambda",
+    "planned_bytes": 2227067184,
+    "seconds": 4.692621888127178,
+    "z_iterations": [
+      26,
+      26
+    ],
+    "z_true": [
+      6.445646310112969e-09,
+      3.4611358363489497e-09
+    ]
+  },
+  "cdf-below": {
+    "allowance": 4110753792,
+    "cgroup_peak": 1959251968,
+    "cimaxchunk": 38324,
+    "dshift_admitted": true,
+    "evaluations": 19530,
+    "final_iteration_indices": [
+      [
+        6,
+        6,
+        7
+      ],
+      [
+        3,
+        5,
+        5
+      ],
+      [
+        2,
+        6,
+        4
+      ]
+    ],
+    "input_sha256": "2fedf630c92570e48b8e5eabcef60077661c90981b1031de80dcb1cada0152ad",
+    "lambda_fallback": true,
+    "max_abs_error": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 0.0,
+      "NACME_0_1.out": 1.000000082740371e-10
+    },
+    "maxrss_kib": 1705372,
+    "peak_reserved": 839134152,
+    "peak_stage": "lambda",
+    "planned_bytes": 2226760584,
+    "rdm_tile": 51,
+    "seconds": 3.2832159916870296,
+    "z_iterations": [
+      26,
+      26
+    ],
+    "z_true": [
+      6.445646312569287e-09,
+      3.461135876686246e-09
+    ]
+  },
+  "ci-at": {
+    "allowance": 4110753792,
+    "cgroup_peak": 1959251968,
+    "ci_tile": 1,
+    "cimaxchunk": 4734,
+    "dshift_admitted": false,
+    "evaluations": 19530,
+    "final_iteration_indices": [
+      [
+        6,
+        6,
+        7
+      ],
+      [
+        3,
+        5,
+        5
+      ],
+      [
+        2,
+        6,
+        4
+      ]
+    ],
+    "input_sha256": "8bfb057920f12e2ed991308420552923bf0da7d992a549e3aa36100f336942f9",
+    "lambda_fallback": true,
+    "max_abs_error": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 0.0,
+      "NACME_0_1.out": 0.0
+    },
+    "maxrss_kib": 1647568,
+    "peak_reserved": 842855880,
+    "peak_stage": "lambda",
+    "planned_bytes": 2226760584,
+    "rdm_tile": 5,
+    "seconds": 3.4288415098562837,
+    "z_iterations": [
+      26,
+      26
+    ],
+    "z_true": [
+      6.44564632649997e-09,
+      3.4611359121659436e-09
+    ]
+  },
+  "ci-below": {
+    "input_sha256": "d36f84844b2deb0a4e5aa5bd610482f5fd6c6d04ee3105c2f648ccc617e82107",
+    "maxrss_kib": 90952,
+    "refusal": "CI CSF minimum row workspace requires 4734 doubles, available 4733",
+    "seconds": 0.41590703232213855
+  },
+  "explicit": {
+    "allowance": 4106559488,
+    "cgroup_peak": 2129612800,
+    "cimaxchunk": 38326,
+    "dshift_admitted": false,
+    "evaluations": 19530,
+    "final_iteration_indices": [
+      [
+        6,
+        6,
+        7
+      ],
+      [
+        3,
+        5,
+        5
+      ],
+      [
+        2,
+        6,
+        4
+      ]
+    ],
+    "input_sha256": "b09fc3426a50dd12d1dc66b6681bd103a05c38e524de8675861a6b2090634a13",
+    "lambda_fallback": true,
+    "max_abs_error": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 0.0,
+      "NACME_0_1.out": 0.0
+    },
+    "maxrss_kib": 1869408,
+    "peak_reserved": 883473264,
+    "peak_stage": "lambda",
+    "planned_bytes": 2267377968,
+    "seconds": 3.678878127131611,
+    "z_iterations": [
+      26,
+      26
+    ],
+    "z_true": [
+      6.4456463030298865e-09,
+      3.461135797972398e-09
+    ]
+  },
+  "native-release": {
+    "final_iteration_indices": [
+      [
+        6,
+        6,
+        7
+      ],
+      [
+        3,
+        5,
+        5
+      ],
+      [
+        2,
+        6,
+        4
+      ]
+    ],
+    "input_sha256": "c4282d7953c2cf5ebceffcf927e726e47a20f343cdcdcdf61d585b50e01e194b",
+    "lambda_fallback": true,
+    "max_abs_error": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 0.0,
+      "NACME_0_1.out": 0.0
+    },
+    "maxrss_kib": 1708644,
+    "seconds": 3.9295613006688654,
+    "z_iterations": [
+      26,
+      26
+    ],
+    "z_true": [
+      6.445646348003465e-09,
+      3.4611359500814056e-09
+    ]
+  },
+  "rdm-below": {
+    "input_sha256": "bfb32d3e4baefe2199ca17467569fd5811aef2ff5e0a2f5e88c5d9acaab3f8cc",
+    "maxrss_kib": 90972,
+    "refusal": "RDM CSF minimum row workspace requires 1263 doubles, available 1262",
+    "seconds": 0.4155313582159579
+  },
+  "tails": {
+    "allowance": 4110770176,
+    "cgroup_peak": 1959251968,
+    "ci_tile": 15,
+    "cimaxchunk": 16384,
+    "dshift_admitted": true,
+    "evaluations": 19530,
+    "final_iteration_indices": [
+      [
+        6,
+        6,
+        7
+      ],
+      [
+        3,
+        5,
+        5
+      ],
+      [
+        2,
+        6,
+        4
+      ]
+    ],
+    "input_sha256": "a365f36ed13f42375e3c8dc64e5c3a6e4264b47daa71cb71591fc0224ead0e40",
+    "lambda_fallback": true,
+    "max_abs_error": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 0.0,
+      "NACME_0_1.out": 0.0
+    },
+    "maxrss_kib": 1620508,
+    "peak_reserved": 839134152,
+    "peak_stage": "lambda",
+    "planned_bytes": 2226760584,
+    "rdm_tile": 21,
+    "seconds": 3.327266925945878,
+    "z_iterations": [
+      26,
+      26
+    ],
+    "z_true": [
+      6.445646330395023e-09,
+      3.4611359015820646e-09
+    ]
+  }
+}

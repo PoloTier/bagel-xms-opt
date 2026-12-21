@@ -1,0 +1,38 @@
+{
+  "errors": {
+    "ENERGY.out": 0.0,
+    "FORCE_1.out": 2.000000026702864e-10,
+    "NACME_0_1.out": 2.999999970665357e-10
+  },
+  "summary": {
+    "anon": 738103296,
+    "ao_probe": false,
+    "cgroup_current": 925941760,
+    "cgroup_dirty": 266240,
+    "cgroup_peak": 1253978112,
+    "complete": true,
+    "derivative_counter_active": true,
+    "derivative_groups": 1,
+    "dry_run": false,
+    "evaluations": 19530,
+    "file": 64876544,
+    "kind": "summary",
+    "largest_bytes": 53374464,
+    "largest_object": "T",
+    "pending": 0,
+    "rank": 0,
+    "read_bytes": 177180672,
+    "reservation_peak": 563268168,
+    "reserved": 0,
+    "rma_file_mapped": 0,
+    "rma_live": 0,
+    "rma_mapped": 126282240,
+    "rss": 802979840,
+    "rss_hwm": 1057935360,
+    "sampled_peak_rss": 1057935360,
+    "sampled_peak_stage": "GradInt",
+    "seconds": 26.8536,
+    "stage": "end",
+    "write_bytes": 58277888
+  }
+}

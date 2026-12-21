@@ -1,0 +1,65 @@
+{
+  "off": {
+    "checks": [
+      "    * ORTH_RESIDUAL_CHECK state=0 schur=0 max_diff=4.237e-11 (tol=1.346e-02, cond=1.346e+10) adj_diff=2.579e-12 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=1 schur=0 max_diff=1.844e-11 (tol=8.251e-03, cond=8.251e+09) adj_diff=3.315e-12 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=2 schur=0 max_diff=1.096e-11 (tol=2.718e-03, cond=2.718e+09) adj_diff=7.354e-13 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=0 schur=0 max_diff=1.714e-10 (tol=1.346e-02, cond=1.346e+10) adj_diff=1.288e-16 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=1 schur=0 max_diff=3.590e-11 (tol=8.251e-03, cond=8.251e+09) adj_diff=2.176e-14 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=2 schur=0 max_diff=2.510e-11 (tol=2.718e-03, cond=2.718e+09) adj_diff=1.922e-15 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=0 schur=0 max_diff=1.791e-10 (tol=1.346e-02, cond=1.346e+10) adj_diff=1.776e-15 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=1 schur=0 max_diff=2.437e-10 (tol=8.251e-03, cond=8.251e+09) adj_diff=1.132e-14 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=2 schur=0 max_diff=2.264e-11 (tol=2.718e-03, cond=2.718e+09) adj_diff=3.952e-14 null_abs=0.000e+00",
+      "    * LAMBDA_BATCH_OP_CHECK state=0 nrhs=2 schur=0 max_diff=3.469e-18 tol=1.000e-12 norm_err=7.772e-16 PASS",
+      "    * LAMBDA_BATCH_OP_CHECK state=1 nrhs=2 schur=0 max_diff=6.939e-18 tol=1.000e-12 norm_err=1.443e-15 PASS",
+      "    * LAMBDA_BATCH_OP_CHECK state=2 nrhs=2 schur=0 max_diff=1.735e-18 tol=1.000e-12 norm_err=6.661e-16 PASS",
+      "    * LAMBDA_BATCH_OP_CHECK state=0 nrhs=2 schur=0 max_diff=1.388e-17 tol=1.000e-12 PASS",
+      "    * LAMBDA_BATCH_OP_CHECK state=1 nrhs=2 schur=0 max_diff=1.388e-17 tol=1.000e-12 PASS",
+      "    * LAMBDA_BATCH_OP_CHECK state=2 nrhs=2 schur=0 max_diff=1.388e-17 tol=1.000e-12 PASS",
+      "LAMBDA_BATCH_CHECK target=(1,1) max_abs_diff=1.144e-11 max_ref=4.433e-02 tol=1.000e-10 loc=(st=2,sec=6,idx=264) PASS",
+      "LAMBDA_BATCH_CHECK target=(0,1) max_abs_diff=6.816e-12 max_ref=1.447e-02 tol=1.000e-10 loc=(st=2,sec=6,idx=218) PASS"
+    ],
+    "errors": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 0.0,
+      "NACME_0_1.out": 0.0
+    },
+    "input_sha256": "fd4537154af0178aa4ba32afe3e133e3fc71c2e52316d1f71b120d7a96c752a2",
+    "maxrss_kib": 2659264,
+    "seconds": 5.644306477624923
+  },
+  "on": {
+    "checks": [
+      "    * ORTH_RESIDUAL_CHECK state=0 schur=1 max_diff=4.435e-11 (tol=1.346e-02, cond=1.346e+10) adj_diff=2.824e-13 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=1 schur=1 max_diff=1.947e-11 (tol=8.251e-03, cond=8.251e+09) adj_diff=1.569e-12 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=2 schur=1 max_diff=1.146e-11 (tol=2.718e-03, cond=2.718e+09) adj_diff=4.894e-13 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=0 schur=1 max_diff=1.786e-10 (tol=1.346e-02, cond=1.346e+10) adj_diff=7.806e-18 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=1 schur=1 max_diff=2.966e-11 (tol=8.251e-03, cond=8.251e+09) adj_diff=3.775e-15 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=2 schur=1 max_diff=2.204e-11 (tol=2.718e-03, cond=2.718e+09) adj_diff=1.991e-15 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=0 schur=1 max_diff=1.718e-10 (tol=1.346e-02, cond=1.346e+10) adj_diff=1.146e-13 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=1 schur=1 max_diff=2.588e-10 (tol=8.251e-03, cond=8.251e+09) adj_diff=1.998e-14 null_abs=0.000e+00",
+      "    * ORTH_RESIDUAL_CHECK state=2 schur=1 max_diff=2.338e-11 (tol=2.718e-03, cond=2.718e+09) adj_diff=3.864e-14 null_abs=0.000e+00",
+      "    * LAMBDA_BATCH_OP_CHECK state=0 nrhs=2 schur=1 max_diff=6.939e-18 tol=1.000e-12 norm_err=2.220e-16 PASS",
+      "    * LAMBDA_BATCH_OP_CHECK state=1 nrhs=2 schur=1 max_diff=6.939e-18 tol=1.000e-12 norm_err=6.661e-16 PASS",
+      "    * LAMBDA_BATCH_OP_CHECK state=2 nrhs=2 schur=1 max_diff=3.469e-18 tol=1.000e-12 norm_err=6.661e-16 PASS",
+      "    * LAMBDA_BATCH_OP_CHECK state=0 nrhs=2 schur=1 max_diff=1.388e-17 tol=1.000e-12 PASS",
+      "    * LAMBDA_BATCH_OP_CHECK state=1 nrhs=2 schur=1 max_diff=6.939e-18 tol=1.000e-12 PASS",
+      "    * LAMBDA_BATCH_OP_CHECK state=2 nrhs=2 schur=1 max_diff=6.939e-18 tol=1.000e-12 PASS",
+      "LAMBDA_BATCH_CHECK target=(1,1) max_abs_diff=1.143e-11 max_ref=4.433e-02 tol=1.000e-10 loc=(st=2,sec=6,idx=264) PASS",
+      "LAMBDA_BATCH_CHECK target=(0,1) max_abs_diff=6.818e-12 max_ref=1.447e-02 tol=1.000e-10 loc=(st=2,sec=6,idx=218) PASS"
+    ],
+    "errors": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 0.0,
+      "NACME_0_1.out": 1.0000000046778146e-10
+    },
+    "input_sha256": "21691d1712b6445fe0b540047cbbdf4c63087743922807e3f662c7725334e59b",
+    "maxrss_kib": 1934320,
+    "seconds": 5.39775679493323
+  },
+  "reduced": {
+    "m": 111,
+    "max_error": 0.0,
+    "n": 114
+  }
+}

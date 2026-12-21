@@ -1,0 +1,29 @@
+{
+  "candidate": {
+    "converged": true,
+    "energy": [
+      "-996.09690975",
+      "-996.29151916",
+      "-996.09690864"
+    ],
+    "stats": [
+      "Elapsed (wall clock) time (h:mm:ss or m:ss): 0:52.73",
+      "Maximum resident set size (kbytes): 10274976",
+      "Average resident set size (kbytes): 0"
+    ]
+  },
+  "input_sha256": "531eb7737cae4842daf06db0fd3cc82525e43090992ac8a306c26cb5bf6ef198",
+  "release": {
+    "converged": true,
+    "energy": [
+      "-996.09690975",
+      "-996.29151916",
+      "-996.09690864"
+    ],
+    "stats": [
+      "Elapsed (wall clock) time (h:mm:ss or m:ss): 1:10.94",
+      "Maximum resident set size (kbytes): 10299744",
+      "Average resident set size (kbytes): 0"
+    ]
+  }
+}

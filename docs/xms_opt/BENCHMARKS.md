@@ -4,6 +4,22 @@ This document summarizes the verified single-point (`E+F`, `E+F+N`, `SPEC4`), st
 
 ---
 
+## Memory preflight and lifetime measurements after v1.0.0
+
+The [M0 report](memory_m0/README.md) compares the cold Fulvene SA3-CAS(6,6)
+calculation against release commit `18f5a95` on ikkem. It includes the
+16 GiB and 4 GiB traces, measured solver residuals and a separate 64 GiB
+2TPE sizing run. See [reproduction commands](../../tools/xms_memory/README.md)
+and the [object inventory](MEMORY_LIFETIMES.md) for scope and assumptions.
+
+The [streaming qualification report](STREAMING.md) covers subsequent
+AO and MO panels, lambda source directions, CSF rows, Z restarts, streamed
+gradients, LiF finite differences and compatibility checks. It separates
+real BAGEL measurements from projected memory sizes.
+The [final performance report](PERFORMANCE.md) compares whole-process
+elapsed time and peak RSS against the pinned release, with separate
+measurements for identical inputs and optional JSON settings.
+
 ## 1. Test Platforms, Branches & Methodology
 
 ### Hardware Platforms

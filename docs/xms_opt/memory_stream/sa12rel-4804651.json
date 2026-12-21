@@ -1,0 +1,59 @@
+{
+  "completed": false,
+  "errors": [
+    "  ERROR: EXCEPTION RAISED:  native CSF Block-FGMRES response exceeded the Hessian action budget"
+  ],
+  "exports": {},
+  "final_lines": [
+    "Z_NATIVE_CYCLE target=0 cycle=45 inner_steps=4 start_rms=2.8118983720130695e-06 inner_rms=2.7821393613720778e-06 true_orbital=1.2727255396547549e-06 true_ci=1.5001064674715605e-06",
+    "Z_NATIVE_CYCLE target=1 cycle=45 inner_steps=4 start_rms=2.9697590734716042e-06 inner_rms=2.9383293773494985e-06 true_orbital=1.3441766266520130e-06 true_ci=1.5843228715249000e-06",
+    "Z_NATIVE_RESIDUAL threshold=1.0000000000000000e-08 orbital_rms=1.2727255396547549e-06 scaled_ci_rms=1.5001064674715605e-06 iterations=356 audits=45 audit_seconds=17.966394 converged=0",
+    "  ERROR: EXCEPTION RAISED:  native CSF Block-FGMRES response exceeded the Hessian action budget"
+  ],
+  "job": "sa12rel-4804651",
+  "markers": [
+    "* Second-order optimization converged. *",
+    "- Reference calculation                   259.63",
+    "++ Extended multi-state CASPT2 (XMS-CASPT2) rotation matrix ++",
+    "* SS-SR direct fourth-order density: weighted RDMs for all reference pairs",
+    "* RDM bra batch: mode=shared eligible_pairs=36 bra_groups=8 batch_calls=36 max_kets=1 full_diagonals=0 scalar_weighted_calls=0 local_ebra_slabs=10188 global_ebra_slabs=10188",
+    "- CASPT2 energy evaluation                  0.53",
+    "* XMS-CASPT2 rotation matrix",
+    "* MS-CASPT2 energy : state  0     -150.9651534666",
+    "* MS-CASPT2 energy : state  1     -150.7394918051",
+    "* MS-CASPT2 energy : state  2     -150.6981773256",
+    "* MS-CASPT2 energy : state  3     -150.6579868599",
+    "* MS-CASPT2 energy : state  4     -150.6288306891",
+    "* MS-CASPT2 energy : state  5     -150.6005185507",
+    "* MS-CASPT2 energy : state  6     -150.5740515044",
+    "* MS-CASPT2 energy : state  7     -150.5685491735",
+    "* CASPT2 lambda_batch solved K=2 targets (8 states, mode=auto, schur=0, teams=8x2, max_sub=10, op_calls=56, rhs_cols=106, compactions=5, restarts=0, spectators=0, krylov_zero=0) in 0.685 s",
+    "- Fused direct4 + CI derivative contraction (deferred)      0.37",
+    "- Fused direct4 + CI derivative contraction (deferred)      0.13",
+    "NATIVE_CSF_RDM4_VJP state=0 rows=226512",
+    "NATIVE_CSF_RDM4_VJP state=1 rows=226512",
+    "NATIVE_CSF_RDM4_VJP state=2 rows=226512",
+    "NATIVE_CSF_RDM4_VJP state=3 rows=226512",
+    "NATIVE_CSF_RDM4_VJP state=4 rows=226512",
+    "NATIVE_CSF_RDM4_VJP state=5 rows=226512",
+    "NATIVE_CSF_RDM4_VJP state=6 rows=226512",
+    "NATIVE_CSF_RDM4_VJP state=7 rows=226512",
+    "- Fused direct4 + CI derivative contraction (batched)     42.41",
+    "Z_NATIVE_RESIDUAL threshold=1.0000000000000000e-08 orbital_rms=1.2727255396547549e-06 scaled_ci_rms=1.5001064674715605e-06 iterations=356 audits=45 audit_seconds=17.966394 converged=0"
+  ],
+  "peaks": {},
+  "records": [],
+  "sha256_input": "59325767bc9211d9311aca693f113f41c8763e39d733ec6147a40927ed8fe564",
+  "stderr": [
+    "\tElapsed (wall clock) time (h:mm:ss or m:ss): 12:28.72",
+    "\tMaximum resident set size (kbytes): 12489020"
+  ],
+  "z_cycles": 90,
+  "z_tail": [
+    "Z_NATIVE_CYCLE target=0 cycle=44 inner_steps=8 start_rms=2.8664321568744984e-06 inner_rms=2.8152750122990327e-06 true_orbital=1.3370272364939369e-06 true_ci=1.4748711355191326e-06",
+    "Z_NATIVE_CYCLE target=1 cycle=44 inner_steps=8 start_rms=3.0273544196072574e-06 inner_rms=2.9733252823889317e-06 true_orbital=1.4120882591500441e-06 true_ci=1.5576708143215601e-06",
+    "Z_NATIVE_CYCLE target=0 cycle=45 inner_steps=4 start_rms=2.8118983720130695e-06 inner_rms=2.7821393613720778e-06 true_orbital=1.2727255396547549e-06 true_ci=1.5001064674715605e-06",
+    "Z_NATIVE_CYCLE target=1 cycle=45 inner_steps=4 start_rms=2.9697590734716042e-06 inner_rms=2.9383293773494985e-06 true_orbital=1.3441766266520130e-06 true_ci=1.5843228715249000e-06"
+  ],
+  "z_workspace": []
+}

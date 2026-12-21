@@ -1,0 +1,109 @@
+{
+  "bagel": [
+    {
+      "angstrom": true,
+      "basis": "6-31g",
+      "df_basis": "svp-jkfit",
+      "geometry": [
+        {
+          "atom": "O",
+          "xyz": [
+            -0.725,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "atom": "O",
+          "xyz": [
+            0.725,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -0.965,
+            0.94,
+            0.0
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            0.96,
+            -0.354,
+            0.873
+          ]
+        }
+      ],
+      "title": "molecule"
+    },
+    {
+      "export": true,
+      "grads": [
+        {
+          "ciderivative": true,
+          "maxziter": 400,
+          "target": 1,
+          "title": "force"
+        },
+        {
+          "ciderivative": true,
+          "maxziter": 400,
+          "nacmtype": "full",
+          "target": 0,
+          "target2": 1,
+          "title": "nacme"
+        }
+      ],
+      "method": [
+        {
+          "casscf_opt": {
+            "enabled": true,
+            "z_block_max_columns": 512,
+            "z_memory_mib": 40960
+          },
+          "charge": 0,
+          "ci_basis": "csf",
+          "csf_table": "/public/home/jianliu/lhc/opt/issue4_m0_20261220/gen12-4804470/cas12-12.bgcsf",
+          "grad_opt": {
+            "effective_density_storage": "streamed",
+            "target_tile": 1
+          },
+          "maxiter": 300,
+          "nact": 12,
+          "nclosed": 3,
+          "nspin": 0,
+          "nstate": 8,
+          "smith": {
+            "cimaxchunk": 30000000,
+            "frozen": true,
+            "maxiter": 2000,
+            "maxtile": 24,
+            "method": "caspt2",
+            "ms": true,
+            "shift": 0.2,
+            "shift_imag": true,
+            "sssr": true,
+            "xms": true
+          },
+          "smith_opt": {
+            "enabled": true,
+            "memory_residency": "auto",
+            "rdm_bra_max_kets": 4,
+            "state_parallel": "auto"
+          },
+          "thresh": 1e-08,
+          "title": "caspt2",
+          "zthresh": 1e-11
+        }
+      ],
+      "title": "forces"
+    }
+  ],
+  "xms_memory": {
+    "memory_mib": 61440
+  }
+}

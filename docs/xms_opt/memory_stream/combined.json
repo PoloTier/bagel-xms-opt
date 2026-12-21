@@ -1,0 +1,147 @@
+{
+  "cold-probe": {
+    "input_sha256": "6c9d8a97ec2954d2d4ea96b11632ceff537303157843940a90c1655418bdd5b3",
+    "maxrss_kib": 714092,
+    "norms": [
+      47.016638525392295,
+      2.1279884695089937,
+      1.9894604001223337
+    ],
+    "seconds": 8.981156222056597,
+    "source": {
+      "dense_ao_blocks": 0,
+      "generated": 3,
+      "half_transforms": 0,
+      "kind": "ao_panels",
+      "metric_gemms": 3,
+      "read_bytes": 0,
+      "source": "computed",
+      "width": 1,
+      "write_bytes": 0
+    }
+  },
+  "combined": {
+    "error": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 2.000000026702864e-10,
+      "NACME_0_1.out": 2.999999970665357e-10
+    },
+    "gradint": {
+      "ao_width": 6,
+      "aux_shell_exceeds_cap": 1,
+      "aux_width": 25,
+      "density_bytes": 230400,
+      "evaluated": 19530,
+      "external_read_bytes": 0,
+      "external_write_bytes": 0,
+      "first_target": 0,
+      "kind": "pass",
+      "planned_peak_bytes": 115920810,
+      "regenerated_bytes": 120474432,
+      "response_bytes": 30249504,
+      "schedule": "integral_outer",
+      "scratch_bytes": 263952,
+      "shell_chunk": 16,
+      "shell_schedule": "dynamic",
+      "skipped": 0,
+      "storage": "streamed",
+      "target_tile": 1,
+      "targets": 2,
+      "triples": 19530,
+      "tuple_audit": 1,
+      "wall_seconds": 0.30539,
+      "workers": 16
+    },
+    "input_sha256": "5dfd2d004c02774d3cb5a4f0a9a94b78aee195dee9b198bf1c1b550e442f5741",
+    "maxrss_kib": 1051944,
+    "seconds": 27.396440532058477,
+    "source": [
+      {
+        "builds": 1,
+        "bytes": 3053376,
+        "calls": 1,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 1,
+        "bytes": 3053376,
+        "calls": 2,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 1,
+        "bytes": 3053376,
+        "calls": 3,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 1,
+        "bytes": 3053376,
+        "calls": 1,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 1,
+        "bytes": 3053376,
+        "calls": 2,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 1,
+        "bytes": 3053376,
+        "calls": 3,
+        "kind": "fock_factor"
+      },
+      {
+        "cached": 7713792,
+        "elements": 152883936,
+        "factor_builds": 10,
+        "factor_hits": 9776,
+        "kind": "direct_df",
+        "limit": 16777216,
+        "requests": 5118,
+        "v2_window": 0
+      },
+      {
+        "dense_ao_blocks": 0,
+        "generated": 9,
+        "half_transforms": 425,
+        "kind": "ao_panels",
+        "metric_gemms": 0,
+        "read_bytes": 78203066112,
+        "source": "file",
+        "width": 13,
+        "write_bytes": 58014144
+      }
+    ]
+  },
+  "combined-refusal": {
+    "input_sha256": "ff1a7cdd405aca99d631e2bacfa1ce84f82dd0959d53be985862ff9f5532cb0b",
+    "maxrss_kib": 91956,
+    "minima": {
+      "ao": 1466621952,
+      "ci": 716614780264,
+      "density_y": 794246322712,
+      "gradint": 824209099576,
+      "lambda": 6677964532384,
+      "mo": 26776113088,
+      "pt2": 6200438467024,
+      "rdm": 1429401664,
+      "z": 782004282328
+    },
+    "reason": "pt2: no fitting live set among 2 candidates, minimum_bytes=6200438467024, allowance=61674782720",
+    "seconds": 0.4157093740068376
+  },
+  "release": {
+    "input_sha256": "a17c8a779363006d40e37d06226d1f15ab0ca6c87d8aaf449476d4294a0bf572",
+    "maxrss_kib": 1734560,
+    "seconds": 3.831193835940212
+  },
+  "resident-sizing": {
+    "allowance": 61674926080,
+    "input_sha256": "7c15890e7aac2aaeb07b93acb0c129903587205f6cb9bc2a05ef4198cebd8227",
+    "maxrss_kib": 91972,
+    "reason": "ao: no fitting live set among 1 candidates, minimum_bytes=113164749824, allowance=61674926080",
+    "seconds": 2.2677196888253093
+  }
+}

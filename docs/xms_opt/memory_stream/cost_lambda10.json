@@ -1,0 +1,222 @@
+{
+  "threads": 16,
+  "memory_mib": 65536,
+  "threshold": 1e-10,
+  "libraries": {
+    "release": "770b5b3d3ef515785ed9c6f76810193b879a186e95d905323a1165fbc326b600",
+    "candidate": "274fea68c6d4415c47d910f6d5ad54585699d5fa94c941c226765bd35230298f"
+  },
+  "rounds": [
+    {
+      "index": 0,
+      "order": [
+        "release",
+        "same",
+        "canonical"
+      ],
+      "results": {
+        "release": {
+          "seconds": 49.51,
+          "maxrss_kib": 5333632,
+          "input_sha256": "0ab1ce174bcf17cad8123a4e3432762273a117ec94115038fec7b8059e90cd58",
+          "lambda_fallback": false,
+          "max_z": 9.938644429768544e-11,
+          "z_count": 24,
+          "z_label": "Z_TRUE_RESIDUAL",
+          "z_iterations": [
+            104,
+            97,
+            93,
+            108,
+            92,
+            107,
+            95,
+            105,
+            102,
+            113,
+            99,
+            103,
+            107,
+            112,
+            117,
+            99,
+            94,
+            108,
+            112,
+            105,
+            105,
+            104,
+            103,
+            107
+          ],
+          "stages_s": {
+            "Reference calculation": 2.07,
+            "RDM + denominator evaluation": 0.21,
+            "CASPT2 energy evaluation": 0.6,
+            "dshift": 0.58,
+            "Z-CASSCF solution": 22.99,
+            "Effective densities": 1.05,
+            "Gradient integral contraction": 0.39
+          },
+          "lambda_s": 10.937,
+          "lambda_blocks": 12,
+          "lambda_k": 24,
+          "op_calls": 803,
+          "rhs_cols": 1460,
+          "lambda_hits": 24,
+          "teams": [
+            "8x2"
+          ]
+        },
+        "same": {
+          "seconds": 47.38,
+          "maxrss_kib": 5495252,
+          "input_sha256": "0ab1ce174bcf17cad8123a4e3432762273a117ec94115038fec7b8059e90cd58",
+          "lambda_fallback": false,
+          "max_z": 9.938309275375439e-11,
+          "z_count": 24,
+          "z_label": "Z_TRUE_RESIDUAL",
+          "z_iterations": [
+            104,
+            97,
+            93,
+            108,
+            92,
+            107,
+            95,
+            105,
+            102,
+            113,
+            99,
+            103,
+            107,
+            112,
+            117,
+            99,
+            94,
+            108,
+            112,
+            105,
+            105,
+            104,
+            103,
+            107
+          ],
+          "stages_s": {
+            "Reference calculation": 2.02,
+            "RDM + denominator evaluation": 0.22,
+            "CASPT2 energy evaluation": 0.58,
+            "dshift": 0.65,
+            "Z-CASSCF solution": 22.4,
+            "Effective densities": 1.07,
+            "Gradient integral contraction": 0.32
+          },
+          "lambda_s": 9.767,
+          "lambda_blocks": 12,
+          "lambda_k": 24,
+          "op_calls": 803,
+          "rhs_cols": 1460,
+          "lambda_hits": 24,
+          "teams": [
+            "8x2"
+          ],
+          "max_abs": {
+            "ENERGY": 0.0,
+            "FORCE": 0.0,
+            "NACME": 1.000000082740371e-10
+          }
+        },
+        "canonical": {
+          "seconds": 43.92,
+          "maxrss_kib": 5699856,
+          "input_sha256": "9ecadbe431f35d8739f56afbe8b124e491e39bf4e18d7d2e76b9a628cb7de85d",
+          "lambda_fallback": false,
+          "max_z": 9.940995363742704e-11,
+          "z_count": 24,
+          "z_label": "Z_TRUE_RESIDUAL",
+          "z_iterations": [
+            104,
+            97,
+            93,
+            108,
+            92,
+            107,
+            97,
+            105,
+            102,
+            113,
+            99,
+            103,
+            107,
+            112,
+            117,
+            99,
+            94,
+            108,
+            112,
+            105,
+            105,
+            104,
+            103,
+            107
+          ],
+          "stages_s": {
+            "Reference calculation": 2.02,
+            "RDM + denominator evaluation": 0.21,
+            "CASPT2 energy evaluation": 0.6,
+            "dshift": 0.54,
+            "Z-CASSCF solution": 22.51,
+            "Effective densities": 1.04,
+            "Gradient integral contraction": 0.33
+          },
+          "lambda_s": 5.98,
+          "lambda_blocks": 16,
+          "lambda_k": 32,
+          "op_calls": 410,
+          "rhs_cols": 805,
+          "lambda_hits": 24,
+          "teams": [
+            "8x2"
+          ],
+          "max_abs": {
+            "ENERGY": 0.0,
+            "FORCE": 4.999999997368221e-10,
+            "NACME": 1.5400000000914682e-08
+          }
+        }
+      },
+      "host": "cu064",
+      "job": "costz0-4805068",
+      "libraries": {
+        "release": "770b5b3d3ef515785ed9c6f76810193b879a186e95d905323a1165fbc326b600",
+        "candidate": "274fea68c6d4415c47d910f6d5ad54585699d5fa94c941c226765bd35230298f"
+      }
+    }
+  ],
+  "incomplete": [
+    {
+      "job": "costz1-4805069",
+      "host": "cu013",
+      "modes": {
+        "same": {
+          "z_ordinal": 19,
+          "residual": 1.2771640973742649e-09,
+          "error": ":  Z-CASSCF true residual verification failed: orb+ci exceeds tolerance",
+          "sha256": "0ab1ce174bcf17cad8123a4e3432762273a117ec94115038fec7b8059e90cd58"
+        }
+      }
+    },
+    {
+      "job": "costz2-4805070",
+      "host": "cu052",
+      "modes": {
+        "canonical": {
+          "z_ordinal": 19,
+          "residual": 1.2836803335308069e-09,
+          "error": ":  Z-CASSCF true residual verification failed: orb+ci exceeds tolerance",
+          "sha256": "9ecadbe431f35d8739f56afbe8b124e491e39bf4e18d7d2e76b9a628cb7de85d"
+        }
+      }
+    }
+  ]
+}

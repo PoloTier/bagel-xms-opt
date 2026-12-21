@@ -6,6 +6,94 @@ All defaults below reflect the certified `v1.0.0` (`feat/wave6-universal-opt @ 8
 
 ---
 
+## Cold XMS memory preflight and panel storage (after v1.0.0)
+
+Add `xms_memory` at the document root alongside the `bagel` array. Omitting
+the entire object disables the cold preflight and its trace. An
+empty object enables automatic sizing and tracing. This option covers one
+real molecular DF job with singlet SS-SR XMS-CASPT2. Use a molecule, optional
+HF, then either a single analytic `force`, `nacme` or `forces` request with one
+method, or CASSCF followed by SMITH for energy only. Restart, NAMD and other
+multi-method inputs are outside this cold-start model.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `memory_mib` | Omitted | Optional node ceiling. Zero requests zero capacity. Each positive `memory_residency_mb` under method `smith_opt` or `smith.smith_opt` further limits this ceiling. Legacy zero keeps its auto meaning. |
+| `reserve_mib` | Larger of 64 MiB and the sampled cold-process high-water RSS | Node reserve before division among local MPI ranks. Explicit zero removes the reserve. |
+| `dry_run` | `false` | Emit both the resident estimate and projected panel model, then stop before three-index integrals. A valid dry run returns success even if the model refuses the budget. Inspect `plan.feasible`. |
+| `ao_storage` | `resident` | Select dense AO DF, regenerated strips (`computed`), or temporary disk panels (`file`). Panel modes use triangular shell-aligned `PanelDF` (natural Linux OS page cache management, zero `POSIX_FADV_DONTNEED` eviction), require one rank, and support both native CASSCF and `casopt` / batched `Yrs` / Z-CASSCF paths. |
+| `ao_tile` | 16 for panels | Positive upper bound on right-hand AO columns. The panel path reserves space for the complete auxiliary dimension and both raw and transformed strips. |
+| `ao_probe` | `false` | With `computed` or `resident`, evaluate the first strip at metric powers 0, −½ and −1, print norms, then stop. The resident reference builds the entire AO DF. Incompatible with `dry_run`. |
+| `scratch_dir`, `scratch_mib` | Omitted | Required together for `file` only. Use an existing writable disk directory and a positive MiB ceiling. The raw file needs exactly `8 q n²` bytes. The file is unlinked on creation. |
+| `direct_df` | `false` | Materialize requested MO integral blocks from ordered, whitened pair factors. Uses the generated block consumers on one rank. |
+| `factor_cache_mib` | 256 when direct | Maximum retained factors in MiB. Zero selects recomputation. Valid only with `direct_df=true`. Live input and output work is separate. |
+
+Memory amounts accept unsigned decimal integers in MiB (2²⁰ bytes) up to
+17,592,186,044,415. Unknown or repeated keys inside this object are errors.
+`casscf_opt.memory_mib` keeps its existing packed DF scope. The new setting
+does not raise an existing sublimit.
+
+The driver takes the minimum known remaining capacity across the user
+ceiling less local ranks' RSS, the cgroup hierarchy and host available
+memory. In cgroup accounting (`sample_cgroup`), total clean reclaimable
+file-backed page cache (`active_file + inactive_file` on cgroup v2 or
+`total_active_file + total_inactive_file` on cgroup v1, minus dirty and
+writeback pages, excluding `shmem`/tmpfs, clamped so effective usage is
+`>= max(cg_anon, VmRSS)`) is subtracted from `cgroup_current` when computing
+`job_remaining` — matching Linux `MemAvailable` semantics with read-only
+accounting and zero manual kernel page-cache eviction (raw `cgroup_current`
+remains reported in JSON telemetry). It subtracts the reserve, divides among
+ranks on that node and takes the smallest rank allowance across nodes. Missing
+measurements appear as JSON null. Zero remaining capacity is binding. Scratch
+space is sampled separately and never added to RAM. tmpfs pages consume memory.
+
+The initial plan assumes full MO rank and the full singlet CI space.
+SMITH refreshes it with retained MO dimensions and the actual CI or CSF
+row count. Further snapshots cover target classification and FGMRES restarts.
+The planner compares simultaneous sets per phase. An infeasible execution
+plan stops the calculation with status 2. A probe only requires its AO
+phase to fit. A projected fit alone cannot authorize a run.
+
+### Gradient method controls
+
+Use the following options under `bagel[1].method[0]` in example 01. All
+new execution controls are read from JSON. Method options work without a
+top-level memory object. An active job ceiling also constrains their work.
+
+| Method key | Default | Meaning |
+|---|---|---|
+| `smith_opt.aibj_stream` | `auto` | `"auto" \| "on" \| "off"`. Zero-`aibj` RI-streamed Schur + Pass-3 density/Y mode eliminating `v2_aibj`, `D2_aibj`, full orthogonal `aibj` vectors, and `aibj` denominator storage. `"auto"` automatically activates for real single-rank SS-SR XMS-CASPT2 with imaginary shift (`orth_residual`, `aibj_schur`, `fused_linear_rm`, `subspace_batch`) when `8 * c² * v² > 512 MiB`. |
+| `smith_opt.gradient_factorization` | `auto` | `"auto"` automatically enables canonical source factorization when unique targets `K_uniq >= N + 2` within available headroom (with triangle-inequality certified verification skipping for exact target reconstruction); `"direct"` keeps per-target source construction; `"canonical"` forces N fixed-operator source directions per state for eligible batches. Requires the orthogonal single-rank solver, local resident windows and a nonzero imaginary shift. Incompatible with `lambda_batch=off`. |
+| `smith_opt.lambda_rhs_tile` | Up to 4 | Positive bound on lambda solver RHS width. Width one under the direct policy uses the sequential solver. |
+| `smith_opt.canonical_target_tile` | Up to 4 | Positive upper bound on reconstructed targets per canonical chunk. The selected solver width can further narrow it. |
+| `smith_opt.fock_factor_reuse` | `true` | Boolean. Reuse one active half transform for all Fock corrections, hoisted across targets in batched gradient evaluation. |
+| `smith.cimaxchunk` | 317520001 doubles | Also bounds the [native CSF row workspaces](STREAM_CSF.md). |
+| `casscf_opt.z_memory_mib`, `z_block_max_columns`, `z_target_tile` | Automatic | [Z solver limits, restarts and true residuals](STREAM_Z.md). Includes automatic wide-block `z_target_tile` capping, automatic `FGMRES` fallback on `LinearRM` stagnation, `K=1` bounded Block-FGMRES under memory caps, and propagation of `xms_memory` available headroom into `z_memory::choose()` when `z_memory_mib` is omitted (matching `xms_memory_plan.h`'s `columns=96`). |
+| `grad_opt` | Automatic (`effective_density_storage="auto"`) | [Effective densities, response groups, target and shell tiles, and tuple auditing](STREAM_GRAD.md). In `"auto"` mode, automatically switches to `"streamed"` when resident `qrs > 512 MiB`. |
+
+For the two new lambda widths the accepted input range is 1 to 2147483647.
+An inner `smith.smith_opt` block takes precedence for these gradient
+options. Existing `enabled` flags apply within their respective sections.
+Legacy SMITH and CASSCF parsers continue to ignore unrecognized keys.
+The new `grad_opt` and `xms_memory` objects reject unknown keys.
+
+Each stderr line prefixed by `XMS_MEMORY ` contains one JSON record. All
+sizes are bytes unless labeled otherwise. `plan.sizes` includes alternatives
+and subarrays. Sum only the selected `objects` within one stage.
+`reserved` measures the single-rank ledger for AO DF and metric, packed DF
+and its setup panel, RMA windows and the traced FGMRES bases. Large requests
+(at least 8 MiB) refresh headroom for new workspace and RMA storage, deducting
+pending commitments once. Other heap buffers, library work and allocator
+caches can affect RSS. This is partial coverage, so use the scheduler's job
+limit as well. Multi-rank mode shares the cold allowance and reports
+measurements without per-rank allocation interception.
+
+`rss_hwm`, `cgroup_peak`, live and mapped RMA bytes and the sampled peak
+stage are separate observations. The cgroup may contain earlier processes
+and cached pages. The derivative counter covers the batched GradInt path
+when `derivative_counter_active` is true. See the [lifetime inventory](MEMORY_LIFETIMES.md),
+[input examples](../../examples/xms_opt/README.md) and [validation guide](../../tools/xms_memory/README.md).
+
 ## 1. Recommended Production Presets
 
 ### 1.1 Determinant Basis (`CAS(6,6)` and Smaller, or Open-Shell)
@@ -260,6 +348,7 @@ Place `smith_opt` (`"smith_opt": { ... }`) either directly in the `"caspt2"` met
 | `orth_residual_verify` | `bool` | `true` | `true` / `false` | Enables final exact FP64 V2 verification check when orthogonal metric conditioning exceeds `orth_residual_verify_cond`. |
 | `orth_residual_verify_cond` | `double` | `1.0e12` | finite, `>= 0.0` | Condition-number threshold triggering the final V2 residual check (`0.0` = always verify; `1.0e12` eliminates redundant verification passes on well-conditioned metrics). |
 | `aibj_schur` | `string` | `"auto"` | `"off"`, `"auto"`, `"on"`, `"check"` | Exact algebraic Schur elimination of the closed-virtual `aibj` sector during PT2 iterations (reconstructed exactly upon convergence). |
+| `aibj_stream` | `string` | `"auto"` | `"off"`, `"auto"`, `"on"` | Zero-`aibj` RI-streamed Schur + Pass-3 density/Y mode omitting `v2_aibj`, `D2_aibj`, full orthogonal `aibj` vectors, and `aibj` denominator storage. `"auto"` enables when `8 * c² * v² > 512 MiB` on real single-rank imaginary-shifted SS-SR XMS-CASPT2. |
 | `aibj_schur_min_pct` | `double` | `15.0` | `[0.0, 100.0]` | Auto-mode gate: minimum `aibj` percentage of the orthogonal amplitude vector to engage `aibj_schur`. |
 | `aibj_schur_min_elems` | `int64` | `262144` | `>= 0` | Auto-mode gate: minimum `aibj` element count (`2 MiB` at `262144` doubles) to engage `aibj_schur`. |
 | `lambda_recycle` | `bool` | `true` | `true` / `false` | W-orthonormal Krylov subspace recycling across multiple lambda RHSs sharing the same state operator $A_l$. |

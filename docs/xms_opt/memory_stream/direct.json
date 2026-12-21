@@ -1,0 +1,154 @@
+{
+  "direct-1": {
+    "error": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 0.0,
+      "NACME_0_1.out": 0.0
+    },
+    "input_sha256": "d944ca29c99a5112be79176aef398d23b84fd9f9eb515b5399241e03935aaad7",
+    "maxrss_kib": 1233472,
+    "seconds": 47.06424913695082,
+    "source": [
+      {
+        "builds": 1,
+        "bytes": 3053376,
+        "calls": 1,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 2,
+        "bytes": 3053376,
+        "calls": 2,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 3,
+        "bytes": 3053376,
+        "calls": 3,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 1,
+        "bytes": 3053376,
+        "calls": 1,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 2,
+        "bytes": 3053376,
+        "calls": 2,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 3,
+        "bytes": 3053376,
+        "calls": 3,
+        "kind": "fock_factor"
+      },
+      {
+        "cached": 482112,
+        "elements": 152883936,
+        "factor_builds": 7562,
+        "factor_hits": 2224,
+        "kind": "direct_df",
+        "limit": 1048576,
+        "requests": 5118,
+        "v2_window": 0
+      }
+    ]
+  },
+  "direct-16": {
+    "error": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 0.0,
+      "NACME_0_1.out": 0.0
+    },
+    "input_sha256": "e4f3390e9df91e3d60dba9adefe41695e63f9341f4b8a724af682050257ad59d",
+    "maxrss_kib": 1224032,
+    "seconds": 10.070813700091094,
+    "source": [
+      {
+        "builds": 1,
+        "bytes": 3053376,
+        "calls": 1,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 2,
+        "bytes": 3053376,
+        "calls": 2,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 3,
+        "bytes": 3053376,
+        "calls": 3,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 1,
+        "bytes": 3053376,
+        "calls": 1,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 2,
+        "bytes": 3053376,
+        "calls": 2,
+        "kind": "fock_factor"
+      },
+      {
+        "builds": 3,
+        "bytes": 3053376,
+        "calls": 3,
+        "kind": "fock_factor"
+      },
+      {
+        "cached": 7713792,
+        "elements": 152883936,
+        "factor_builds": 10,
+        "factor_hits": 9776,
+        "kind": "direct_df",
+        "limit": 16777216,
+        "requests": 5118,
+        "v2_window": 0
+      }
+    ]
+  },
+  "reference": {
+    "final_iteration_indices": [
+      [
+        6,
+        6,
+        7
+      ],
+      [
+        3,
+        5,
+        5
+      ],
+      [
+        2,
+        6,
+        4
+      ]
+    ],
+    "input_sha256": "48bb6a1cb7646cefd77c317f8207f19b58135262c101d32a8af1966ba77373f0",
+    "lambda_fallback": true,
+    "max_abs_error": {
+      "ENERGY.out": 0.0,
+      "FORCE_1.out": 0.0,
+      "NACME_0_1.out": 0.0
+    },
+    "maxrss_kib": 1764132,
+    "seconds": 26.22043648408726,
+    "z_iterations": [
+      32,
+      32
+    ],
+    "z_true": [
+      8.002591673089314e-09,
+      1.9433270332572192e-09
+    ]
+  }
+}
