@@ -6,5 +6,5 @@ ecp78mdf.json lanl2dz-ecp.json qzvpp-jkfit.json qzvpp.json sto-3g.json svp-jkfit
 tzvpp.json aug-cc-pcv5z.json aug-cc-pcvqz.json aug-cc-pwcvdz.json cc-pcv5z.json cc-pvdz-dk.json d-aug-cc-pvqz.json \
 aug-cc-pcvdz-dk.json aug-cc-pcvtz-dk.json aug-cc-pwcvqz.json cc-pcvdz.json cc-pvtz-dk.json d-aug-cc-pvtz.json \
 aug-cc-pcvdz.json aug-cc-pcvtz.json aug-cc-pwcvtz.json cc-pcvqz.json d-aug-cc-pv5z.json aug-cc-pcvqz-dk.json \
-aug-cc-pwcv5z.json cc-pcvtz.json d-aug-cc-pvdz.json
+aug-cc-pwcv5z.json cc-pcvtz.json d-aug-cc-pvdz.json aug-cc-pvdz-jkfit.json aug-cc-pvtz-jkfit.json
 

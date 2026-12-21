@@ -37,6 +37,8 @@
 #include <src/util/parallel/mpi_interface.h>
 #include <src/util/parallel/resources.h>
 #include <src/util/parallel/thread_budget.h>
+#include <src/util/parallel/xms_memory_budget.h>
+#include <src/util/parallel/xms_memory_trace.h>
 
 using namespace std;
 using namespace bagel;
@@ -155,7 +157,13 @@ template<typename DataType>
 void RMAWindow<DataType>::initialize(const bool zero_data) {
 #ifdef HAVE_MPI_H
   assert(!initialized_);
+  if (localsize() > numeric_limits<size_t>::max() / sizeof(DataType))
+    throw overflow_error("RMA window size exceeds size_t");
   const size_t nbytes = localsize() * sizeof(DataType);
+  // Include deferred first touches and heap fallbacks in the same allowance.
+  auto* pool = xms_memory::ledger();
+  xms_memory::Reservations::Ticket reservation(pool, this, nbytes,
+      pool ? xms_memory::fresh_capacity(nbytes) : xms_memory::Capacity{});
   const bool use_local_backend = smith_opt::local_rma_active();
   if (use_local_backend) {
     void* scratch_base = nullptr;
@@ -175,6 +183,7 @@ void RMAWindow<DataType>::initialize(const bool zero_data) {
     initialized_ = true;
     if (zero_data && localsize() > 0)
       zero_local_window(win_base_, localsize());
+    reservation.commit(zero_data);
     return;
   }
   // allocate a window (using native JSON-configured RMA scratch pool when eligible on rank=1)
@@ -200,6 +209,7 @@ void RMAWindow<DataType>::initialize(const bool zero_data) {
   initialized_ = true;
   if (zero_data)
     zero();
+  reservation.commit(zero_data);
 #endif
 }
 
@@ -208,6 +218,10 @@ template<typename DataType>
 RMAWindow<DataType>::~RMAWindow() {
 #ifdef HAVE_MPI_H
   if (!initialized_) return;
+  struct Release {
+    const void* window;
+    ~Release() { xms_memory::release(window); }
+  } release{this};
   initialized_ = false;
   if (storage_kind_ == StorageKind::LocalScratch) {
     rma_scratch::release(win_base_);
@@ -269,22 +283,26 @@ RMAWindow<DataType>& RMAWindow<DataType>::operator=(const RMAWindow<DataType>& o
   assert(o.initialized_);
   // Every local element is overwritten below, so avoid touching the newly
   // allocated window once just to initialize it to zero first.
-  if (!initialized_ && o.initialized_)
+  const bool allocate = !initialized_ && o.initialized_;
+  if (allocate)
     initialize(false);
   const size_t loc = localsize();
   assert(loc == o.localsize());
-  if (is_local_storage() && o.is_local_storage()) {
-    if (loc)
-      copy_local_window(o.win_base_, win_base_, loc);
-    return *this;
+  const bool local = is_local_storage() && o.is_local_storage();
+  if (!local) {
+    fence();
+    o.fence();
   }
-  fence();
-  o.fence();
   if (loc)
     copy_local_window(o.win_base_, win_base_, loc);
-  fence_local();
-  o.fence_local();
-  mpi__->barrier();
+  if (!local) {
+    fence_local();
+    o.fence_local();
+    mpi__->barrier();
+  }
+  if (allocate) {
+    if (auto* pool = xms_memory::ledger()) pool->materialized(this);
+  }
   return *this;
 }
 

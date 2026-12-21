@@ -34,6 +34,8 @@
 #include <src/integral/libint/libint.h>
 #include <src/util/io/moldenin.h>
 #include <src/util/math/quatern.h>
+#include <src/util/parallel/xms_memory_trace.h>
+#include <src/df/ao_panels.h>
 
 using namespace std;
 using namespace bagel;
@@ -139,7 +141,15 @@ Geometry::Geometry(shared_ptr<const PTree> geominfo) : magnetism_(false), do_per
 
   print_atoms();
 
+  // Only the input molecule owns the job plan. The atomic RHF guess also
+  // calls common_init2 for each distinct element with a smaller DF basis.
+  if (xms_memory::enabled()) {
+    if (london_ || nonzero_magnetic_field() || auxfile_.empty() || do_periodic_df_ || fmm_)
+      throw xms_memory::Refused("expected a real molecular DF calculation");
+    xms_memory::before_ao(*this);
+  }
   common_init2(true, overlap_thresh_);
+  if (xms_memory::enabled()) xms_memory::after_ao(*this);
   get_electric_field(geominfo);
 
   // FMM
@@ -160,7 +170,9 @@ void Geometry::common_init2(const bool print, const double thresh, const bool no
     if (print) cout << "  Number of auxiliary basis functions: " << setw(8) << naux() << endl << endl;
     cout << "  Since a DF basis is specified, we compute 2- and 3-index integrals:" << endl;
     const double scale = magnetism_ ? 2.0 : 1.0;
-    cout << "    o Being stored without compression. Storage requirement is "
+    if (xms_memory::panel_options(*this))
+      cout << "    o Bounded three-center AO panels with the full auxiliary metric" << endl;
+    else cout << "    o Being stored without compression. Storage requirement is "
          << setprecision(3) << static_cast<size_t>(naux_)*nbasis()*nbasis()*scale*8.e-9 << " GB" << endl;
     Timer timer;
     compute_integrals(thresh);
@@ -602,6 +614,10 @@ void Geometry::set_london(shared_ptr<const PTree>& geominfo) {
 
 
 void Geometry::compute_integrals(const double thresh) const {
+  if (const auto* options = xms_memory::panel_options(*this)) {
+    df_ = make_shared<xms_memory::PanelDF>(*this,thresh,*options);
+    return;
+  }
 #ifdef LIBINT_INTERFACE
   if (!magnetism_)
     df_ = form_fit<DFDist_ints<Libint>>(thresh, true); // true means we construct J^-1/2

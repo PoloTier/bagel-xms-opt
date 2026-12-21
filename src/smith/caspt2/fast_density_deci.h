@@ -92,6 +92,7 @@ void clear_factored_sssr_deci(const MSCASPT2* self);
 
 struct DeciTCachePayload {
   std::shared_ptr<std::vector<FlatDeci3>> deci3_rdm;
+  bool has_caca_d0 = true;
 };
 
 struct DeciTCache {
@@ -2157,7 +2158,8 @@ inline void eval_density2_direct4_fast(
     const Tensor_<double>* l2_b,
     const IndexRange& closed,
     const IndexRange& active,
-    const IndexRange& virt) {
+    const IndexRange& virt,
+    const bool include_caca = true) {
   if (reset) den2.zero();
   const size_t A = static_cast<size_t>(active.size());
   if (A == 0) return;
@@ -3468,7 +3470,7 @@ inline void eval_density2_direct4_fast(
   // =========================================================================
   // PASS 2: cvcv (aibj) — Pass 2A (nv-free, 6 terms) + Pass 2B (nc-free, 3 terms)
   // =========================================================================
-  if (C > 0 && V > 0) {
+  if (include_caca && C > 0 && V > 0) {
     // --- Pass 2A: tile-parallel over (bc1, sub_c3, ba2) ---
     const size_t sc3_max = std::max<size_t>(1, std::min<size_t>(4, 524288ull / std::max<size_t>(1, max_nc * max_na * V)));
     const std::vector<impl::SubIndex> c3_subs = impl::split_index_range(closed, sc3_max);
@@ -6711,12 +6713,16 @@ inline bool compute_heff_offdiag_via_deci3(
   if (store_cache)
     cached_vec = std::make_shared<std::vector<detail::FlatDeci3>>(static_cast<size_t>(nstates));
 
+  const bool v2_has_caca = (closed.range().empty() || virt.range().empty())
+      ? true
+      : v2->exists(closed.front(), virt.front(), closed.front(), virt.front());
+
   auto process_state = [&](const int jst) {
     detail::FlatDeci3 local_d3;
     detail::FlatDeci3& d3 = store_cache ? (*cached_vec)[static_cast<size_t>(jst)] : local_d3;
     double d0_offdiag = 0.0;
     eval_deci3_fast(*v2, *h1, *t2all[jst]->at(jst), 0.0, nullptr,
-                    closed, active, virt, /*include_caca=*/store_cache,
+                    closed, active, virt, /*include_caca=*/(store_cache && v2_has_caca),
                     d3, &d0_offdiag);
     for (int ist = 0; ist < nstates; ++ist) {
       if (ist == jst) continue;
@@ -6755,6 +6761,7 @@ inline bool compute_heff_offdiag_via_deci3(
   if (store_cache) {
     auto payload = std::make_shared<detail::DeciTCachePayload>();
     payload->deci3_rdm = std::move(cached_vec);
+    payload->has_caca_d0 = v2_has_caca;
     detail::DeciTCache::instance().store(info, v2, h1, f1, t2all, nstates, nact, std::move(payload));
   }
 

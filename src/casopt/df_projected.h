@@ -5,6 +5,7 @@
 #include <src/casopt/denominator.h>
 #include <src/casopt/df_store.h>
 #include <src/casopt/profile.h>
+#include <src/df/ao_panels.h>
 #include <src/df/df.h>
 #include <src/multi/casscf/rotfile.h>
 #include <src/util/f77.h>
@@ -123,8 +124,9 @@ struct MacroDFCache {
     n = coeff.ndim();
     const int ldC = coeff.ndim();
     const auto df = geom.df();
-    q = static_cast<int>(df->block(0)->asize());
-    const double* B_raw = df->block(0)->data();
+    const auto* panel_df = dynamic_cast<const xms_memory::PanelDF*>(df.get());
+    q = static_cast<int>(df->naux());
+    const double* B_raw = panel_df ? nullptr : df->block(0)->data();
     const double* M_ptr = df->data2()->data();
 
     const double* C_ptr = c ? coeff.element_ptr(0, 0) : nullptr;
@@ -186,7 +188,11 @@ struct MacroDFCache {
       } else {
         std::vector<double> rho_raw(static_cast<size_t>(q));
         dgemv_("N", q, q, 1.0, M_ptr, q, rho_a.data(), 1, 0.0, rho_raw.data(), 1);
-        contract_raw_df_sources_batched(B_raw, q, n, rho_raw.data(), 1, cfg.df_pair_tile, Ja.data());
+        if (panel_df) {
+          panel_df->coulomb_batch(rho_raw.data(), 1, Ja.data());
+        } else {
+          contract_raw_df_sources_batched(B_raw, q, n, rho_raw.data(), 1, cfg.df_pair_tile, Ja.data());
+        }
       }
       daxpy_(n * n, 1.0, Ja.data(), 1, afockao->data(), 1);
       afockao->symmetrize();
@@ -260,7 +266,8 @@ struct MacroDFCache {
     if (!S_Qpp.empty() || a == 0) return;
     const int na2 = a * a;
     const auto df = geom.df();
-    const double* B_raw = df->block(0)->data();
+    const auto* panel_df = dynamic_cast<const xms_memory::PanelDF*>(df.get());
+    const double* B_raw = panel_df ? nullptr : df->block(0)->data();
     const double* M_ptr = df->data2()->data();
     S_Qpp.resize(static_cast<size_t>(n) * static_cast<size_t>(n) * static_cast<size_t>(na2));
     if (packed_df && packed_df->ready) {
@@ -268,7 +275,11 @@ struct MacroDFCache {
     } else {
       std::vector<double> W_raw(static_cast<size_t>(q) * static_cast<size_t>(na2));
       dgemm_("N", "N", q, na2, q, 1.0, M_ptr, q, L_AA_G.data(), q, 0.0, W_raw.data(), q);
-      contract_raw_df_sources_batched(B_raw, q, n, W_raw.data(), na2, cfg.df_pair_tile, S_Qpp.data());
+      if (panel_df) {
+        panel_df->coulomb_batch(W_raw.data(), static_cast<size_t>(na2), S_Qpp.data());
+      } else {
+        contract_raw_df_sources_batched(B_raw, q, n, W_raw.data(), na2, cfg.df_pair_tile, S_Qpp.data());
+      }
     }
   }
 
@@ -499,8 +510,12 @@ struct MacroDFCache {
     (void)cfg;
     const size_t qo_sz = static_cast<size_t>(q) * static_cast<size_t>(o);
     double* HT_qon = CasMicroScratch::ensure(sc.ht_qno, qo_sz * static_cast<size_t>(n));
-    const double* B_raw = df.block(0)->data();
-    raw_half_transform_direct(B_raw, q, n, T_all.data(), n, o, HT_qon);
+    if (const auto* panel_df = dynamic_cast<const xms_memory::PanelDF*>(&df)) {
+      panel_df->half_batch(T_all.data(), static_cast<size_t>(n), static_cast<size_t>(o), HT_qon, /*apply_j=*/false);
+    } else {
+      const double* B_raw = df.block(0)->data();
+      raw_half_transform_direct(B_raw, q, n, T_all.data(), n, o, HT_qon);
+    }
     const double th1 = prof ? now_sec() : 0.0;
     if (prof) prof->micro_half_closed += th1 - th0;
 

@@ -87,6 +87,8 @@ class CASPT2Grad : public Method {
 
     // properties
     bool do_hyperfine_;
+    std::vector<double> energyvec_;
+    bool shift_imag_ = false;
     smith_opt::SmithOptConfig opt_cfg_;
     std::shared_ptr<DFFullDist> contract_D1(std::shared_ptr<const DFFullDist> full) const;
 
@@ -104,6 +106,16 @@ class CASPT2Grad : public Method {
     std::shared_ptr<const Dvec> cideriv() const { return cideriv_; }
     std::shared_ptr<FCI_base> fci() const { return fci_; }
     std::shared_ptr<Smith> smith() const { return smith_; }
+    const std::vector<double>& energyvec() const { return energyvec_; }
+    bool shift_imag() const { return shift_imag_; }
+    void release_d2() {
+      d2_.reset();
+      if (smith_) smith_->release_dm2();
+    }
+    void release_smith() {
+      d2_.reset();
+      smith_.reset();
+    }
 
     int nstates() const { return nstates_; }
     int ncore() const { return ncore_; }
@@ -157,11 +169,13 @@ class CASPT2Grad : public Method {
         std::shared_ptr<const DFHalfDist> half,
         std::shared_ptr<const DFHalfDist> halfj,
         std::shared_ptr<const DFHalfDist> halfjj,
-        const std::vector<YBatchInput>& targets,
-        const bool check_parity = false);
+        std::vector<YBatchInput>& targets,
+        const bool check_parity = false,
+        const bool release_full = false);
 
     // lazily build and cache the reference-orbital DF half-transforms (reused across gradient targets)
-    std::tuple<std::shared_ptr<const DFHalfDist>, std::shared_ptr<const DFHalfDist>, std::shared_ptr<const DFHalfDist>> half_transforms();
+    std::tuple<std::shared_ptr<const DFHalfDist>, std::shared_ptr<const DFHalfDist>, std::shared_ptr<const DFHalfDist>> half_transforms(const bool defer_halfjj = false);
+    std::shared_ptr<const DFHalfDist> ensure_halfjj();
 
     // function for nacme
     void augment_Y(std::shared_ptr<Matrix> d0ms, std::shared_ptr<Matrix> g0, std::shared_ptr<Dvec> g1, std::shared_ptr<const DFHalfDist> halfj, const int istate, const int jstate, const double egap);

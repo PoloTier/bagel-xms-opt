@@ -39,6 +39,7 @@
 #include "mkl_service.h"
 #endif
 #include <src/grad/cpcasscf.h>
+#include <src/df/ao_panels.h>
 #include <src/casopt/context.h>
 #include <src/casopt/fgmres.h>
 #include <src/casopt/thc_exchange.h>
@@ -49,9 +50,11 @@
 #include <src/grad/z_csf_history.h>
 #include <src/grad/z_refine.h>
 #include <src/grad/z_trial_plan.h>
+#include <src/grad/z_memory.h>
 #include <src/util/math/linearRM.h>
 #include <src/util/namd/atomic_following_transport.h>
 #include <src/util/parallel/thread_budget.h>
+#include <src/util/parallel/xms_memory_budget.h>
 #include <src/scf/hf/fock.h>
 
 using namespace std;
@@ -850,11 +853,147 @@ inline void precondition_native_fast(native_csf::Vector& v, const Matrix& orb_de
   project_native_ci_fast(*v.second(), refs, project_all);
 }
 
+// A fresh OS sample already includes materialized arrays. Intersect it
+// with the uncommitted ledger balance, never subtract the live set twice.
+z_memory::Bytes z_available(z_memory::Bytes request) {
+  auto* ledger = xms_memory::ledger();
+  if (!ledger) return z_memory::unlimited;
+  const auto fresh = xms_memory::fresh_capacity(std::max(request,8*z_memory::mib));
+  return fresh.known ? std::min(fresh.bytes,ledger->available()) : ledger->available();
+}
+
+bool z_bounded() {
+  return z_memory::current_limits().supplied || xms_memory::enabled();
+}
+
+// Bound the action buffers that can overlap one solve. Existing Y/dfback,
+// half transforms and caller-owned gradients stay in the job-wide ledger.
+z_memory::Problem z_problem(size_t n, size_t m, size_t q, size_t occupied,
+                            size_t a, size_t states, size_t ci, size_t total,
+                            size_t rhs, bool native_single = false,
+                            bool is_native_csf = false,
+                            bool is_panel_df = false) {
+  using z_memory::product;
+  using z_memory::sum;
+  const size_t mm = product({m,m});
+  const size_t z = sum({mm,ci});
+  if (!z || z > z_memory::lp64 || !states || rhs > z_memory::lp64)
+    throw xms_memory::Refused("Z-CASSCF response length or RHS count exceeds LP64");
+  const size_t nth = std::max(1,thread_budget::total_threads());
+  const bool native_op = native_single || is_native_csf;
+  const size_t q_pair = product({a,sum({a,1})}) / 2;
+  // NativeZAction stores ref_cache_->pairs (ci * a*(a+1)/2) once and one
+  // fused_w_batches_ slab (ci * a*(a+1)/2) per concurrent RHS, while tiling
+  // per-thread CSF excitation panels to <= 256 KiB (32768 doubles).
+  const auto ci_fixed = native_op ? product({ci,q_pair}) : product({2,ci,a,a});
+  const auto ci_per = native_op
+      ? sum({product({ci,q_pair}),product({2,ci}),product({nth,32768})})
+      : product({ci,a,a});
+  // Per-state reference pairs, occupied DF caches (fullb + fulld on PanelDF;
+  // + fulld_J on dense DFDist), bounded Term-1 buffer (<= 2 GiB chunked
+  // PanelDF::half_batch on PanelDF; <= 32 MiB P_slab on dense DFDist),
+  // and all retained results across target tiles.
+  const auto output = sum({2*mm,z,product({a,a}),product({a,a,a,a})});
+  const auto p_slab_fixed = std::min<z_memory::Bytes>(product({q,occupied,n}), 4ULL * 1024ULL * 1024ULL);
+  const auto term1_elems = is_panel_df
+      ? std::min<z_memory::Bytes>(product({q,occupied,n}), 256ULL * 1024ULL * 1024ULL)
+      : p_slab_fixed;
+  const auto full_occ_mult = is_panel_df ? 2ULL : 3ULL;
+  const auto fixed = product({8,sum({product({total,output}),
+      ci_fixed, product({full_occ_mult,q,occupied,occupied}),
+      term1_elems, product({4,n,n})})});
+  // Per-RHS batch buffers (ocz0/buf_batch, P_slab min-row, thread-private fullz
+  // reductions, AO products, and native/determinant CI excitation slabs).
+  const auto per = product({8,sum({product({q,occupied}),product({4,n,occupied}),
+      product({nth,n,occupied}),product({8,n,n}),product({2,q,occupied,a}),ci_per})});
+  return {z,rhs,fixed,per,native_single};
+}
+
+z_memory::Plan z_select(const z_memory::Problem& problem, size_t steps = z_memory::max_block_columns,
+                        size_t retained = 0) {
+  auto limits = z_memory::current_limits();
+  const auto requested = z_memory::candidate(problem.length,1,1,
+      retained ? 0 : z_memory::solver_work(problem,1),problem.native_single);
+  auto avail = z_available(requested.total);
+  if (retained) avail += std::min<z_memory::Bytes>(retained,z_memory::unlimited-avail);
+  // When xms_memory bounds the run without an explicit z_memory_mib cap,
+  // use the live job allowance instead of z_memory::choose()'s 384 MiB fallback
+  // so large diffuse bases get full FGMRES(96) matching xms_memory_plan.h.
+  if (limits.memory == z_memory::unlimited && xms_memory::enabled() && avail != z_memory::unlimited)
+    limits.memory = avail;
+  auto p = z_memory::choose(problem,limits,avail,steps,retained);
+  if (!p.rhs)
+    throw xms_memory::Refused("Z-CASSCF no fitting restart (tried one RHS and one column), minimum_bytes="
+        + std::to_string(p.minimum) + ", allowance=" + std::to_string(p.allowance)
+        + ", minimum_basis_bytes=" + std::to_string(requested.basis)
+        + ", basis_limit=" + std::to_string(p.basis_limit));
+  return p;
+}
+
+void z_report(const char* stage, const z_memory::Plan& p, size_t length,
+              size_t capacity = 0) {
+  if (z_bounded() && mpi__->rank() == 0)
+    std::printf("Z_MEMORY stage=%s length=%zu rhs=%zu columns=%zu v_columns=%zu basis_bytes=%zu "
+                "capacity_bytes=%zu fixed_bytes=%zu qr_bytes=%zu live_bytes=%zu allowance=%zu\n",
+                stage,length,size_t(p.rhs),size_t(p.columns),size_t(p.v_columns),size_t(p.basis),
+                capacity,size_t(p.fixed),size_t(p.qr),size_t(p.total),size_t(p.allowance));
+}
+
+// The determinant sequential guard uses LinearRM. It can retain both the
+// trial and its image up to maxiter. Include the fallback and polish, which
+// can coexist with the original history, before constructing any of them.
+z_memory::Plan z_sequential(const z_memory::Problem& p, int maxiter) {
+  if (p.native_single) return z_select(p);
+  z_memory::Plan plan;
+  if (!z_bounded()) return plan;
+  const auto& cfg = casopt::active_config();
+  using z_memory::product;
+  using z_memory::sum;
+  const size_t depth = std::max({20,maxiter,cfg.z_restart,cfg.z_inner_maxiter});
+  plan.rhs = 1;
+  plan.columns = depth;
+  plan.v_columns = depth;
+  plan.basis = product({8,p.length,4,depth});
+  plan.qr = product({8,16,depth,depth});
+  plan.fixed = z_memory::solver_work(p,1);
+  plan.total = sum({plan.fixed,plan.basis,plan.qr});
+  plan.allowance = std::min(z_available(plan.total),z_memory::current_limits().memory);
+  if (plan.total > plan.allowance)
+    throw xms_memory::Refused("Z-CASSCF sequential determinant history and fallback minimum_bytes="
+        + std::to_string(plan.total) + ", allowance=" + std::to_string(plan.allowance));
+  return plan;
+}
+
+void resize_z_basis(const char* name, vector<double>& basis, const size_t n_dim,
+                    const size_t columns, unique_ptr<xms_memory::Workspace>& backing) {
+  const size_t limit = numeric_limits<int>::max();
+  if (!n_dim || !columns || n_dim > limit || columns > limit || n_dim > basis.max_size() / columns)
+    throw xms_memory::Refused("Z basis extent exceeds vector or LP64 limits");
+  const size_t count = n_dim * columns;
+  if (count > basis.capacity() && xms_memory::enabled()) {
+    // Keep the old capacity charged through vector growth. Reserve exactly
+    // the requested length so a restart cannot implicitly double the basis.
+    unique_ptr<xms_memory::Workspace> next(new xms_memory::Workspace(sizeof(double) * count));
+    basis.reserve(count);
+    basis.resize(count);
+    next->materialized();
+    backing.swap(next);
+  } else {
+    basis.resize(count);
+  }
+  if (!xms_memory::enabled()) return;
+  xms_memory::event("Z", name, "resized", {n_dim, basis.size() / n_dim});
+  // resize() need not return memory after a restart retires some RHSs.
+  if (basis.capacity() > basis.size())
+    xms_memory::event("Z", name, "unused_capacity", {basis.capacity() - basis.size()});
+}
+
 // Exact flat BLAS-2/3 right-preconditioned FGMRES (2-pass CGS2 + Givens QR + independent FP64 defect audit)
 // for A x + b = 0 in native CSF coordinates. Avoids LinearRM's O(k^2) std::list BLAS-1 overhead and
 // normal-equation kappa(A)^2 squaring while preserving exact residual checks and stdout markers.
 template<class Apply, class Precondition>
 shared_ptr<native_csf::Vector> solve_native_fgmres(
+    const z_memory::Plan& storage,
     const shared_ptr<native_csf::Vector>& source, int budget, double tolerance,
     double lambda, size_t ndet, Apply apply, Precondition precond,
     const int nclosed, const int nact, const int nvirt,
@@ -882,6 +1021,8 @@ shared_ptr<native_csf::Vector> solve_native_fgmres(
   auto measure_flat = [&](const double* r, double& o_rms, double& c_rms) {
     const double o_n2 = ddot_(i_orb, r, 1, r, 1);
     const double c_n2 = (ci_size > 0) ? ddot_(i_ci, r + orb_size, 1, r + orb_size, 1) : 0.0;
+    if (!std::isfinite(o_n2) || !std::isfinite(c_n2))
+      throw runtime_error("nonfinite native CSF residual");
     o_rms = std::sqrt(std::max(0.0, o_n2)) * c_orb;
     c_rms = std::sqrt(std::max(0.0, c_n2)) * c_ci;
     if (!std::isfinite(o_rms + c_rms)) throw runtime_error("nonfinite native CSF residual");
@@ -901,12 +1042,8 @@ shared_ptr<native_csf::Vector> solve_native_fgmres(
   double orb_rms = 0.0, ci_rms = 0.0;
   double cur_rms = measure_vec(*defect, orb_rms, ci_rms);
 
-  const size_t pair_bytes = std::max<size_t>(1, 2 * n_dim * sizeof(double));
-  const size_t m_mem = std::max<size_t>(8, (256ULL * 1024ULL * 1024ULL) / pair_bytes);
-  const int max_restart = static_cast<int>(std::min<size_t>(64, m_mem));
-
   auto trial_vec = source->clone();
-  vector<double> V_mat, Z_mat, w_buf(n_dim), r_est(n_dim), H, cs, sn, g, dh, q_res;
+  vector<double> w_buf(n_dim), r_est(n_dim);
   int steps = 0, cycles = 0;
   double audits_s = 0.0;
 
@@ -914,16 +1051,24 @@ shared_ptr<native_csf::Vector> solve_native_fgmres(
     const double start_rms = cur_rms;
     ++cycles;
     const int avail = budget - steps - cycles;
-    const int m_max = std::max<int>(1, std::min<int>(avail, max_restart));
+    const auto cycle = z_select({n_dim,1,0,0,true},avail,storage.fixed);
+    const int m_max = static_cast<int>(cycle.columns);
     const int ldH = m_max + 1;
 
-    V_mat.resize(n_dim * static_cast<size_t>(m_max + 1));
-    Z_mat.resize(n_dim * static_cast<size_t>(m_max));
+    if (xms_memory::enabled())
+      xms_memory::replan("z_restart", -1, -1, -1, -1, -1, 1);
+    xms_memory::Workspace qr(cycle.qr);
+    unique_ptr<xms_memory::Workspace> v_backing, z_backing;
+    vector<double> V_mat, Z_mat, H, cs, sn, g, dh, q_res;
+    resize_z_basis("V", V_mat, n_dim, m_max + 1, v_backing);
+    resize_z_basis("Z", Z_mat, n_dim, m_max, z_backing);
+    z_report("native_restart",cycle,n_dim,sizeof(double)*(V_mat.capacity()+Z_mat.capacity()));
     H.assign(static_cast<size_t>(ldH) * static_cast<size_t>(m_max), 0.0);
     cs.assign(static_cast<size_t>(m_max), 0.0);
     sn.assign(static_cast<size_t>(m_max), 0.0);
     g.assign(static_cast<size_t>(m_max + 1), 0.0);
     dh.resize(static_cast<size_t>(m_max + 1));
+    qr.materialized();
 
     // r0 = -defect, solve A (delta_x) = r0 so (defect + A delta_x) = 0
     double* v0 = V_mat.data();
@@ -1052,6 +1197,7 @@ shared_ptr<native_csf::Vector> solve_native_fgmres(
     std::fflush(stdout);
   }
 
+  if (cycles) xms_memory::event("Z", "basis", "scope_exit");
   const bool converged = cur_rms < tolerance;
   std::printf("Z_NATIVE_RESIDUAL threshold=%.16e orbital_rms=%.16e scaled_ci_rms=%.16e iterations=%d audits=%d audit_seconds=%.6f converged=%d\n",
               tolerance, orb_rms, ci_rms, steps, cycles, audits_s, int(converged));
@@ -1144,7 +1290,11 @@ void solve_block_lsq(const int m, const int k, const int p,
     int info = 0;
     double work_q = 0.0;
     dgesvd_("S", "S", m, k, A_svd.data(), m, S_svd.data(), U_svd.data(), m, VT_svd.data(), k, &work_q, -1, info);
-    const int lwork = std::max<int>(1, static_cast<int>(work_q) + 16);
+    if (info != 0 || !std::isfinite(work_q) || work_q < 1.0)
+      throw runtime_error("invalid Z-CASSCF SVD workspace query");
+    // Keep dgesvd within its charged scratch. 128*m exceeds its minimum
+    // max(3*k+m,5*k) for the tall matrices used here.
+    const int lwork = static_cast<int>(std::min(128.0*m,work_q + 16.0));
     vector<double> work_svd(static_cast<size_t>(lwork), 0.0);
     dgesvd_("S", "S", m, k, A_svd.data(), m, S_svd.data(), U_svd.data(), m, VT_svd.data(), k, work_svd.data(), lwork, info);
     if (info == 0 && S_svd[0] > 1.0e-30) {
@@ -1183,6 +1333,7 @@ struct BlockFgmresResult {
 // deflation, per-target stopping/retirement, and exact batched FP64 residual verification.
 template<class ApplyBatch, class PrecondOne, class CleanSol>
 BlockFgmresResult solve_block_fgmres_flat(
+    const z_memory::Plan& storage,
     const size_t n_dim, const size_t orb_size, const size_t ci_size,
     const double c_orb, const double c_ci,
     const vector<vector<double>>& sources_flat,
@@ -1241,13 +1392,9 @@ BlockFgmresResult solve_block_fgmres_flat(
     }
   }
 
-  const size_t pair_bytes = std::max<size_t>(1, 2 * n_dim * sizeof(double));
-  const size_t mem_cols = std::max<size_t>(std::min<size_t>(96, std::max<size_t>(2 * K, 16)),
-                                           (384ULL * 1024ULL * 1024ULL) / pair_bytes);
-  const size_t max_cols = std::min<size_t>(96, mem_cols);
-
-  vector<double> V_mat, Z_mat, H_mat, W_flat, H_tmp, dH_tmp, H_small, G_small, Y_small, Q_res, r_est(n_dim);
-  vector<vector<double>> w_blk_vecs, img_active_vecs;
+  vector<double> r_est(n_dim);
+  vector<vector<double>> img_active_vecs;
+  bool had_basis = false;
 
   while (!active.empty()) {
     // Filter out targets that have exhausted their step budget
@@ -1257,17 +1404,21 @@ BlockFgmresResult solve_block_fgmres_flat(
       const int rem = max_steps_per_target[k] - out.steps[k] - out.cycles[k];
       if (rem >= 2) {
         next_active.push_back(k);
-        min_avail = std::min(min_avail, rem);
+        // Reserve one exact Hessian application for this cycle's audit.
+        min_avail = std::min(min_avail, rem - 1);
       }
     }
     active.swap(next_active);
     if (active.empty()) break;
 
+    // Old V/Z and QR storage was destroyed at the end of the last cycle.
+    // Keep the fixed charge for all original sources, including retired RHSs.
+    const auto cycle = z_select({n_dim,active.size(),0,0,false},min_avail,storage.fixed);
+    vector<size_t> deferred(active.begin() + cycle.rhs,active.end());
+    active.resize(cycle.rhs);
     const size_t p0 = active.size();
     const int i_p0 = static_cast<int>(p0);
-    const size_t max_block_steps = std::max<size_t>(
-        1, std::min<size_t>(static_cast<size_t>(min_avail), std::max<size_t>(1, max_cols / p0)));
-    const size_t max_z_cols = std::min<size_t>(max_cols, max_block_steps * p0);
+    const size_t max_z_cols = cycle.columns;
     const size_t ldH = max_z_cols + p0 + 1;
 
     vector<double> start_rms(p0, 0.0);
@@ -1277,9 +1428,18 @@ BlockFgmresResult solve_block_fgmres_flat(
       ++out.cycles[k];
     }
 
-    V_mat.resize(n_dim * ldH);
-    Z_mat.resize(n_dim * max_z_cols);
+    if (xms_memory::enabled())
+      xms_memory::replan("z_restart", -1, -1, -1, -1, -1, p0);
+    xms_memory::Workspace qr(cycle.qr);
+    unique_ptr<xms_memory::Workspace> v_backing, z_backing;
+    vector<double> V_mat, Z_mat, H_mat, W_flat, H_tmp, dH_tmp, H_small, G_small, Y_small, Q_res;
+    vector<vector<double>> w_blk_vecs;
+    resize_z_basis("V", V_mat, n_dim, ldH, v_backing);
+    resize_z_basis("Z", Z_mat, n_dim, max_z_cols, z_backing);
+    had_basis = true;
+    z_report("block_restart",cycle,n_dim,sizeof(double)*(V_mat.capacity()+Z_mat.capacity()));
     H_mat.assign(ldH * max_z_cols, 0.0);
+    qr.materialized();
 
     // Step 0: column-equilibrated 2-pass CGS2 QR of [-defect[active[0..p0-1]]]
     vector<double> scales(p0, 0.0);
@@ -1321,7 +1481,7 @@ BlockFgmresResult solve_block_fgmres_flat(
     vector<double> inner_rms = start_rms;
     bool have_lsq = false;
 
-    while (v_start < v_end && nz < max_z_cols) {
+    while (v_start < v_end && nz < max_z_cols && local_block_steps < min_avail) {
       const size_t b_want = std::min<size_t>(v_end - v_start, max_z_cols - nz);
       vector<const double*> z_ptrs;
       z_ptrs.reserve(b_want);
@@ -1455,7 +1615,7 @@ BlockFgmresResult solve_block_fgmres_flat(
     const double aud_dt = chrono::duration<double>(Clock::now() - aud_t0).count();
     const double aud_share = aud_dt / static_cast<double>(p0);
 
-    vector<size_t> still_active;
+    vector<size_t> still_active = std::move(deferred);
     for (size_t l = 0; l < p0; ++l) {
       const size_t k = active[l];
       out.audit_seconds[k] += aud_share;
@@ -1502,6 +1662,7 @@ BlockFgmresResult solve_block_fgmres_flat(
     }
   }
 
+  if (had_basis) xms_memory::event("Z", "basis", "scope_exit");
   return out;
 }
 
@@ -1766,11 +1927,11 @@ struct bagel::ZOrbitalCache {
   void init(const Geometry& geom, const Reference& ref, const Matrix& coeff,
             const shared_ptr<const DFHalfDist>& halfj, const shared_ptr<const DFFullDist>& fullb,
             const shared_ptr<const FCI>& fci) {
-    if (mpi__->size() != 1 || !geom.df() || geom.df()->block().size() != 1
+    if (mpi__->size() != 1 || !geom.df()
         || !halfj || halfj->block().size() != 1 || !fullb || fullb->block().size() != 1)
       return;
-    naux = geom.df()->block(0)->asize();
-    nbasis = geom.df()->block(0)->b1size();
+    naux = geom.df()->naux();
+    nbasis = geom.df()->nbasis0();
     nmobasis = coeff.mdim();
     nocca = ref.nocc();
     nclosed = ref.nclosed();
@@ -1781,7 +1942,7 @@ struct bagel::ZOrbitalCache {
         naux > imax / nbasis || naux > imax / nocca ||
         (nact > 0 && naux > imax / static_cast<size_t>(nact)) ||
         (nclosed > 0 && naux > imax / static_cast<size_t>(nclosed)) ||
-        geom.df()->block(0)->b2size() != nbasis || halfj->block(0)->asize() != naux ||
+        geom.df()->nbasis1() != nbasis || halfj->block(0)->asize() != naux ||
         fullb->block(0)->asize() != naux || halfj->block(0)->b1size() != nocca ||
         halfj->block(0)->b2size() != nbasis || fullb->block(0)->b1size() != nocca ||
         fullb->block(0)->b2size() != nocca)
@@ -1822,7 +1983,8 @@ struct bagel::ZOrbitalCache {
     } else {
       M0 = halfj->form_2index(fulld, 2.0);
     }
-    fulld_J = apply_J_full_fast(fulld);
+    if (geom.df()->block().size() == 1)
+      fulld_J = apply_J_full_fast(fulld);
 
     if (nact > 0) {
       const size_t na = static_cast<size_t>(nact);
@@ -3604,6 +3766,18 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
   const int nvirt = ref_->nvirt();
   assert(nact + nclosed == nocca);
 
+  auto* native = native_csf::current();
+  if (native && !native->table) throw logic_error("native CSF response lacks a table");
+  const size_t ci_length = native ? z_memory::product({native->table->ncsf(),size_t(ref_->nstate())})
+                                  : grad_->second()->size();
+  const bool is_panel_df_single = (dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get()) != nullptr);
+  auto shape = z_problem(coeff_->ndim(),nmobasis,geom_->naux(),nocca,nact,ref_->nstate(),
+                         ci_length,1,1,native != nullptr,native != nullptr,is_panel_df_single);
+  shape.fixed = z_memory::sum({shape.fixed,z_memory::current_limits().prior_outputs});
+  const auto storage = z_sequential(shape,zmaxiter);
+  z_report(native ? "native" : "sequential_det",storage,shape.length);
+  unique_ptr<xms_memory::Workspace> work(new xms_memory::Workspace(native ? storage.fixed : storage.total));
+
   // RI determinant space (cached across targets)
   shared_ptr<const Determinants> detex;
   {
@@ -3817,6 +3991,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
                                    (zorb_cache && zorb_cache->ready) ? zorb_cache.get() : nullptr,
                                    (zorb_cache && zorb_cache->ready) ? &zorb_work : nullptr);
 
+  work->materialized();
   if (auto* ctx=native_csf::current()) {
     if (!ctx->source || !ctx->table) throw logic_error("native CSF response lacks a CI source");
     const int states=ref_->nstate();
@@ -3900,7 +4075,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
     };
     auto apply_rec=[&](const shared_ptr<native_csf::Vector>& v) {
       auto sigma = apply(v);
-      if (mpi__->size() == 1)
+      if (mpi__->size() == 1 && !z_bounded())
         record_native(v, sigma->copy());
       return sigma;
     };
@@ -3927,7 +4102,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
     const double tsolve0 = zprof().enabled ? znow() : 0.0;
 
     ZSubspaceCache<native_csf::Vector>::Snapshot snap;
-    if (mpi__->size() == 1) {
+    if (mpi__->size() == 1 && !z_bounded()) {
       lock_guard<mutex> lk(shared_ctx_->mu);
       if (shared_ctx_->recycle_native.matches(project_all, lambda, orb->size(), ci->size(), ctx->table.get()))
         snap = shared_ctx_->recycle_native.snapshot();
@@ -3969,7 +4144,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
           std::printf("Z_NATIVE_RESIDUAL threshold=%.16e orbital_rms=%.16e scaled_ci_rms=%.16e iterations=0 audits=1 audit_seconds=%.6f converged=1\n",
                       zthresh, aud_orb, aud_ci, chrono::duration<double>(chrono::steady_clock::now() - t_aud).count());
         } else {
-          auto dx = solve_native_fgmres(full_def, zmaxiter, zthresh, lambda, ndet, apply_rec, precondition,
+          auto dx = solve_native_fgmres(storage, full_def, zmaxiter, zthresh, lambda, ndet, apply_rec, precondition,
                                         nclosed, nact, nvirt, *refs, project_all);
           result = x0->copy();
           *result += *dx;
@@ -4019,9 +4194,11 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
         shared_ptr<native_csf::Vector> y_sol;
         bool gcro_ok = false;
         try {
-          y_sol = solve_native_fgmres(b_perp, zmaxiter, solve_thresh, lambda, ndet, apply_deflated, precond_deflated,
+          y_sol = solve_native_fgmres(storage, b_perp, zmaxiter, solve_thresh, lambda, ndet, apply_deflated, precond_deflated,
                                       nclosed, nact, nvirt, *refs, project_all);
           gcro_ok = static_cast<bool>(y_sol) && !deflate_degen;
+        } catch (const xms_memory::Refused&) {
+          throw;
         } catch (const runtime_error&) {
           gcro_ok = false;
         }
@@ -4042,7 +4219,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
         } else {
           if (mpi__->rank() == 0)
             cout << "    * Z-CASSCF native GCRO fallback to undeflated solve" << endl;
-          result = solve_native_fgmres(source, zmaxiter, zthresh, lambda, ndet, apply_rec, precondition,
+          result = solve_native_fgmres(storage, source, zmaxiter, zthresh, lambda, ndet, apply_rec, precondition,
                                        nclosed, nact, nvirt, *refs, project_all, &exact_result_img);
           if (!exact_result_img && last_native_in_ptr == result.get() && last_native_out_copy)
             exact_result_img = last_native_out_copy;
@@ -4056,7 +4233,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
         double aud_orb = 0.0, aud_ci = 0.0;
         double aud_sum = measure_native(*full_def, aud_orb, aud_ci);
         if (aud_sum >= zthresh && zmaxiter >= 3) {
-          auto dx_pol = solve_native_fgmres(full_def, zmaxiter, zthresh, lambda, ndet, apply_rec, precondition,
+          auto dx_pol = solve_native_fgmres(storage, full_def, zmaxiter, zthresh, lambda, ndet, apply_rec, precondition,
                                             nclosed, nact, nvirt, *refs, project_all);
           *result += *dx_pol;
           full_img = apply(result);
@@ -4089,7 +4266,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
               result = z_init;
             } else {
               const double ws_thresh = (zmaxiter >= 10) ? 0.8 * zthresh : zthresh;
-              auto dx = solve_native_fgmres(r_init, zmaxiter, ws_thresh, lambda, ndet, apply_rec, precondition,
+              auto dx = solve_native_fgmres(storage, r_init, zmaxiter, ws_thresh, lambda, ndet, apply_rec, precondition,
                                             nclosed, nact, nvirt, *refs, project_all);
               result = z_init->copy();
               *result += *dx;
@@ -4104,7 +4281,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
             double aud_orb = 0.0, aud_ci = 0.0;
             double aud_sum = measure_native(*full_def, aud_orb, aud_ci);
             if (aud_sum >= zthresh && zmaxiter >= 3) {
-              auto dx_p = solve_native_fgmres(full_def, zmaxiter, zthresh, lambda, ndet, apply_rec, precondition,
+              auto dx_p = solve_native_fgmres(storage, full_def, zmaxiter, zthresh, lambda, ndet, apply_rec, precondition,
                                               nclosed, nact, nvirt, *refs, project_all);
               *result += *dx_p;
               full_img = apply(result);
@@ -4123,14 +4300,24 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
         }
       }
       if (!used_namd_z) {
-        result = solve_native_fgmres(source, zmaxiter, zthresh, lambda, ndet, apply_rec, precondition,
+        result = solve_native_fgmres(storage, source, zmaxiter, zthresh, lambda, ndet, apply_rec, precondition,
                                      nclosed, nact, nvirt, *refs, project_all, &exact_result_img);
         if (!exact_result_img && last_native_in_ptr == result.get() && last_native_out_copy)
           exact_result_img = last_native_out_copy;
       }
     }
 
-    if (mpi__->size() == 1) {
+    if (z_bounded()) {
+      if (!exact_result_img) exact_result_img = apply(result);
+      auto residual = exact_result_img->copy();
+      *residual += *source;
+      double orb_error = 0.0, ci_error = 0.0;
+      const double error = measure_native(*residual,orb_error,ci_error);
+      if (mpi__->rank() == 0)
+        std::printf("Z_TRUE_RESIDUAL threshold=%.16e orbital_rms=%.16e scaled_ci_rms=%.16e native=1\n",
+                    zthresh,orb_error,ci_error);
+      if (error > zthresh) throw runtime_error("native Z-CASSCF true residual exceeds tolerance");
+    } else if (mpi__->size() == 1) {
       lock_guard<mutex> lk(shared_ctx_->mu);
       if (!shared_ctx_->recycle_native.matches(project_all, lambda, orb->size(), ci->size(), ctx->table.get()))
         shared_ctx_->recycle_native.reset(project_all, lambda, orb->size(), ci->size(), ctx->table.get(), total_dof_native);
@@ -4230,7 +4417,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
   bool used_recycle = false;
   bool use_gcro_deflate = false;
   double rel_drop = 1.0;
-  if (!zero_rhs && mpi__->size() == 1) {
+  if (!zero_rhs && mpi__->size() == 1 && !z_bounded()) {
     lock_guard<mutex> lk(shared_ctx_->mu);
     if (shared_ctx_->recycle_det.matches(project_all, lambda, source->first()->size(), source->second()->size(), detex.get()))
       snap = shared_ctx_->recycle_det.snapshot();
@@ -4418,7 +4605,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
   vector<pair<shared_ptr<const ZVector>, shared_ptr<const ZVector>>> rec_det;
   auto record_det = [&](const shared_ptr<const ZVector>& v_in,
                         const shared_ptr<const ZVector>& s_out) {
-    if (mpi__->size() != 1) return;
+    if (mpi__->size() != 1 || z_bounded()) return;
     if (rec_det.size() >= rec_limit_det)
       rec_det.erase(rec_det.begin());
     rec_det.emplace_back(v_in->copy(), s_out);
@@ -4512,6 +4699,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
     casopt::ZThcTerm1Cache z_thc_t1;
     const ZOrbitalCache* zc = active_zorb_cache_;
     if (casopt_cfg.z_preconditioner == "thc" && zc && zc->ready && zc->fulld &&
+        geom_->df() && geom_->df()->block().size() == 1 &&
         zc->fulld->block().size() == 1 && fullb && fullb->block().size() == 1 && mpi__->size() == 1) {
       const double tz0 = znow();
       if (z_thc.build(geom_, casopt_cfg, nullptr, /*keep_D=*/true)) {
@@ -4579,9 +4767,9 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
     z_thc.release();
     if (!fgmres_conv) {
       if (mpi__->rank() == 0) {
-        cout << "    * CASOPT Z-FGMRES did not converge (res=" << scientific << setprecision(3)
+        cout << "    * CASOPT Z-FGMRES residual above tolerance (res=" << scientific << setprecision(3)
              << (orbital_rms + ci_rms) << " >= " << zthresh
-             << "); falling back to exact LinearRM!" << defaultfloat << endl;
+             << "); switching to exact fallback solver" << defaultfloat << endl;
       }
       result.reset();
       kh.iterations = 0;
@@ -4599,6 +4787,99 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
         result->ax_plus_y(1.0, x0);
     }
   }
+  // Bounded restarted K=1 FGMRES helper for sequential determinant fallback and defect polish.
+  // Eliminates LinearRM's un-restarted kappa(A)^2 normal-equation stagnation and tildex(1e-8) drift.
+  auto run_det_fgmres_single = [&](const shared_ptr<const ZVector>& rhs_vec,
+                                   const shared_ptr<const ZVector>& init_x_vec,
+                                   const shared_ptr<const ZVector>& init_def_vec,
+                                   const double tol, const int max_steps,
+                                   shared_ptr<ZVector>& sol_out,
+                                   double& out_orb, double& out_ci,
+                                   bool& out_conv) -> bool {
+    const size_t orb_size = rhs_vec->first()->size();
+    const size_t ci_size = rhs_vec->second()->size();
+    const size_t imax = static_cast<size_t>(numeric_limits<int>::max());
+    if (orb_size == 0 || orb_size > imax || ci_size > imax || orb_size > imax - ci_size)
+      return false;
+    const size_t n_dim = orb_size + ci_size;
+    const double c_orb = 1.0 / std::sqrt(static_cast<double>(orb_size));
+    const double c_ci = (ci_size > 0) ? (lambda / std::sqrt(static_cast<double>(ci_size))) : 0.0;
+
+    solver.reset();
+    if (z_bounded() && !native) {
+      work.reset();
+      work.reset(new xms_memory::Workspace(storage.fixed));
+      work->materialized();
+    }
+
+    auto unpack_det_one = [&](const double* flat) -> shared_ptr<ZVector> {
+      auto v = source->clone();
+      unpack_zsub_part(flat, *v->first());
+      unpack_zsub_part(flat + orb_size, *v->second());
+      return v;
+    };
+    auto apply_one_det = [&](const vector<const double*>& z_cols, vector<vector<double>>& w_cols) {
+      const size_t B = z_cols.size();
+      w_cols.resize(B);
+      for (size_t b = 0; b < B; ++b) {
+        auto v = unpack_det_one(z_cols[b]);
+        const auto t0 = ZKHContext::start(profile_kh);
+        auto sig = form_z_sigma(v, fullb, detex, cinv, /*antisym*/true, lambda, response.get(), active_kh);
+        if (profile_kh) kh.sigma += ZKHContext::seconds(t0);
+        ++kh.iterations;
+        sig->first()->antisymmetrize();
+        purify(*sig->first(), nclosed, nact, nvirt);
+        project_out(sig->second(), civector_);
+        record_det(v, sig->copy());
+        w_cols[b].resize(n_dim);
+        pack_zsub_part(*sig->first(), w_cols[b].data());
+        pack_zsub_part(*sig->second(), w_cols[b].data() + orb_size);
+      }
+    };
+    auto precond_one_det = [&](double* col) {
+      auto v = unpack_det_one(col);
+      *v /= *denom;
+      v->first()->antisymmetrize();
+      purify(*v->first(), nclosed, nact, nvirt);
+      project_out(v->second(), civector_);
+      pack_zsub_part(*v->first(), col);
+      pack_zsub_part(*v->second(), col + orb_size);
+    };
+    auto clean_one_det = [&](double* col) {
+      auto v = unpack_det_one(col);
+      v->first()->antisymmetrize();
+      purify(*v->first(), nclosed, nact, nvirt);
+      project_out(v->second(), civector_);
+      pack_zsub_part(*v->first(), col);
+      pack_zsub_part(*v->second(), col + orb_size);
+    };
+
+    vector<vector<double>> src_flat(1, vector<double>(n_dim, 0.0));
+    vector<vector<double>> x0_flat(1, vector<double>(n_dim, 0.0));
+    vector<vector<double>> def_flat(1, vector<double>(n_dim, 0.0));
+    pack_zsub_part(*rhs_vec->first(), src_flat[0].data());
+    pack_zsub_part(*rhs_vec->second(), src_flat[0].data() + orb_size);
+    if (init_x_vec) {
+      pack_zsub_part(*init_x_vec->first(), x0_flat[0].data());
+      pack_zsub_part(*init_x_vec->second(), x0_flat[0].data() + orb_size);
+    }
+    pack_zsub_part(*init_def_vec->first(), def_flat[0].data());
+    pack_zsub_part(*init_def_vec->second(), def_flat[0].data() + orb_size);
+
+    vector<double> tols(1, tol);
+    vector<int> maxits(1, max_steps);
+    BlockFgmresResult bres = solve_block_fgmres_flat(
+        storage, n_dim, orb_size, ci_size, c_orb, c_ci,
+        src_flat, x0_flat, def_flat, tols, maxits,
+        /*log_native_cycles=*/false,
+        apply_one_det, precond_one_det, clean_one_det);
+    sol_out = unpack_det_one(bres.sol_flat[0].data());
+    out_orb = bres.orb_rms[0];
+    out_ci = bres.ci_rms[0];
+    out_conv = bres.converged[0];
+    return true;
+  };
+
   if (need_linear_rm) {
     bool gcro_degen = false;
     const double stop_thresh = used_recycle ? solve_thresh : zthresh;
@@ -4661,44 +4942,73 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
       project_out(result->second(), civector_);
     } else if (use_gcro_deflate && gcro_degen) {
       if (mpi__->rank() == 0)
-        cout << "    * Z-CASSCF Det GCRO fallback to undeflated LinearRM" << endl;
-      ZKrylovHistory fb_solver(zmaxiter, source, compact);
-      auto fz = source->copy();
-      bool dummy_degen = false;
-      precond_det(fz, false, dummy_degen);
-      const double fzn = fz->norm();
-      if (fzn > 0.0 && std::isfinite(fzn)) {
-        fz->scale(1.0 / fzn);
-        for (int iter = 0; iter != zmaxiter; ++iter) {
-          auto fsigma = form_z_sigma(fz, fullb, detex, cinv, /*antisym*/true, lambda, response.get(), active_kh);
-          ++kh.iterations;
-          fsigma->first()->antisymmetrize();
-          purify(*fsigma->first(), nclosed, nact, nvirt);
-          project_out(fsigma->second(), civector_);
-          record_det(fz, fsigma->copy());
-          fz = fb_solver.compute_residual(fz, fsigma);
-          orbital_rms = fz->first()->rms();
-          ci_rms = fz->second()->rms() * lambda;
-          cout << setw(10) << iter << " " << setw(17) << setprecision(10) << orbital_rms
-               << setw(17) << ci_rms << setw(10) << setprecision(2) << timer.tick() << endl;
-          if (orbital_rms + ci_rms < zthresh) {
-            seq_converged = true;
-            break;
+        cout << "    * Z-CASSCF Det GCRO fallback to restarted FGMRES" << endl;
+      if (!(zmaxiter >= 3 && run_det_fgmres_single(source, nullptr, source, zthresh, zmaxiter,
+                                                   result, orbital_rms, ci_rms, seq_converged))) {
+        ZKrylovHistory fb_solver(zmaxiter, source, compact);
+        auto fz = source->copy();
+        bool dummy_degen = false;
+        precond_det(fz, false, dummy_degen);
+        const double fzn = fz->norm();
+        if (fzn > 0.0 && std::isfinite(fzn)) {
+          fz->scale(1.0 / fzn);
+          for (int iter = 0; iter != zmaxiter; ++iter) {
+            auto fsigma = form_z_sigma(fz, fullb, detex, cinv, /*antisym*/true, lambda, response.get(), active_kh);
+            ++kh.iterations;
+            fsigma->first()->antisymmetrize();
+            purify(*fsigma->first(), nclosed, nact, nvirt);
+            project_out(fsigma->second(), civector_);
+            record_det(fz, fsigma->copy());
+            fz = fb_solver.compute_residual(fz, fsigma);
+            orbital_rms = fz->first()->rms();
+            ci_rms = fz->second()->rms() * lambda;
+            cout << setw(10) << iter << " " << setw(17) << setprecision(10) << orbital_rms
+                 << setw(17) << ci_rms << setw(10) << setprecision(2) << timer.tick() << endl;
+            if (orbital_rms + ci_rms < zthresh) {
+              seq_converged = true;
+              break;
+            }
+            precond_det(fz, false, dummy_degen);
+            const double zn = fz->norm();
+            if (!(zn > 0.0) || !std::isfinite(zn)) break;
+            fz->scale(1.0 / zn);
           }
-          precond_det(fz, false, dummy_degen);
-          const double zn = fz->norm();
-          if (!(zn > 0.0) || !std::isfinite(zn)) break;
-          fz->scale(1.0 / zn);
+          result = fb_solver.civec();
+        } else {
+          result = source->clone();
+          result->zero();
         }
-        result = fb_solver.civec();
-      } else {
-        result = source->clone();
-        result->zero();
       }
     } else {
       result = solver->civec();
       if (rhs_scale != 1.0) result->scale(rhs_scale);
       if (used_recycle) result->ax_plus_y(1.0, x0);
+    }
+    const bool allow_unconv_seq = !z_bounded() && casopt::active_config().z_allow_unconverged;
+    if (!seq_converged && !allow_unconv_seq && zmaxiter >= 3) {
+      if (mpi__->rank() == 0)
+        cout << "    * Z-CASSCF Det LinearRM residual above tolerance (res=" << scientific << setprecision(3)
+             << (orbital_rms + ci_rms) << " >= " << zthresh
+             << "); switching to restarted FGMRES" << defaultfloat << endl;
+      shared_ptr<ZVector> cur_init = result;
+      shared_ptr<ZVector> cur_def = source;
+      if (cur_init) {
+        auto cur_img = form_z_sigma(cur_init, fullb, detex, cinv, /*antisym*/true, lambda, response.get(), active_kh);
+        ++kh.iterations;
+        cur_img->first()->antisymmetrize();
+        purify(*cur_img->first(), nclosed, nact, nvirt);
+        project_out(cur_img->second(), civector_);
+        *cur_img += *source;
+        const double dn = cur_img->norm();
+        const double sn = source->norm();
+        if (std::isfinite(dn) && dn < sn) {
+          cur_def = cur_img;
+        } else {
+          cur_init.reset();
+        }
+      }
+      run_det_fgmres_single(source, cur_init, cur_def, zthresh, std::max(40, zmaxiter),
+                            result, orbital_rms, ci_rms, seq_converged);
     }
   }
   if (profile_kh) kh.loop = ZKHContext::seconds(loop_start);
@@ -4708,7 +5018,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
                 zthresh,orbital_rms,ci_rms,kh.iterations);
 
   shared_ptr<const ZVector> exact_result_img;
-  const bool need_verify = (!refine && z_option("BAGEL_Z_VERIFY_RESIDUAL")) || used_recycle;
+  const bool need_verify = z_bounded() || (!refine && z_option("BAGEL_Z_VERIFY_RESIDUAL")) || used_recycle;
   if (need_verify) {
     const auto t0 = chrono::steady_clock::now();
     // Evaluate b + A z in the common determinant coordinates through the exact native path (bypassing cache).
@@ -4726,38 +5036,21 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
     *fresh += *source;
     double orb = fresh->first()->rms(), ci = fresh->second()->rms()*lambda;
     const double verify_tol = zthresh;
-    const bool allow_unconv_flag = casopt::active_config().z_allow_unconverged;
+    const bool allow_unconv_flag = !z_bounded() && casopt::active_config().z_allow_unconverged;
 
-    // If recurrence or recycling drifted slightly above verify_tol, run one exact unit-scaled defect-correction polish.
+    // If recurrence or recycling drifted slightly above verify_tol, run restarted K=1 FGMRES defect-correction polish.
     if (!allow_unconv_flag && std::isfinite(orb) && std::isfinite(ci)
         && (orb + ci) > verify_tol && zmaxiter >= 3) {
       const double pol_target = std::min(0.25 * zthresh, 0.5 * verify_tol);
-      const int pol_max = std::max(20, zmaxiter);
-      const double p_scale_raw = fresh->norm();
-      const double p_scale = (p_scale_raw > 1.0e-30 && std::isfinite(p_scale_raw)) ? p_scale_raw : 1.0;
-      auto fresh_scaled = fresh->copy();
-      if (p_scale != 1.0) fresh_scaled->scale(1.0 / p_scale);
-      ZKrylovHistory pol_solver(pol_max, fresh_scaled, compact);
-      auto pz = fresh_scaled->copy();
-      bool dummy_degen = false;
-      precond_det(pz, false, dummy_degen);
-      const double pzn = pz->norm();
-      if (pzn > 0.0 && std::isfinite(pzn)) {
-        pz->scale(1.0 / pzn);
-        for (int piter = 0; piter < pol_max; ++piter) {
-          auto psigma = form_z_sigma(pz, fullb, detex, cinv, true, lambda, response.get(), active_kh);
-          psigma->first()->antisymmetrize();
-          purify(*psigma->first(), nclosed, nact, nvirt);
-          project_out(psigma->second(), civector_);
-          record_det(pz, psigma->copy());
-          pz = pol_solver.compute_residual(pz, psigma);
-          if (p_scale * (pz->first()->rms() + pz->second()->rms() * lambda) < pol_target) break;
-          precond_det(pz, false, dummy_degen);
-          const double nrm = pz->norm();
-          if (!(nrm > 0.0) || !std::isfinite(nrm)) break;
-          pz->scale(1.0 / nrm);
-        }
-        result->ax_plus_y(p_scale, pol_solver.civec());
+      const int pol_max = std::max(40, zmaxiter);
+      shared_ptr<ZVector> dx;
+      double pol_orb = 0.0, pol_ci = 0.0;
+      bool pol_conv = false;
+      if (run_det_fgmres_single(fresh, nullptr, fresh, pol_target, pol_max, dx, pol_orb, pol_ci, pol_conv) && dx) {
+        result->ax_plus_y(1.0, dx);
+        result->first()->antisymmetrize();
+        purify(*result->first(), nclosed, nact, nvirt);
+        project_out(result->second(), civector_);
         fresh_img = eval_exact_true(result);
         fresh = fresh_img->copy();
         *fresh += *source;
@@ -4784,7 +5077,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
   profile_timer.tick_print("Z-CASSCF true residual audit");
 
   // Record converged solution and Krylov pairs before scaling result->second() by 1/lambda
-  if (!zero_rhs && mpi__->size() == 1) {
+  if (!zero_rhs && mpi__->size() == 1 && !z_bounded()) {
     lock_guard<mutex> lk(shared_ctx_->mu);
     if (!shared_ctx_->recycle_det.matches(project_all, lambda, source->first()->size(), source->second()->size(), detex.get()))
       shared_ctx_->recycle_det.reset(project_all, lambda, source->first()->size(), source->second()->size(), detex.get(), total_dof_det);
@@ -4827,8 +5120,10 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
     ScopedGradSwap& operator=(const ScopedGradSwap&) = delete;
   };
 
+  z_memory::Bytes parent_workspace = 0, prior_outputs = 0;
   auto run_seq_one = [&](const ZBatchTarget& t, const double use_thresh, const int use_maxiter,
                          const shared_ptr<CPCASSCFSharedContext>& use_ctx) -> ZBatchResult {
+    z_memory::ScopedLimits nested(parent_workspace,parent_workspace ? 0 : prior_outputs);
     native_csf::TargetScope nat_scope(t.native_ctx);
     unique_ptr<::bagel::namd::ScopedTargetKey> namd_key;
     if (!t.namd_jobtitle.empty())
@@ -4845,11 +5140,20 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
       r.zrdm1 = t.native_ctx->zrdm1;
       r.zrdm2 = t.native_ctx->zrdm2;
     }
+    if (z_bounded() && !parent_workspace) {
+      const auto elements = z_memory::sum({r.zmat ? r.zmat->size() : 0,
+          r.zvec ? r.zvec->size() : 0, r.xmat ? r.xmat->size() : 0,
+          r.smallz ? r.smallz->size() : 0, r.zrdm1 ? r.zrdm1->size() : 0,
+          r.zrdm2 ? r.zrdm2->size() : 0});
+      prior_outputs = z_memory::sum({prior_outputs,z_memory::product({8,elements})});
+    }
     return r;
   };
 
   const bool check_mode = (batch_mode == "check");
-  const bool want_batch = (batch_mode != "off") && (mpi__->size() == 1) && (total_K >= 2);
+  const bool allow_single_bounded = z_bounded() && !check_mode;
+  const bool want_batch = (batch_mode != "off") && (mpi__->size() == 1) &&
+      (total_K >= 2 || (allow_single_bounded && total_K == 1));
   const auto& casopt_cfg = casopt::active_config();
 
   if (!want_batch) {
@@ -4904,6 +5208,57 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
     }
     detex = shared_ctx_->detex;
   }
+
+  // Tile only within an existing operator/projection bucket. Keep original
+  // indices for target-specific thresholds, history keys and final scatter.
+  struct Tile {
+    vector<size_t> indices;
+    BucketKey key;
+    z_memory::Plan storage;
+    size_t length;
+  };
+  const bool is_panel_df = (dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get()) != nullptr);
+  vector<Tile> tiles;
+  z_memory::Bytes fixed = 0;
+  for (size_t i = 0; i < buckets.size(); ++i) {
+    const auto& ids = buckets[i];
+    const auto& key = bucket_keys[i];
+    const bool det_auto_seq = !key.is_native && batch_mode == "auto" && detex && detex->size() > 4096;
+    const bool det_legacy = !key.is_native && (det_auto_seq || z_option("BAGEL_Z_REFINE") ||
+        (casopt_cfg.enabled && (!casopt_cfg.z_csf_table.empty() || casopt_cfg.z_preconditioner == "thc")));
+    if ((!allow_single_bounded && ids.size() == 1) || det_legacy) {
+      for (const size_t k : ids)
+        final_outs[k] = run_seq_one(targets[k],targets[k].thresh,targets[k].maxiter,shared_ctx_);
+      continue;
+    }
+    const auto& first = targets[ids.front()];
+    if (key.is_native && !first.native_ctx->table)
+      throw logic_error("native CSF batch response lacks a CSF table");
+    const size_t ci = key.is_native ?
+        z_memory::product({first.native_ctx->table->ncsf(),size_t(ref_->nstate())}) :
+        first.grad->second()->size();
+    auto problem = z_problem(coeff_->ndim(),nmobasis,geom_->naux(),nocca,nact,
+                             ref_->nstate(),ci,total_K,ids.size(),false,key.is_native,is_panel_df);
+    // When z_target_tile is not explicitly set, cap wide blocks so each FGMRES cycle
+    // retains >= 16 Krylov steps per RHS (preventing 4-step restart stagnation on SA8).
+    const auto& z_lim = z_memory::current_limits();
+    const size_t auto_tile_cap = (z_lim.targets == z_memory::lp64)
+        ? std::max<size_t>(1, static_cast<size_t>(std::min<z_memory::Bytes>(z_memory::max_block_columns, z_lim.columns)) / 16)
+        : static_cast<size_t>(z_memory::lp64);
+    for (size_t offset = 0; offset < ids.size(); ) {
+      const size_t rem = ids.size() - offset;
+      const size_t rem_groups = (rem + auto_tile_cap - 1) / auto_tile_cap;
+      problem.rhs = (rem + rem_groups - 1) / rem_groups;
+      const auto storage = z_select(problem);
+      const auto begin = ids.begin() + offset;
+      tiles.push_back({vector<size_t>(begin,begin+storage.rhs),key,storage,problem.length});
+      fixed = std::max(fixed,storage.fixed);
+      offset += storage.rhs;
+    }
+  }
+  if (tiles.empty()) return final_outs;
+  parent_workspace = fixed;
+  xms_memory::Workspace batch_work(fixed);
 
   shared_ptr<const DFFullDist> fullb;
   {
@@ -5018,24 +5373,15 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
     return mx;
   };
 
-  for (size_t bidx = 0; bidx < buckets.size(); ++bidx) {
-    const vector<size_t>& idxs = buckets[bidx];
+  batch_work.materialized();
+  for (const auto& tile : tiles) {
+    const vector<size_t>& idxs = tile.indices;
     const size_t K = idxs.size();
-    const bool is_native = bucket_keys[bidx].is_native;
-    const bool project_all = bucket_keys[bidx].project_all;
-
-    const bool det_auto_seq = !is_native && (batch_mode == "auto") && detex && (detex->size() > 4096);
-    const bool det_legacy_opt = !is_native && (
-        det_auto_seq ||
-        z_option("BAGEL_Z_REFINE") ||
-        (casopt_cfg.enabled && (!casopt_cfg.z_csf_table.empty() || casopt_cfg.z_preconditioner == "thc")));
-    if (K < 2 || det_legacy_opt) {
-      for (size_t k = 0; k < K; ++k) {
-        const size_t orig = idxs[k];
-        final_outs[orig] = run_seq_one(targets[orig], targets[orig].thresh, targets[orig].maxiter, shared_ctx_);
-      }
-      continue;
-    }
+    const bool is_native = tile.key.is_native;
+    const bool project_all = tile.key.project_all;
+    auto storage = tile.storage;
+    z_report("block",storage,tile.length);
+    storage.fixed = fixed;
 
     // Batched zcore + direct occupied-column gzcore_occ across all K targets in bucket
     vector<shared_ptr<Matrix>> zcores(K);
@@ -5314,7 +5660,7 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
 
       const double tsolve0 = zprof().enabled ? znow() : 0.0;
       BlockFgmresResult bres = solve_block_fgmres_flat(
-          n_dim, orb_size, ci_size, c_orb, c_ci,
+          storage, n_dim, orb_size, ci_size, c_orb, c_ci,
           sources_flat, init_x_flat, init_def_flat, eff_tols, eff_maxiters,
           /*log_native_cycles=*/true,
           apply_batch_native, precond_one_native, clean_sol_native);
@@ -5329,10 +5675,13 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
                     bres.audit_seconds[k], int(bres.converged[k]));
         if (!bres.converged[k])
           throw runtime_error("native CSF Block-FGMRES response exceeded the Hessian action budget");
+        if (z_bounded() && mpi__->rank() == 0)
+          std::printf("Z_TRUE_RESIDUAL threshold=%.16e orbital_rms=%.16e scaled_ci_rms=%.16e native=1 target=%zu\n",
+                      eff_tols[k],bres.orb_rms[k],bres.ci_rms[k],idxs[k]);
 
         auto sol_k = unpack_native(bres.sol_flat[k].data());
         auto img_k = unpack_native(bres.exact_img_flat[k].data());
-        absorb_list.emplace_back(sol_k->copy(), img_k);
+        if (!z_bounded()) absorb_list.emplace_back(sol_k->copy(), img_k);
 
         if (tk.native_ctx->audit) {
           ScopedMemberZOrbCache exact_audit_scope(active_zorb_cache_, active_zorb_work_, nullptr, nullptr);
@@ -5389,7 +5738,7 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
       }
 
       // Absorb converged solutions into recycled subspace for any subsequent batch
-      {
+      if (!z_bounded()) {
         const size_t orb_free_dof = static_cast<size_t>(nclosed) * static_cast<size_t>(nact)
                                   + static_cast<size_t>(nclosed) * static_cast<size_t>(nvirt)
                                   + static_cast<size_t>(nact) * static_cast<size_t>(nvirt);
@@ -5658,15 +6007,15 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
       }
 
       BlockFgmresResult bres = solve_block_fgmres_flat(
-          n_dim, orb_size, ci_size, c_orb, c_ci,
+          storage, n_dim, orb_size, ci_size, c_orb, c_ci,
           sources_flat, init_x_flat, init_def_flat, eff_tols, eff_maxiters,
           /*log_native_cycles=*/false,
           apply_batch_det, precond_one_det, clean_sol_det);
 
       vector<shared_ptr<ZVector>> sols(K);
       vector<shared_ptr<const ZVector>> exact_imgs(K);
-      const bool need_verify = z_option("BAGEL_Z_VERIFY_RESIDUAL") || check_mode;
-      const bool allow_unconv_flag = casopt_cfg.z_allow_unconverged;
+      const bool need_verify = z_bounded() || z_option("BAGEL_Z_VERIFY_RESIDUAL") || check_mode;
+      const bool allow_unconv_flag = !z_bounded() && casopt_cfg.z_allow_unconverged;
 
       auto eval_exact_true_det = [&](const shared_ptr<const ZVector>& vec) {
         ScopedMemberZOrbCache exact_audit_scope(active_zorb_cache_, active_zorb_work_, nullptr, nullptr);
@@ -5688,45 +6037,56 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
         exact_imgs[k] = unpack_det(bres.exact_img_flat[k].data());
 
         if (need_verify) {
-          const auto t0 = chrono::steady_clock::now();
-          auto fresh_img = eval_exact_true_det(sols[k]);
-          auto fresh = fresh_img->copy();
-          *fresh += *sources[k];
-          double orb = fresh->first()->rms(), ci = fresh->second()->rms() * lambda;
           const double verify_tol = eff_tols[k];
-          if (!allow_unconv_flag && std::isfinite(orb) && std::isfinite(ci) && (orb + ci) > verify_tol && eff_maxiters[k] >= 3) {
-            // Exact defect-correction polish for target k
-            vector<vector<double>> pol_src(1, vector<double>(n_dim, 0.0));
-            vector<vector<double>> pol_x0(1, vector<double>(n_dim, 0.0));
-            pack_zsub_part(*fresh->first(), pol_src[0].data());
-            pack_zsub_part(*fresh->second(), pol_src[0].data() + orb_size);
-            vector<double> pol_tols(1, 0.25 * verify_tol);
-            vector<int> pol_max(1, std::max(20, eff_maxiters[k]));
-            BlockFgmresResult pres = solve_block_fgmres_flat(
-                n_dim, orb_size, ci_size, c_orb, c_ci,
-                pol_src, pol_x0, pol_src, pol_tols, pol_max, false,
-                apply_batch_det, precond_one_det, clean_sol_det);
-            auto dx = unpack_det(pres.sol_flat[0].data());
-            *sols[k] += *dx;
-            fresh_img = eval_exact_true_det(sols[k]);
-            fresh = fresh_img->copy();
+          const bool trust_batch_audit = !check_mode && !active_zthc_term1() && bres.converged[k] &&
+              std::isfinite(bres.orb_rms[k]) && std::isfinite(bres.ci_rms[k]) &&
+              (bres.orb_rms[k] + bres.ci_rms[k]) <= verify_tol;
+          if (trust_batch_audit) {
+            if (mpi__->rank() == 0)
+              std::printf("Z_TRUE_RESIDUAL threshold=%.16e orbital_rms=%.16e scaled_ci_rms=%.16e "
+                          "iteration_sum=%.16e seconds=%.6f\n",
+                          eff_tols[k], bres.orb_rms[k], bres.ci_rms[k], bres.orb_rms[k] + bres.ci_rms[k],
+                          bres.audit_seconds[k]);
+          } else {
+            const auto t0 = chrono::steady_clock::now();
+            auto fresh_img = eval_exact_true_det(sols[k]);
+            auto fresh = fresh_img->copy();
             *fresh += *sources[k];
-            orb = fresh->first()->rms();
-            ci = fresh->second()->rms() * lambda;
+            double orb = fresh->first()->rms(), ci = fresh->second()->rms() * lambda;
+            if (!allow_unconv_flag && std::isfinite(orb) && std::isfinite(ci) && (orb + ci) > verify_tol && eff_maxiters[k] >= 3) {
+              // Exact defect-correction polish for target k
+              vector<vector<double>> pol_src(1, vector<double>(n_dim, 0.0));
+              vector<vector<double>> pol_x0(1, vector<double>(n_dim, 0.0));
+              pack_zsub_part(*fresh->first(), pol_src[0].data());
+              pack_zsub_part(*fresh->second(), pol_src[0].data() + orb_size);
+              vector<double> pol_tols(1, 0.25 * verify_tol);
+              vector<int> pol_max(1, std::max(40, eff_maxiters[k]));
+              BlockFgmresResult pres = solve_block_fgmres_flat(
+                  storage, n_dim, orb_size, ci_size, c_orb, c_ci,
+                  pol_src, pol_x0, pol_src, pol_tols, pol_max, false,
+                  apply_batch_det, precond_one_det, clean_sol_det);
+              auto dx = unpack_det(pres.sol_flat[0].data());
+              *sols[k] += *dx;
+              fresh_img = eval_exact_true_det(sols[k]);
+              fresh = fresh_img->copy();
+              *fresh += *sources[k];
+              orb = fresh->first()->rms();
+              ci = fresh->second()->rms() * lambda;
+            }
+            exact_imgs[k] = fresh_img;
+            if (mpi__->rank() == 0)
+              std::printf("Z_TRUE_RESIDUAL threshold=%.16e orbital_rms=%.16e scaled_ci_rms=%.16e "
+                          "iteration_sum=%.16e seconds=%.6f\n",
+                          eff_tols[k], orb, ci, bres.orb_rms[k] + bres.ci_rms[k],
+                          chrono::duration<double>(chrono::steady_clock::now() - t0).count());
+            if (!allow_unconv_flag && (!std::isfinite(orb) || !std::isfinite(ci) || (orb + ci) > verify_tol))
+              throw runtime_error("Z-CASSCF Block-FGMRES true residual verification failed: orb+ci exceeds tolerance");
           }
-          exact_imgs[k] = fresh_img;
-          if (mpi__->rank() == 0)
-            std::printf("Z_TRUE_RESIDUAL threshold=%.16e orbital_rms=%.16e scaled_ci_rms=%.16e "
-                        "iteration_sum=%.16e seconds=%.6f\n",
-                        eff_tols[k], orb, ci, bres.orb_rms[k] + bres.ci_rms[k],
-                        chrono::duration<double>(chrono::steady_clock::now() - t0).count());
-          if (!allow_unconv_flag && (!std::isfinite(orb) || !std::isfinite(ci) || (orb + ci) > verify_tol))
-            throw runtime_error("Z-CASSCF Block-FGMRES true residual verification failed: orb+ci exceeds tolerance");
         }
       }
 
       // Absorb converged solutions before scaling by 1/lambda
-      {
+      if (!z_bounded()) {
         vector<pair<shared_ptr<const ZVector>, shared_ptr<const ZVector>>> absorb_list;
         for (size_t k = 0; k < K; ++k) absorb_list.emplace_back(sols[k]->copy(), exact_imgs[k]);
         const size_t orb_free_dof = static_cast<size_t>(nclosed) * static_cast<size_t>(nact)
@@ -5838,7 +6198,8 @@ shared_ptr<Htilde> CPCASSCF::complete_orbital_sigma(const shared_ptr<const Matri
     if (zthc && zthc->ready) {
       // Fast THC inner preconditioner for Term 1 (0.42 GF vs 154.5 GF on TPE!)
       zthc->add_term1(ocz0.data(), ocz0.ndim(), buf.data());
-    } else if (zc->naux > 0 && zc->nbasis > 0 && zc->nocca > 0 &&
+    } else if (geom_->df() && geom_->df()->block().size() == 1 &&
+               zc->naux > 0 && zc->nbasis > 0 && zc->nocca > 0 &&
                zc->naux * zc->nbasis <= static_cast<size_t>(numeric_limits<int>::max()) &&
                zc->nbasis <= static_cast<size_t>(numeric_limits<int>::max()) &&
                zc->nocca <= static_cast<size_t>(numeric_limits<int>::max())) {
@@ -5893,6 +6254,24 @@ shared_ptr<Htilde> CPCASSCF::complete_orbital_sigma(const shared_ptr<const Matri
         dgemm_("T", "N", static_cast<int>(nbas), static_cast<int>(nocc), static_cast<int>(K_slab),
                2.0, df_ptr + m0 * naux, ld_df,
                P_slab, static_cast<int>(K_slab),
+               1.0, buf.data(), static_cast<int>(nbas));
+      }
+    } else if (const auto* panel_df = dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get())) {
+      // Bounded <= 2 GiB j-chunked PanelDF::half_batch(..., apply_j=true) contracted directly
+      // with zc->fulld (1 pass when half <= 2 GiB; strictly <= 2 GiB on 2TPE).
+      const size_t naux = zc->naux, nbas = zc->nbasis, nocc = zc->nocca;
+      const size_t kTerm1PanelCap = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+      const size_t col_bytes = std::max<size_t>(1, sizeof(double) * naux * nbas);
+      const size_t bj = std::max<size_t>(1, std::min<size_t>(nocc, kTerm1PanelCap / col_bytes));
+      const double* fd_ptr = zc->fulld->block(0)->data();
+      vector<double> H_buf(naux * bj * nbas);
+      for (size_t j0 = 0; j0 < nocc; j0 += bj) {
+        const size_t cur_bj = std::min<size_t>(bj, nocc - j0);
+        panel_df->half_batch(ocz0.element_ptr(0, static_cast<int>(j0)), ocz0.ndim(), cur_bj, H_buf.data(), /*apply_j=*/true);
+        dgemm_("T", "N",
+               static_cast<int>(nbas), static_cast<int>(nocc), static_cast<int>(naux * cur_bj),
+               2.0, H_buf.data(), static_cast<int>(naux * cur_bj),
+               fd_ptr + naux * j0, static_cast<int>(naux * nocc),
                1.0, buf.data(), static_cast<int>(nbas));
       }
     } else {
@@ -6350,8 +6729,10 @@ vector<shared_ptr<Htilde>> CPCASSCF::complete_orbital_sigma_batch(
   const int nact = ref_->nact();
   const size_t imax = static_cast<size_t>(numeric_limits<int>::max());
 
+  const bool have_single_df_block = geom_->df() && geom_->df()->block().size() == 1;
   const bool fast_batch_ok =
       B >= 2 && zc && zw && zc->ready && !zthc &&
+      geom_->df() &&
       halfj_ && halfj_->block().size() == 1 &&
       halfj_->block(0)->asize() == zc->naux &&
       halfj_->block(0)->b1size() == nocca &&
@@ -6404,58 +6785,122 @@ vector<shared_ptr<Htilde>> CPCASSCF::complete_orbital_sigma_batch(
 
   // Term 1 (exact DF, L3-resident mu-slab streaming df ONCE across all B vectors in BLAS-3 DGEMM!)
   {
-    const size_t col_bytes = std::max<size_t>(1, naux * B * nocc * sizeof(double));
-    size_t bm = std::max<size_t>(4, (32ULL * 1024ULL * 1024ULL) / col_bytes);
-    bm = std::max<size_t>(1, std::min<size_t>(bm, nbas));
-    zw->P_slab_batch.resize(naux * bm * B * nocc);
-    double* P_slab = zw->P_slab_batch.data();
-    const double* fdj = zc->fulld_J->block(0)->data();
-    const double* df_ptr = geom_->df()->block(0)->data();
-    const int nth = std::max<int>(1, ::bagel::thread_budget::worker_threads());
-    bool do_par = (nth > 1 && (nbas >= 8 || B * nocc >= 4));
-#ifdef _OPENMP
-    if (omp_in_parallel()) do_par = false;
-#else
-    do_par = false;
-#endif
     const size_t bnocc = B * nocc;
-    const size_t e_tiles = (do_par && bnocc < static_cast<size_t>(nth))
-        ? std::max<size_t>(1, std::min<size_t>(std::max<size_t>(1, naux / 128),
-                                               (static_cast<size_t>(nth) + bnocc - 1) / bnocc))
-        : 1;
-    const size_t de_base = (naux + e_tiles - 1) / e_tiles;
-    const size_t n_p_tasks = bnocc * e_tiles;
-    const int ld_df = static_cast<int>(naux * nbas);
+    if (have_single_df_block) {
+      const size_t col_bytes = std::max<size_t>(1, naux * bnocc * sizeof(double));
+      size_t bm = std::max<size_t>(4, (32ULL * 1024ULL * 1024ULL) / col_bytes);
+      bm = std::max<size_t>(1, std::min<size_t>(bm, nbas));
+      zw->P_slab_batch.resize(naux * bm * bnocc);
+      double* P_slab = zw->P_slab_batch.data();
+      const double* fdj = zc->fulld_J->block(0)->data();
+      const double* df_ptr = geom_->df()->block(0)->data();
+      const int nth = std::max<int>(1, ::bagel::thread_budget::worker_threads());
+      bool do_par = (nth > 1 && (nbas >= 8 || bnocc >= 4));
+#ifdef _OPENMP
+      if (omp_in_parallel()) do_par = false;
+#else
+      do_par = false;
+#endif
+      const size_t e_tiles = (do_par && bnocc < static_cast<size_t>(nth))
+          ? std::max<size_t>(1, std::min<size_t>(std::max<size_t>(1, naux / 128),
+                                                 (static_cast<size_t>(nth) + bnocc - 1) / bnocc))
+          : 1;
+      const size_t de_base = (naux + e_tiles - 1) / e_tiles;
+      const size_t n_p_tasks = bnocc * e_tiles;
+      const int ld_df = static_cast<int>(naux * nbas);
 
-    for (size_t m0 = 0; m0 < nbas; m0 += bm) {
-      const size_t cur_bm = std::min<size_t>(bm, nbas - m0);
-      const size_t K_slab = naux * cur_bm;
+      for (size_t m0 = 0; m0 < nbas; m0 += bm) {
+        const size_t cur_bm = std::min<size_t>(bm, nbas - m0);
+        const size_t K_slab = naux * cur_bm;
 #ifdef _OPENMP
-      #pragma omp parallel num_threads(nth) if (do_par)
+        #pragma omp parallel num_threads(nth) if (do_par)
 #endif
-      {
-        LocalMKLGuard mkl_guard(do_par);
+        {
+          LocalMKLGuard mkl_guard(do_par);
 #ifdef _OPENMP
-        #pragma omp for schedule(static)
+          #pragma omp for schedule(static)
 #endif
-        for (size_t tidx = 0; tidx < n_p_tasks; ++tidx) {
-          const size_t bi = tidx / e_tiles;
-          const size_t b = bi / nocc;
-          const size_t i = bi % nocc;
-          const size_t et = tidx % e_tiles;
-          const size_t e0 = et * de_base;
-          if (e0 >= naux) continue;
-          const size_t cur_de = std::min<size_t>(de_base, naux - e0);
-          dgemm_("N", "T", static_cast<int>(cur_de), static_cast<int>(cur_bm), static_cast<int>(nocc),
-                 1.0, fdj + e0 + i * naux * nocc, static_cast<int>(naux),
-                 ocz0_batch.data() + b * nbas * nocc + m0, static_cast<int>(nbas),
-                 0.0, P_slab + e0 + bi * K_slab, static_cast<int>(naux));
+          for (size_t tidx = 0; tidx < n_p_tasks; ++tidx) {
+            const size_t bi = tidx / e_tiles;
+            const size_t b = bi / nocc;
+            const size_t i = bi % nocc;
+            const size_t et = tidx % e_tiles;
+            const size_t e0 = et * de_base;
+            if (e0 >= naux) continue;
+            const size_t cur_de = std::min<size_t>(de_base, naux - e0);
+            dgemm_("N", "T", static_cast<int>(cur_de), static_cast<int>(cur_bm), static_cast<int>(nocc),
+                   1.0, fdj + e0 + i * naux * nocc, static_cast<int>(naux),
+                   ocz0_batch.data() + b * nbas * nocc + m0, static_cast<int>(nbas),
+                   0.0, P_slab + e0 + bi * K_slab, static_cast<int>(naux));
+          }
+        }
+        dgemm_("T", "N", static_cast<int>(nbas), static_cast<int>(bnocc), static_cast<int>(K_slab),
+               2.0, df_ptr + m0 * naux, ld_df,
+               P_slab, static_cast<int>(K_slab),
+               1.0, buf_batch.data(), static_cast<int>(nbas));
+      }
+    } else if (const auto* panel_df = dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get())) {
+      // Single batched triangular PanelDF::half_batch pass across chunks of B vectors when
+      // one_half_bytes <= 2 GiB; otherwise bounded <= 2 GiB j-chunked half_batch per target.
+      const size_t qnocc = naux * nocc;
+      const size_t one_half_bytes = sizeof(double) * qnocc * nbas;
+      const size_t kTerm1PanelCap = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+      const double* fd_ptr = zc->fulld->block(0)->data();
+      if (one_half_bytes > kTerm1PanelCap) {
+        const size_t col_bytes = std::max<size_t>(1, sizeof(double) * naux * nbas);
+        const size_t bj = std::max<size_t>(1, std::min<size_t>(nocc, kTerm1PanelCap / col_bytes));
+        vector<double> H_buf(naux * bj * nbas);
+        for (size_t b = 0; b < B; ++b) {
+          const double* ocz_b = ocz0_batch.data() + b * nbas * nocc;
+          double* out_b = buf_batch.data() + b * nbas * nocc;
+          for (size_t j0 = 0; j0 < nocc; j0 += bj) {
+            const size_t cur_bj = std::min<size_t>(bj, nocc - j0);
+            panel_df->half_batch(ocz_b + j0 * nbas, nbas, cur_bj, H_buf.data(), /*apply_j=*/true);
+            dgemm_("T", "N",
+                   static_cast<int>(nbas), static_cast<int>(nocc), static_cast<int>(naux * cur_bj),
+                   2.0, H_buf.data(), static_cast<int>(naux * cur_bj),
+                   fd_ptr + naux * j0, static_cast<int>(qnocc),
+                   1.0, out_b, static_cast<int>(nbas));
+          }
+        }
+      } else {
+        size_t half_cap = kTerm1PanelCap;
+        if (auto* ledger = xms_memory::ledger()) {
+          const size_t avail = ledger->available();
+          half_cap = std::min<size_t>(half_cap, avail / 4);
+        }
+        const size_t lp64_b = std::max<size_t>(1, imax / std::max<size_t>(1, qnocc));
+        const size_t b_chunk = std::max<size_t>(1, std::min<size_t>({B, lp64_b, half_cap / std::max<size_t>(1, one_half_bytes)}));
+        for (size_t b0 = 0; b0 < B; b0 += b_chunk) {
+          const size_t cur_b = std::min<size_t>(b_chunk, B - b0);
+          const size_t cur_cols = cur_b * nocc;
+          const size_t h_elems = naux * cur_cols * nbas;
+          unique_ptr<xms_memory::Workspace> h_work;
+          if (xms_memory::enabled() && cur_b > 1)
+            h_work.reset(new xms_memory::Workspace(sizeof(double) * (cur_b - 1) * qnocc * nbas));
+          vector<double> H_chunk(h_elems);
+          if (h_work) h_work->materialized();
+          panel_df->half_batch(ocz0_batch.data() + b0 * nbas * nocc, nbas, cur_cols, H_chunk.data(), /*apply_j=*/true);
+          const int ld_h = static_cast<int>(naux * cur_cols);
+          const int i_nbas = static_cast<int>(nbas);
+          const int i_nocc = static_cast<int>(nocc);
+          const int i_qnocc = static_cast<int>(qnocc);
+          for (size_t db = 0; db < cur_b; ++db) {
+            dgemm_("T", "N", i_nbas, i_nocc, i_qnocc,
+                   2.0, H_chunk.data() + db * qnocc, ld_h,
+                   fd_ptr, i_qnocc,
+                   1.0, buf_batch.data() + (b0 + db) * nbas * nocc, i_nbas);
+          }
         }
       }
-      dgemm_("T", "N", static_cast<int>(nbas), static_cast<int>(bnocc), static_cast<int>(K_slab),
-             2.0, df_ptr + m0 * naux, ld_df,
-             P_slab, static_cast<int>(K_slab),
-             1.0, buf_batch.data(), static_cast<int>(nbas));
+    } else {
+      Matrix ocz_b(nbas, nocc);
+      for (size_t b = 0; b < B; ++b) {
+        std::copy_n(ocz0_batch.data() + b * nbas * nocc, nbas * nocc, ocz_b.data());
+        shared_ptr<const DFHalfDist> tmp1 = apply_J_half_fast(geom_->df()->compute_half_transform(ocz_b));
+        shared_ptr<const Matrix> t1_buf = tmp1->form_2index(zc->fulld, 2.0);
+        blas::ax_plus_y_n(1.0, t1_buf->data(), nbas * nocc, buf_batch.data() + b * nbas * nocc);
+      }
     }
 
     vector<double> cbuf_batch(nmobasis * bnocc, 0.0);

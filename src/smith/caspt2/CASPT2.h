@@ -50,6 +50,7 @@ namespace CASPT2{
 
 class ResidualGammaCache;
 struct LambdaBatchCache;
+struct FockFactorCache;
 
 class CASPT2 : public SpinFreeMethod<double> {
   friend class SPCASPT2::SPCASPT2;
@@ -93,6 +94,7 @@ class CASPT2 : public SpinFreeMethod<double> {
     std::shared_ptr<Orthogonal_Basis> l_orthogonal_;
     std::shared_ptr<Orthogonal_Basis> t_orthogonal_;
     std::shared_ptr<LambdaBatchCache> lambda_batch_cache_;
+    std::shared_ptr<FockFactorCache> fock_factor_cache_;
 
     std::shared_ptr<const Matrix> den1_;
     std::shared_ptr<const Matrix> den2_;
@@ -104,6 +106,11 @@ class CASPT2 : public SpinFreeMethod<double> {
     std::vector<double> correlated_norm_;
     std::vector<double> correlated_norm_imag_;
     std::vector<double> t1_self_norm_;
+    // Zero-aibj RI-stream Pass 2 state data (populated post-PT2, reused in energy & lambda)
+    std::vector<double> aibj_pass2_norm_;
+    std::vector<double> aibj_pass2_cx_;
+    std::vector<std::shared_ptr<MultiTensor>> aibj_lambda_schur_corr_;
+    bool aibj_schur_corr_folded_ = false;
     std::shared_ptr<Tensor> deci;
     std::shared_ptr<Dvec> ci_deriv_;
     std::shared_ptr<const Matrix> dcheck_;

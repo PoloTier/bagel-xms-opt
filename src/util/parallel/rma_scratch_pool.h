@@ -252,6 +252,30 @@ inline BlockNode* detach_tail_from_list_locked(BlockNode*& head,
   return evicted;
 }
 
+inline BlockNode* detach_large_mismatched_locked(BlockNode*& head,
+                                                 size_t& sub_pooled_bytes,
+                                                 size_t& total_pooled_bytes,
+                                                 size_t& evictions,
+                                                 const size_t min_bytes,
+                                                 const size_t keep_size) noexcept {
+  BlockNode* evicted = nullptr;
+  BlockNode** link = &head;
+  while (*link) {
+    BlockNode* cur = *link;
+    if (cur->size >= min_bytes && cur->size != keep_size) {
+      *link = cur->next;
+      sub_pooled_bytes -= cur->size;
+      total_pooled_bytes -= cur->size;
+      ++evictions;
+      cur->next = evicted;
+      evicted = cur;
+    } else {
+      link = &cur->next;
+    }
+  }
+  return evicted;
+}
+
 inline BlockNode* detach_tail_total_locked(PoolState& s, const size_t target_pooled_bytes) noexcept {
   BlockNode* evicted = nullptr;
   auto splice_front = [&](BlockNode* list) {
@@ -324,7 +348,8 @@ inline size_t compute_effective_pool_max_bytes(const smith_opt::SmithOptConfig& 
     if (avail_out) *avail_out = std::numeric_limits<size_t>::max();
     return configured;
   }
-  constexpr size_t max_auto_cap = 16ull * 1024 * 1024 * 1024;
+  constexpr size_t huge_block_thresh = 256ull * 1024 * 1024;
+  constexpr size_t max_auto_cap = 8ull * 1024 * 1024 * 1024;
   constexpr size_t min_free_keep = 4ull * 1024 * 1024 * 1024;
 
   size_t avail = 0;
@@ -357,8 +382,11 @@ inline size_t compute_effective_pool_max_bytes(const smith_opt::SmithOptConfig& 
 
   const size_t total_headroom = (avail <= std::numeric_limits<size_t>::max() - pooled_bytes)
       ? (avail + pooled_bytes) : std::numeric_limits<size_t>::max();
-  const size_t two_probe = (probe_size <= max_auto_cap / 2) ? (2 * probe_size) : max_auto_cap;
-  const size_t working_target = std::max<size_t>(configured, std::max<size_t>(peak_bytes / 2, two_probe));
+  // Cap huge (>= 256 MiB) idle retention to at most one probe block (within max_auto_cap)
+  // so iterative same-size reuse stays fast while multi-GB stale windows cannot pile up.
+  const size_t working_target = (probe_size >= huge_block_thresh)
+      ? std::max<size_t>(configured, std::min<size_t>(max_auto_cap, probe_size))
+      : std::max<size_t>(configured, std::min<size_t>(max_auto_cap, peak_bytes / 2));
   const size_t headroom_cap = total_headroom / 3;
   size_t eff = std::min<size_t>(max_auto_cap, std::min<size_t>(working_target, headroom_cap));
   if (!tight && avail >= min_free_keep && eff < configured)
@@ -404,6 +432,7 @@ inline bool try_allocate(const size_t bytes, void*& base_out, const bool allow_a
   size_t snap_anon_pooled = 0;
   size_t snap_file_pooled = 0;
   size_t snap_peak = 0;
+  detail::BlockNode* mismatched_evicted = nullptr;
   if (pool_on) {
     std::lock_guard<std::mutex> lock(s.mutex);
     detail::BlockNode* node = anon_allowed
@@ -414,11 +443,30 @@ inline bool try_allocate(const size_t bytes, void*& base_out, const bool allow_a
       base_out = node->base;
       return true;
     }
+    // On a huge (>= 256 MiB) pool miss, immediately evict stale huge idle blocks of different
+    // sizes (e.g. 4.186 GB aibj vs 4.352 GB red) before creating a new multi-GB mapping.
+    constexpr size_t huge_block_thresh = 256ull * 1024 * 1024;
+    if (bytes >= huge_block_thresh && s.pooled_bytes >= huge_block_thresh) {
+      auto splice = [&](detail::BlockNode* list) {
+        while (list) {
+          detail::BlockNode* nxt = list->next;
+          list->next = mismatched_evicted;
+          mismatched_evicted = list;
+          list = nxt;
+        }
+      };
+      splice(detail::detach_large_mismatched_locked(
+          s.file_pool_head, s.file_pooled_bytes, s.pooled_bytes, s.pool_evictions, huge_block_thresh, bytes));
+      splice(detail::detach_large_mismatched_locked(
+          s.anon_pool_head, s.anon_pooled_bytes, s.pooled_bytes, s.pool_evictions, huge_block_thresh, bytes));
+    }
     snap_pooled = s.pooled_bytes;
     snap_anon_pooled = s.anon_pooled_bytes;
     snap_file_pooled = s.file_pooled_bytes;
     snap_peak = s.peak_bytes;
   }
+  if (mismatched_evicted)
+    detail::munmap_detached_list(s, mismatched_evicted);
 
   // Decide anonymous 2MB THP vs file-backed O_TMPFILE using the process-wide residency planner.
   bool use_anon = false;

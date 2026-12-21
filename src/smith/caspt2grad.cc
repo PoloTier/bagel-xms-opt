@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <mutex>
@@ -44,10 +45,13 @@
 #include <src/ci/fci/native_csf/native_context.h>
 
 
+#include <src/df/ao_panels.h>
 #include <src/scf/hf/fock.h>
 #include <src/grad/cpcasscf.h>
 #include <src/casopt/context.h>
 #include <src/grad/gradeval.h>
+#include <src/grad/gradeval_density.h>
+#include <src/grad/z_memory.h>
 #include <src/multi/casscf/cassecond.h>
 #include <src/multi/casscf/casnoopt.h>
 #include <src/multi/casscf/qvec.h>
@@ -61,8 +65,13 @@
 #include <src/prop/moprint.h>
 #include <src/util/f77.h>
 #include <src/util/namd/atomic_following_transport.h>
+#include <src/util/parallel/rma_scratch_pool.h>
 #include <src/util/parallel/resources.h>
 #include <src/util/parallel/thread_budget.h>
+#include <src/util/parallel/xms_memory_budget.h>
+#include <src/smith/direct_config.h>
+#include <src/smith/gradient_options.h>
+#include <src/util/parallel/xms_memory_plan.h>
 
 
 using namespace std;
@@ -96,6 +105,11 @@ struct TargetCache {
 
   // Shared Z-CASSCF context across targets (lifetime bound to halfj_)
   std::shared_ptr<CPCASSCFSharedContext> z_ctx;
+
+  // Owner callbacks to release CASPT2Grad::half_/halfj_/halfjj_ between bounded chunks
+  const CASPT2Grad* owner_task = nullptr;
+  std::function<void()> release_owner_halfj;
+  std::function<void()> release_owner_halfjj;
 };
 
 namespace {
@@ -122,6 +136,14 @@ std::shared_ptr<TargetCache> find(const DFHalfDist* halfj_key) {
 }  // namespace bagel
 
 namespace {
+
+// Report rank-local payloads. Reading block metadata must never assemble a
+// distributed tensor, or hold a reference past the last numerical consumer.
+void trace_df(const char* stage, const char* object, const char* action, const ParallelDF* df) {
+  if (!xms_memory::enabled() || !df) return;
+  for (const auto& block : df->block())
+    xms_memory::event(stage, object, action, {block->asize(), block->b1size(), block->b2size()});
+}
 
 shared_ptr<DFHalfDist> apply_J_half_fast_grad(const shared_ptr<const DFHalfDist>& in) {
   if (mpi__->size() == 1 && in && in->block().size() == 1 && in->df() && in->df()->data2()) {
@@ -275,6 +297,75 @@ void add_form_2index_fast_grad(Matrix& out, const shared_ptr<const DFFullDist>& 
   }
   auto tmp = full->form_2index(other, scale);
   out.add_block(1.0, 0, 0, tmp->ndim(), tmp->mdim(), tmp);
+}
+
+// Memory-bounded (<= 64 MiB) slabbed evaluation of the separable effective density:
+//   sepd(Q, j, nu) = sum_{i, mu} halfjj(Q, i, mu) * d0occ(i, j) * d1ao(mu, nu)
+//   qri -= sepd
+//   qq  -= form_aux_2index(halfjj, sepd)
+// Eliminates full q*nocc*nbas `sepd` materialization (12.67 GB on 2TPE aug-cc-pVDZ).
+void apply_separable_sepd_slabbed(const shared_ptr<DFHalfDist>& qri,
+                                  const shared_ptr<Matrix>& qq,
+                                  const shared_ptr<const DFHalfDist>& halfjj,
+                                  const shared_ptr<const Matrix>& d1ao,
+                                  const shared_ptr<const Matrix>& d0occ) {
+  const size_t imax = static_cast<size_t>(numeric_limits<int>::max());
+  if (mpi__->size() == 1 && qri && qq && halfjj && d1ao && d0occ &&
+      qri->block().size() == 1 && halfjj->block().size() == 1) {
+    const auto hblk = halfjj->block(0);
+    auto qblk = qri->block(0);
+    const size_t q = hblk->asize();
+    const size_t nocc = hblk->b1size();
+    const size_t nbas = hblk->b2size();
+    if (q == halfjj->naux() && q == qblk->asize() &&
+        nocc == qblk->b1size() && nbas == qblk->b2size() &&
+        d1ao->ndim() == nbas && d1ao->mdim() == nbas &&
+        d0occ->ndim() == nocc && d0occ->mdim() == nocc &&
+        qq->ndim() == q && qq->mdim() == q &&
+        q <= imax && nbas <= imax && nocc <= imax &&
+        (nocc == 0 || q <= imax / nocc)) {
+      if (q == 0 || nocc == 0 || nbas == 0) return;
+      const size_t m_dim = q * nocc;
+      const size_t slice_bytes = m_dim * sizeof(double);
+      const size_t max_bs_mem = std::max<size_t>(1, (32ULL * 1024ULL * 1024ULL) / std::max<size_t>(1, slice_bytes));
+      const size_t max_bs_lp64 = std::max<size_t>(1, imax / std::max<size_t>(1, nocc));
+      const size_t bs_cap = std::min<size_t>(nbas, std::min<size_t>(max_bs_mem, max_bs_lp64));
+      vector<double> tmp_slab(m_dim * bs_cap);
+      vector<double> sepd_slab(m_dim * bs_cap);
+      const double* h_ptr = hblk->data();
+      double* qri_ptr = qblk->data();
+      const double* d1_ptr = d1ao->data();
+      const double* d0_ptr = d0occ->data();
+      double* qq_ptr = qq->data();
+      for (size_t nu0 = 0; nu0 < nbas; nu0 += bs_cap) {
+        const size_t bs = std::min<size_t>(bs_cap, nbas - nu0);
+        // 1. tmp_slab(Q*nocc, bs) = halfjj(Q*nocc, nbas) * d1ao(nbas, nu0:nu0+bs)
+        dgemm_("N", "N", static_cast<int>(m_dim), static_cast<int>(bs), static_cast<int>(nbas),
+               1.0, h_ptr, static_cast<int>(m_dim),
+               d1_ptr + nu0 * nbas, static_cast<int>(nbas),
+               0.0, tmp_slab.data(), static_cast<int>(m_dim));
+        // 2. sepd_slab(Q, nocc, s) = tmp_slab(Q, nocc, s) * d0occ(nocc, nocc)
+        for (size_t s = 0; s < bs; ++s) {
+          dgemm_("N", "N", static_cast<int>(q), static_cast<int>(nocc), static_cast<int>(nocc),
+                 1.0, tmp_slab.data() + s * m_dim, static_cast<int>(q),
+                 d0_ptr, static_cast<int>(nocc),
+                 0.0, sepd_slab.data() + s * m_dim, static_cast<int>(q));
+        }
+        // 3. qri(:, :, nu0:nu0+bs) -= sepd_slab
+        blas::ax_plus_y_n(-1.0, sepd_slab.data(), m_dim * bs, qri_ptr + nu0 * m_dim);
+        // 4. qq(Q0, Q1) -= sum_{j, nu in slab} halfjj(Q0, j, nu) * sepd_slab(Q1, j, nu)
+        dgemm_("N", "T", static_cast<int>(q), static_cast<int>(q), static_cast<int>(nocc * bs),
+               -1.0, h_ptr + nu0 * m_dim, static_cast<int>(q),
+               sepd_slab.data(), static_cast<int>(q),
+               1.0, qq_ptr, static_cast<int>(q));
+      }
+      return;
+    }
+  }
+  shared_ptr<DFHalfDist> sepd = halfjj->apply_density(d1ao);
+  sepd = sepd->transform_occ(d0occ);
+  qri->ax_plus_y(-1.0, sepd);
+  *qq += *form_aux_2index_fast_grad(halfjj, sepd, -1.0);
 }
 
 #ifdef COMPILE_SMITH
@@ -490,6 +581,14 @@ vector<shared_ptr<DFFullDist>> contract_D1_batch_direct(
     exc.rethrow_if_any();
   }
 
+  // Zero-aibj Fused-Y: scatter pre-contracted (Q, c, v) aibj contribution into fullks[k]
+  for (size_t k = 0; k < K; ++k) {
+    if (const auto* sden1 = dynamic_cast<const SMITH::MSCASPT2::AibjStreamDen1Tensor*>(targets[k].d2.get())) {
+      if (sden1->has_fullks_aibj())
+        sden1->scatter_fullks_aibj(optrs[k], nocc1, 1.0);
+    }
+  }
+
   // Exact factored & parallel one-body part sharing w(a) and full reads across all K targets
   if (nclosed > 0 && asize > 0) {
     auto is_cc = [&](const int i) { return i < nclosed; };
@@ -593,6 +692,7 @@ vector<shared_ptr<DFFullDist>> contract_D1_batch_direct(
 CASPT2Grad::CASPT2Grad(shared_ptr<const PTree> inp, shared_ptr<const Geometry> geom, shared_ptr<const Reference> ref)
   : Method(inp, geom, ref), opt_cfg_(smith_opt::parse_config(inp)) {
 #ifdef COMPILE_SMITH
+  smith_opt::select_direct_queues(opt_cfg_);
   Timer timer;
   smith_opt::ScopedSmithOptGuard opt_guard(opt_cfg_);
 
@@ -665,6 +765,8 @@ void CASPT2Grad::compute() {
   if (smithinput->get<int>("nfrozenvirt",0)>0)
     throw invalid_argument("Analytic XMS-CASPT2 gradients/NACME require nfrozenvirt=0 for CPCASSCF");
   smith_->compute();
+  energyvec_ = smith_->algo()->energyvec();
+  shift_imag_ = smith_->algo()->info()->shift_imag();
 #endif
 }
 
@@ -821,6 +923,8 @@ void CASPT2Grad::compute_gradient(const int istate, const int jstate, shared_ptr
   }
 
   d2_ = smith_->dm2();
+  if (xms_memory::enabled() && d2_ && d2_->allocated())
+    xms_memory::event("density", "D2", "handoff", {d2_->storage_window().localsize()});
 
   if (istate != jstate) {
     auto vd1tmp = make_shared<Matrix>(*smith_->vd1());
@@ -853,6 +957,8 @@ void CASPT2Grad::compute_gradient(const int istate, const int jstate, shared_ptr
 template<>
 vector<double> GradEval<CASPT2Grad>::energyvec() const {
 #ifdef COMPILE_SMITH
+  if (!task_->energyvec().empty())
+    return task_->energyvec();
   return task_->smith()->algo()->energyvec();
 #else
   return vector<double>();
@@ -860,13 +966,22 @@ vector<double> GradEval<CASPT2Grad>::energyvec() const {
 }
 
 
-tuple<shared_ptr<const DFHalfDist>, shared_ptr<const DFHalfDist>, shared_ptr<const DFHalfDist>> CASPT2Grad::half_transforms() {
-  // target-independent (depends only on the reference orbitals), so build once and cache
-  if (!half_) {
+tuple<shared_ptr<const DFHalfDist>, shared_ptr<const DFHalfDist>, shared_ptr<const DFHalfDist>> CASPT2Grad::half_transforms(const bool defer_halfjj) {
+  // target-independent (depends only on the reference orbitals), so build once and cache.
+  // half is only needed to build halfj = J^{-1/2} half; release it immediately rather than
+  // retaining an extra q*o*n tensor through Y, Z, Effective densities, and GradInt.
+  // When defer_halfjj is true, halfjj_ is built lazily via ensure_halfjj() after Y4 frees full_/fullks_.
+  if (!halfj_) {
     const MatView ocoeff = coeff_->slice(0, ref_->nocc());
-    half_ = ref_->geom()->df()->compute_half_transform(ocoeff);
-    auto raw_halfj = apply_J_half_fast_grad(half_);
-    halfjj_ = apply_J_half_fast_grad(raw_halfj);
+    auto local_half = ref_->geom()->df()->compute_half_transform(ocoeff);
+    trace_df("Y", "half", "allocated", local_half.get());
+    auto raw_halfj = apply_J_half_fast_grad(local_half);
+    local_half.reset();
+    trace_df("Y", "halfj", "allocated", raw_halfj.get());
+    if (!defer_halfjj) {
+      halfjj_ = apply_J_half_fast_grad(raw_halfj);
+      trace_df("Y", "halfjj", "allocated", halfjj_.get());
+    }
 
     // Pair a lifetime-bound TargetCache with halfj_ via a custom deleter so all
     // cross-target caches (Yrs transforms, GradInt intermediates, Z-CASSCF shared
@@ -875,6 +990,9 @@ tuple<shared_ptr<const DFHalfDist>, shared_ptr<const DFHalfDist>, shared_ptr<con
     const DFHalfDist* raw_key = raw_halfj.get();
     auto entry = make_shared<caspt2grad_cache::TargetCache>();
     entry->z_ctx = CPCASSCF::create_shared_context();
+    entry->owner_task = this;
+    entry->release_owner_halfj = [this]() { half_.reset(); halfj_.reset(); };
+    entry->release_owner_halfjj = [this]() { halfjj_.reset(); };
     shared_ptr<const DFHalfDist> wrapped(raw_key, [raw_halfj, reg, raw_key](const DFHalfDist*) mutable {
       {
         std::lock_guard<std::mutex> lk(reg->mu);
@@ -887,8 +1005,18 @@ tuple<shared_ptr<const DFHalfDist>, shared_ptr<const DFHalfDist>, shared_ptr<con
       reg->entries[raw_key] = std::move(entry);
     }
     halfj_ = std::move(wrapped);
+  } else if (!defer_halfjj && !halfjj_) {
+    ensure_halfjj();
   }
-  return make_tuple(half_, halfj_, halfjj_);
+  return make_tuple(shared_ptr<const DFHalfDist>(), halfj_, halfjj_);
+}
+
+shared_ptr<const DFHalfDist> CASPT2Grad::ensure_halfjj() {
+  if (!halfjj_ && halfj_) {
+    halfjj_ = apply_J_half_fast_grad(halfj_);
+    trace_df("Y", "halfjj", "allocated", halfjj_.get());
+  }
+  return halfjj_;
 }
 
 
@@ -896,8 +1024,9 @@ vector<CASPT2Grad::YBatchOutput> CASPT2Grad::compute_Y_batch(
     shared_ptr<const DFHalfDist> half,
     shared_ptr<const DFHalfDist> halfj,
     shared_ptr<const DFHalfDist> halfjj,
-    const vector<YBatchInput>& targets,
-    const bool check_parity) {
+    vector<YBatchInput>& targets,
+    const bool check_parity,
+    const bool release_full) {
   const size_t K = targets.size();
   vector<YBatchOutput> outs(K);
   if (K == 0) return outs;
@@ -914,6 +1043,7 @@ vector<CASPT2Grad::YBatchOutput> CASPT2Grad::compute_Y_batch(
   const size_t imax = static_cast<size_t>(numeric_limits<int>::max());
 
   auto run_seq_fallback = [&](vector<YBatchOutput>& dst) {
+    if (!halfjj) halfjj = ensure_halfjj();
     auto saved_d1 = d1_;
     auto saved_d11 = d11_;
     auto saved_d2 = d2_;
@@ -937,6 +1067,9 @@ vector<CASPT2Grad::YBatchOutput> CASPT2Grad::compute_Y_batch(
         }
         if (!dst[k].dfback_d1 && dst[k].fulld1)
           dst[k].dfback_d1 = apply_J_and_back_transform_fast_grad(dst[k].fulld1, coeff_);
+        // The raw AO panel path uses this sequential Y fallback. Once
+        // dfback is available, no consumer needs its fullks precursor.
+        if (dst[k].dfback_d1) dst[k].fulld1.reset();
       }
     } catch (...) {
       d1_ = saved_d1; d11_ = saved_d11; d2_ = saved_d2; d10ms_ = saved_d10; d20ms_ = saved_d20;
@@ -966,18 +1099,29 @@ vector<CASPT2Grad::YBatchOutput> CASPT2Grad::compute_Y_batch(
     }
   }
 
+  const auto* panel_df = geom_->df()
+      ? dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get())
+      : nullptr;
+  const bool ao_df_ok =
+      (panel_df != nullptr) ||
+      (geom_->df() && geom_->df()->block().size() == 1 &&
+       geom_->df()->block(0)->astart() == 0 &&
+       geom_->df()->block(0)->asize() == geom_->df()->naux() &&
+       geom_->df()->block(0)->b1size() == nbas && geom_->df()->block(0)->b2size() == nbas);
+
   const bool fast_ok =
       d2_direct_ok &&
       mpi__->size() == 1 &&
-      geom_->df() && halfj && halfjj && geom_->df()->data2() &&
-      geom_->df()->block().size() == 1 && halfj->block().size() == 1 && halfjj->block().size() == 1 &&
-      geom_->df()->block(0)->astart() == 0 && halfj->block(0)->astart() == 0 && halfjj->block(0)->astart() == 0 &&
-      geom_->df()->block(0)->asize() == geom_->df()->naux() &&
+      ao_df_ok && halfj && geom_->df()->data2() &&
+      halfj->block().size() == 1 &&
+      halfj->block(0)->astart() == 0 &&
       halfj->block(0)->asize() == geom_->df()->naux() &&
-      halfjj->block(0)->asize() == geom_->df()->naux() &&
-      geom_->df()->block(0)->b1size() == nbas && geom_->df()->block(0)->b2size() == nbas &&
       halfj->block(0)->b1size() == static_cast<size_t>(nocc) && halfj->block(0)->b2size() == nbas &&
-      halfjj->block(0)->b1size() == static_cast<size_t>(nocc) && halfjj->block(0)->b2size() == nbas &&
+      (!halfjj || (halfjj->block().size() == 1 &&
+                   halfjj->block(0)->astart() == 0 &&
+                   halfjj->block(0)->asize() == geom_->df()->naux() &&
+                   halfjj->block(0)->b1size() == static_cast<size_t>(nocc) &&
+                   halfjj->block(0)->b2size() == nbas)) &&
       geom_->df()->data2()->ndim() == geom_->df()->naux() &&
       geom_->df()->data2()->mdim() == geom_->df()->naux() &&
       nocc > 0 && nmobasis > 0 && nbas > 0 &&
@@ -1070,6 +1214,8 @@ vector<CASPT2Grad::YBatchOutput> CASPT2Grad::compute_Y_batch(
     tcache->fock_d0sa_mo = fock_d0sa_mo;
     tcache->rdm1_occ = rdm1_occ;
   }
+  trace_df("Y", "full", cache_hit ? "reused" : "live", full.get());
+  trace_df("Y", "fullo", cache_hit ? "reused" : "live", fullo.get());
   if (full->block().size() != 1 || full->block(0)->astart() != 0 || full->block(0)->asize() != full->naux()) {
     run_seq_fallback(outs);
     return outs;
@@ -1111,7 +1257,14 @@ vector<CASPT2Grad::YBatchOutput> CASPT2Grad::compute_Y_batch(
   // Batched Y4 (D1 contraction streaming `full` ONCE + 2index + D0) + Y5 Step 1 (dfback)
   {
     vector<shared_ptr<DFFullDist>> fullks = contract_D1_batch_direct(full, nclosed, nocc, nall, targets);
+    // D2 is never read again after contract_D1_batch_direct; release it immediately
+    // (unless check_parity needs targets[k].d2 for sequential verification) before allocating dfback/halfjj.
+    if (!check_parity) {
+      for (size_t k = 0; k < K; ++k) targets[k].d2.reset();
+      release_d2();
+    }
     for (size_t k = 0; k < K; ++k) {
+      trace_df("Y", "fullks", "live", fullks[k].get());
       add_form_2index_fast_grad(*outs[k].yrs, full, fullks[k], 2.0);
       if (targets[k].nacme) {
         if (nact) {
@@ -1125,17 +1278,32 @@ vector<CASPT2Grad::YBatchOutput> CASPT2Grad::compute_Y_batch(
             : fullo->apply_closed_2RDM();
         add_form_2index_fast_grad(*outs[k].yrs, full, fulld, 2.0);
       }
+    }
+    // On final chunk, `full` has no remaining consumers: drop it BEFORE allocating dfback/halfjj
+    // so peak never holds full + fullks + dfback + halfj + halfjj simultaneously.
+    if (release_full) {
+      trace_df("Y", "full", "last_read", full.get());
+      full.reset();
+      if (tcache) {
+        lock_guard<mutex> lk(tcache->mu);
+        tcache->full.reset();
+      }
+    }
+    for (size_t k = 0; k < K; ++k) {
       outs[k].dfback_d1 = apply_J_and_back_transform_fast_grad(fullks[k], coeff_);
+      trace_df("Y", "fullks", "last_read", fullks[k].get());
       fullks[k].reset(); // free DFFullDist immediately now that dfback_d1 is materialized
     }
   }
   const double t_y4 = prof ? grad_now() : 0.0;
 
+  // Now that full (on final chunk), fullks, and D2 are freed, lazily build halfjj_ if deferred.
+  if (!halfjj) halfjj = ensure_halfjj();
+
   // Fused Y3 (Coulomb + Exchange) + Y5 Step 2: ONE SINGLE stream of df, halfjj, and halfj across all K targets!
   {
     const size_t asize = geom_->df()->naux();
     const size_t nocc_u = static_cast<size_t>(nocc);
-    const double* df_ptr = geom_->df()->block(0)->data();
     const double* hj_ptr = halfj->block(0)->data();
     const double* hjj_ptr = halfjj->block(0)->data();
 
@@ -1147,101 +1315,199 @@ vector<CASPT2Grad::YBatchOutput> CASPT2Grad::compute_Y_batch(
     }
 
     const size_t m_dim = asize * nocc_u;
-    const size_t col_bytes = std::max<size_t>(1, m_dim * K * sizeof(double));
-    size_t max_bs = std::max<size_t>(8, (256ULL * 1024ULL * 1024ULL) / col_bytes);
-    max_bs = std::min<size_t>(max_bs, nbas);
-    vector<double> dmrao_slab(nbas * K * max_bs);
-    vector<double> T_tile(m_dim * K * max_bs);
-
     const size_t mat_elems = nbas * K * nocc_u;
     const size_t cd_elems = asize * K;
-    const size_t per_th_bytes = (2 * mat_elems + cd_elems) * sizeof(double);
-    int nth = std::min<int>(std::max<int>(1, static_cast<int>(resources__->max_num_threads())), static_cast<int>(nbas));
-#ifdef _OPENMP
-    if (omp_in_parallel()) nth = 1;
-#else
-    nth = 1;
-#endif
-    if (nth > 1 && per_th_bytes * static_cast<size_t>(nth) > 256ULL * 1024ULL * 1024ULL) {
-      nth = std::max<int>(1, static_cast<int>((256ULL * 1024ULL * 1024ULL) / std::max<size_t>(1, per_th_bytes)));
-    }
-    vector<double> K_y3_all(static_cast<size_t>(nth) * mat_elems, 0.0);
-    vector<double> Y5_all(static_cast<size_t>(nth) * mat_elems, 0.0);
-    vector<double> cd_all(static_cast<size_t>(nth) * cd_elems, 0.0);
+    vector<double> K_y3_all;
+    vector<double> Y5_all;
+    vector<double> cd_all;
 
-    for (size_t s0 = 0; s0 < nbas; s0 += max_bs) {
-      const size_t bs = std::min<size_t>(max_bs, nbas - s0);
-      for (size_t s = 0; s < bs; ++s) {
-        for (size_t k = 0; k < K; ++k) {
-          std::copy_n(dmraos[k]->element_ptr(0, s0 + s), nbas,
-                      dmrao_slab.data() + (k + K * s) * nbas);
-        }
-      }
-      // Stream halfjj ONCE per slab across all K targets (alpha = -0.5 absorbed here)
-      dgemm_("N", "N", static_cast<int>(m_dim), static_cast<int>(K * bs), static_cast<int>(nbas),
-             -0.5, hjj_ptr, static_cast<int>(m_dim),
-             dmrao_slab.data(), static_cast<int>(nbas),
-             0.0, T_tile.data(), static_cast<int>(m_dim));
+    if (panel_df) {
+      K_y3_all.assign(mat_elems, 0.0);
+      Y5_all.assign(mat_elems, 0.0);
+      cd_all.assign(cd_elems, 0.0);
 
-      const bool do_par = (nth > 1 && bs > 1);
-      ::bagel::thread_budget::ParallelExceptionSlot exc;
-#ifdef _OPENMP
-      #pragma omp parallel num_threads(nth) if (do_par)
-#endif
-      {
-        LocalMKLGuardGrad mkl_guard(do_par);
-#ifdef _OPENMP
-        const int tid = do_par ? omp_get_thread_num() : 0;
-#else
-        const int tid = 0;
-#endif
-        double* K_loc = K_y3_all.data() + static_cast<size_t>(tid) * mat_elems;
-        double* Y5_loc = Y5_all.data() + static_cast<size_t>(tid) * mat_elems;
-        double* cd_loc = cd_all.data() + static_cast<size_t>(tid) * cd_elems;
-        vector<double> dfb_pack;
-        exc.run([&]() {
-          if (K > 1) dfb_pack.resize(m_dim * K);
-        });
-#ifdef _OPENMP
-        #pragma omp for schedule(static)
-#endif
-        for (size_t s = 0; s < bs; ++s) {
-          if (exc.has_exception()) continue;
-          exc.run([&]() {
-            const size_t sigma = s0 + s;
-            const double* df_s = df_ptr + sigma * asize * nbas;
-            const double* d_s = dmrao_slab.data() + s * nbas * K;
-            const double* T_s = T_tile.data() + s * m_dim * K;
-            const double* dfb_s = nullptr;
-            if (K == 1) {
-              dfb_s = dfback_ptrs[0] + sigma * m_dim;
-            } else {
-              for (size_t k = 0; k < K; ++k)
-                std::copy_n(dfback_ptrs[k] + sigma * m_dim, m_dim, dfb_pack.data() + k * m_dim);
-              dfb_s = dfb_pack.data();
+      // 1. Batched Y3 Coulomb density contraction in one upper-triangular panel pass.
+      const size_t nbas2 = nbas * nbas;
+      vector<double> dmrao_packed(nbas2 * K);
+      for (size_t k = 0; k < K; ++k)
+        std::copy_n(dmraos[k]->data(), nbas2, dmrao_packed.data() + k * nbas2);
+      panel_df->density_batch(dmrao_packed.data(), K, cd_all.data());
+      dmrao_packed.clear();
+      dmrao_packed.shrink_to_fit();
+
+      // 2. Fused Y3 Exchange + Y5 via PanelDF::contract_batch.
+      // For small/medium systems (one_t_bytes <= 1 GiB), fuse Y3+Y5 in one pass;
+      // for huge systems (e.g. 2TPE aug-cc-pVDZ where Q*nocc*nbas = 11.8 GiB!),
+      // stream Y5 directly from dfback and occ-chunk Y3 exchange to <= 1 GiB scratch!
+      const size_t one_t_elems = m_dim * nbas;
+      const size_t one_t_bytes = one_t_elems * sizeof(double);
+      constexpr size_t y3_buf_cap = 1024ULL * 1024ULL * 1024ULL;
+      if (one_t_bytes <= y3_buf_cap) {
+        const size_t t_chunk = std::max<size_t>(1, std::min<size_t>(K, (2ULL * y3_buf_cap) / std::max<size_t>(1, one_t_bytes)));
+        vector<double> T_buf(t_chunk * one_t_elems);
+        for (size_t k0 = 0; k0 < K; k0 += t_chunk) {
+          const size_t kc = std::min<size_t>(t_chunk, K - k0);
+          for (size_t dk = 0; dk < kc; ++dk) {
+            dgemm_("N", "N", static_cast<int>(m_dim), static_cast<int>(nbas), static_cast<int>(nbas),
+                   -0.5, hjj_ptr, static_cast<int>(m_dim),
+                   dmraos[k0 + dk]->data(), static_cast<int>(nbas),
+                   0.0, T_buf.data() + dk * one_t_elems, static_cast<int>(m_dim));
+          }
+          vector<const double*> batch_in;
+          vector<double*> batch_out;
+          const bool include_y5 = (k0 == 0);
+          batch_in.reserve(kc + (include_y5 ? K : 0));
+          batch_out.reserve(kc + (include_y5 ? K : 0));
+          for (size_t dk = 0; dk < kc; ++dk) {
+            batch_in.push_back(T_buf.data() + dk * one_t_elems);
+            batch_out.push_back(K_y3_all.data() + (k0 + dk) * nbas * nocc_u);
+          }
+          if (include_y5) {
+            for (size_t k = 0; k < K; ++k) {
+              batch_in.push_back(dfback_ptrs[k]);
+              batch_out.push_back(Y5_all.data() + k * nbas * nocc_u);
             }
-            // Y3 Coulomb: cd_loc(E, k) += df_s(E, mu) * d_s(mu, k)
-            dgemm_("N", "N", static_cast<int>(asize), static_cast<int>(K), static_cast<int>(nbas),
-                   1.0, df_s, static_cast<int>(asize), d_s, static_cast<int>(nbas),
-                   1.0, cd_loc, static_cast<int>(asize));
-            // Y3 Exchange: K_loc(mu, i + k*nocc) += df_s^T * T_s
-            dgemm_("T", "N", static_cast<int>(nbas), static_cast<int>(K * nocc_u), static_cast<int>(asize),
-                   1.0, df_s, static_cast<int>(asize), T_s, static_cast<int>(asize),
-                   1.0, K_loc, static_cast<int>(nbas));
-            // Y5: Y5_loc(mu, i + k*nocc) += df_s^T * dfb_s
-            dgemm_("T", "N", static_cast<int>(nbas), static_cast<int>(K * nocc_u), static_cast<int>(asize),
-                   1.0, df_s, static_cast<int>(asize), dfb_s, static_cast<int>(asize),
-                   1.0, Y5_loc, static_cast<int>(nbas));
-          });
+          }
+          panel_df->contract_batch(batch_in.data(), batch_in.size(), nocc_u,
+                                   1.0, /*same_left=*/false, batch_out.data(), /*zero_out=*/true);
+        }
+      } else {
+        // 2a. Y5 directly from dfback (zero extra 3-index allocation)
+        {
+          vector<const double*> y5_in(K);
+          vector<double*> y5_out(K);
+          for (size_t k = 0; k < K; ++k) {
+            y5_in[k] = dfback_ptrs[k];
+            y5_out[k] = Y5_all.data() + k * nbas * nocc_u;
+          }
+          panel_df->contract_batch(y5_in.data(), K, nocc_u,
+                                   1.0, /*same_left=*/false, y5_out.data(), /*zero_out=*/true);
+        }
+        // 2b. Y3 Exchange occ-chunked so hjj_sub + T_sub <= 1 GiB (writes directly into K_y3_all!)
+        const size_t per_occ_bytes = std::max<size_t>(1, asize * nbas * sizeof(double));
+        const size_t max_ic = std::max<size_t>(1, std::min<size_t>(nocc_u, (512ULL * 1024ULL * 1024ULL) / per_occ_bytes));
+        vector<double> hjj_sub(asize * max_ic * nbas);
+        const size_t k_chunk = std::max<size_t>(1, std::min<size_t>(K, (512ULL * 1024ULL * 1024ULL) / std::max<size_t>(1, max_ic * per_occ_bytes)));
+        vector<double> T_sub(k_chunk * asize * max_ic * nbas);
+        for (size_t i0 = 0; i0 < nocc_u; i0 += max_ic) {
+          const size_t ic = std::min<size_t>(max_ic, nocc_u - i0);
+          const size_t qic = asize * ic;
+          for (size_t nu = 0; nu < nbas; ++nu)
+            std::copy_n(hjj_ptr + asize * (i0 + nocc_u * nu), qic, hjj_sub.data() + qic * nu);
+          for (size_t k0 = 0; k0 < K; k0 += k_chunk) {
+            const size_t kc = std::min<size_t>(k_chunk, K - k0);
+            vector<const double*> y3_in(kc);
+            vector<double*> y3_out(kc);
+            for (size_t dk = 0; dk < kc; ++dk) {
+              double* tdst = T_sub.data() + dk * qic * nbas;
+              dgemm_("N", "N", static_cast<int>(qic), static_cast<int>(nbas), static_cast<int>(nbas),
+                     -0.5, hjj_sub.data(), static_cast<int>(qic),
+                     dmraos[k0 + dk]->data(), static_cast<int>(nbas),
+                     0.0, tdst, static_cast<int>(qic));
+              y3_in[dk] = tdst;
+              y3_out[dk] = K_y3_all.data() + (k0 + dk) * nbas * nocc_u + nbas * i0;
+            }
+            panel_df->contract_batch(y3_in.data(), kc, ic,
+                                     1.0, /*same_left=*/false, y3_out.data(), /*zero_out=*/true);
+          }
         }
       }
-      exc.rethrow_if_any();
-    }
+    } else {
+      const double* df_ptr = geom_->df()->block(0)->data();
+      const size_t col_bytes = std::max<size_t>(1, m_dim * K * sizeof(double));
+      size_t max_bs = std::max<size_t>(8, (256ULL * 1024ULL * 1024ULL) / col_bytes);
+      max_bs = std::min<size_t>(max_bs, nbas);
+      vector<double> dmrao_slab(nbas * K * max_bs);
+      vector<double> T_tile(m_dim * K * max_bs);
 
-    for (int t = 1; t < nth; ++t) {
-      blas::ax_plus_y_n(1.0, K_y3_all.data() + static_cast<size_t>(t) * mat_elems, mat_elems, K_y3_all.data());
-      blas::ax_plus_y_n(1.0, Y5_all.data() + static_cast<size_t>(t) * mat_elems, mat_elems, Y5_all.data());
-      blas::ax_plus_y_n(1.0, cd_all.data() + static_cast<size_t>(t) * cd_elems, cd_elems, cd_all.data());
+      const size_t per_th_bytes = (2 * mat_elems + cd_elems) * sizeof(double);
+      int nth = std::min<int>(std::max<int>(1, static_cast<int>(resources__->max_num_threads())), static_cast<int>(nbas));
+#ifdef _OPENMP
+      if (omp_in_parallel()) nth = 1;
+#else
+      nth = 1;
+#endif
+      if (nth > 1 && per_th_bytes * static_cast<size_t>(nth) > 256ULL * 1024ULL * 1024ULL) {
+        nth = std::max<int>(1, static_cast<int>((256ULL * 1024ULL * 1024ULL) / std::max<size_t>(1, per_th_bytes)));
+      }
+      K_y3_all.assign(static_cast<size_t>(nth) * mat_elems, 0.0);
+      Y5_all.assign(static_cast<size_t>(nth) * mat_elems, 0.0);
+      cd_all.assign(static_cast<size_t>(nth) * cd_elems, 0.0);
+
+      for (size_t s0 = 0; s0 < nbas; s0 += max_bs) {
+        const size_t bs = std::min<size_t>(max_bs, nbas - s0);
+        for (size_t s = 0; s < bs; ++s) {
+          for (size_t k = 0; k < K; ++k) {
+            std::copy_n(dmraos[k]->element_ptr(0, s0 + s), nbas,
+                        dmrao_slab.data() + (k + K * s) * nbas);
+          }
+        }
+        // Stream halfjj ONCE per slab across all K targets (alpha = -0.5 absorbed here)
+        dgemm_("N", "N", static_cast<int>(m_dim), static_cast<int>(K * bs), static_cast<int>(nbas),
+               -0.5, hjj_ptr, static_cast<int>(m_dim),
+               dmrao_slab.data(), static_cast<int>(nbas),
+               0.0, T_tile.data(), static_cast<int>(m_dim));
+
+        const bool do_par = (nth > 1 && bs > 1);
+        ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+        #pragma omp parallel num_threads(nth) if (do_par)
+#endif
+        {
+          LocalMKLGuardGrad mkl_guard(do_par);
+#ifdef _OPENMP
+          const int tid = do_par ? omp_get_thread_num() : 0;
+#else
+          const int tid = 0;
+#endif
+          double* K_loc = K_y3_all.data() + static_cast<size_t>(tid) * mat_elems;
+          double* Y5_loc = Y5_all.data() + static_cast<size_t>(tid) * mat_elems;
+          double* cd_loc = cd_all.data() + static_cast<size_t>(tid) * cd_elems;
+          vector<double> dfb_pack;
+          exc.run([&]() {
+            if (K > 1) dfb_pack.resize(m_dim * K);
+          });
+#ifdef _OPENMP
+          #pragma omp for schedule(static)
+#endif
+          for (size_t s = 0; s < bs; ++s) {
+            if (exc.has_exception()) continue;
+            exc.run([&]() {
+              const size_t sigma = s0 + s;
+              const double* df_s = df_ptr + sigma * asize * nbas;
+              const double* d_s = dmrao_slab.data() + s * nbas * K;
+              const double* T_s = T_tile.data() + s * m_dim * K;
+              const double* dfb_s = nullptr;
+              if (K == 1) {
+                dfb_s = dfback_ptrs[0] + sigma * m_dim;
+              } else {
+                for (size_t k = 0; k < K; ++k)
+                  std::copy_n(dfback_ptrs[k] + sigma * m_dim, m_dim, dfb_pack.data() + k * m_dim);
+                dfb_s = dfb_pack.data();
+              }
+              // Y3 Coulomb: cd_loc(E, k) += df_s(E, mu) * d_s(mu, k)
+              dgemm_("N", "N", static_cast<int>(asize), static_cast<int>(K), static_cast<int>(nbas),
+                     1.0, df_s, static_cast<int>(asize), d_s, static_cast<int>(nbas),
+                     1.0, cd_loc, static_cast<int>(asize));
+              // Y3 Exchange: K_loc(mu, i + k*nocc) += df_s^T * T_s
+              dgemm_("T", "N", static_cast<int>(nbas), static_cast<int>(K * nocc_u), static_cast<int>(asize),
+                     1.0, df_s, static_cast<int>(asize), T_s, static_cast<int>(asize),
+                     1.0, K_loc, static_cast<int>(nbas));
+              // Y5: Y5_loc(mu, i + k*nocc) += df_s^T * dfb_s
+              dgemm_("T", "N", static_cast<int>(nbas), static_cast<int>(K * nocc_u), static_cast<int>(asize),
+                     1.0, df_s, static_cast<int>(asize), dfb_s, static_cast<int>(asize),
+                     1.0, Y5_loc, static_cast<int>(nbas));
+            });
+          }
+        }
+        exc.rethrow_if_any();
+      }
+
+      for (int t = 1; t < nth; ++t) {
+        blas::ax_plus_y_n(1.0, K_y3_all.data() + static_cast<size_t>(t) * mat_elems, mat_elems, K_y3_all.data());
+        blas::ax_plus_y_n(1.0, Y5_all.data() + static_cast<size_t>(t) * mat_elems, mat_elems, Y5_all.data());
+        blas::ax_plus_y_n(1.0, cd_all.data() + static_cast<size_t>(t) * cd_elems, cd_elems, cd_all.data());
+      }
     }
 
     // Complete Y3 Coulomb: cd1 = data2 * cd, J_all = halfj^T * cd1 (reads halfj ONCE for all K targets)
@@ -1329,8 +1595,36 @@ struct PreparedCASPT2GradTarget {
   double egap = 0.0;
   double energy = 0.0;
   GradContractTarget target;
+  vector<GradDensity> densities;
   size_t orig_idx = 0;
 };
+
+// Keep the back-transform below all metric and separable corrections in both
+// the single-target and batched paths. The streamed case hands off corrected
+// factors without creating a DFDist, even for the last target in a group.
+void finish_density(const GradPlan& plan, GradContractTarget& target, vector<GradDensity>& densities,
+                    shared_ptr<DFHalfDist> qri, const shared_ptr<const Matrix>& coeff,
+                    const MatView& ocoeff, const vector<shared_ptr<const VectorB>>& ca,
+                    const vector<shared_ptr<const Matrix>>& da) {
+  if (plan.streamed) {
+    if (ca.size() != 1 || da.size() != 1)
+      throw xms_memory::Refused("streamed GradInt requires one combined separable pair");
+    trace_df("effective", "qri", "handoff", qri.get());
+    densities.push_back({std::move(qri), coeff, ca.front(), da.front()});
+  } else {
+    auto qrs = qri->back_transform(ocoeff);
+    trace_df("effective", "qrs", "allocated", qrs.get());
+    trace_df("effective", "qri", "last_read", qri.get());
+    qrs->add_direct_product(ca, da, 1.0);
+    target.o = std::move(qrs);
+  }
+}
+
+void report_grad_passes(const GradPlan& plan, size_t passes) {
+  if ((plan.options.configured || xms_memory::enabled()) && mpi__->rank() == 0)
+    cerr << "XMS_GRADINT {\"kind\":\"summary\",\"requests\":" << plan.requests
+         << ",\"response_group\":" << plan.group << ",\"passes\":" << passes << "}" << endl;
+}
 
 PreparedCASPT2GradTarget prepare_caspt2_grad_target(
     const shared_ptr<CASPT2Grad>& task,
@@ -1338,7 +1632,8 @@ PreparedCASPT2GradTarget prepare_caspt2_grad_target(
     const shared_ptr<const Reference>& eval_ref,
     vector<double>& dipole_out,
     const string& jobtitle,
-    const shared_ptr<const GradInfo>& gradinfo) {
+    const shared_ptr<const GradInfo>& gradinfo,
+    const GradPlan& plan) {
   PreparedCASPT2GradTarget prep;
   prep.jobtitle = jobtitle;
   prep.gradinfo = gradinfo;
@@ -1423,6 +1718,8 @@ PreparedCASPT2GradTarget prepare_caspt2_grad_target(
   shared_ptr<Matrix> yrs;
   shared_ptr<const DFFullDist> fulld1; // (gamma| ir) D(ir,js)
   tie(yrs, fulld1) = task->compute_Y(half, halfj, halfjj, /*nacme=*/(jobtitle=="nacme"));
+  task->release_d2();
+  ::bagel::rma_scratch::trim_idle(0);
 
   timer.tick_print("Yrs evaluation");
 
@@ -1475,11 +1772,12 @@ PreparedCASPT2GradTarget prepare_caspt2_grad_target(
   }
   Timer ztimer;
   casopt::ScopedConfigGuard casopt_guard(task->idata());
-  auto cp = make_shared<CPCASSCF>(grad, civector, halfj, ref, fci, ncore, task->smith()->algo()->info()->shift_imag(), coeff, halfjj, z_ctx);
+  auto cp = make_shared<CPCASSCF>(grad, civector, halfj, ref, fci, ncore, task->shift_imag(), coeff, halfjj, z_ctx);
   ztimer.tick_print("Z-CASSCF object construction");
   shared_ptr<const Matrix> zmat, xmat, smallz;
   shared_ptr<const Dvec> zvec;
   tie(zmat, zvec, xmat, smallz) = cp->solve(task->thresh(), gradinfo->maxziter(), task->dcheck(), /*xms*/!!task->dcheck());
+  xms_memory::event("Z", "response", "solved");
   ztimer.tick_print("Z-CASSCF solve (nested)");
 
   timer.tick_print("Z-CASSCF solution");
@@ -1608,6 +1906,7 @@ PreparedCASPT2GradTarget prepare_caspt2_grad_target(
   }
 
   // D1 part. Reuse dfback already computed in compute_Y Y5 when available!
+  trace_df("effective", "qri", "live", qri.get());
   {
     shared_ptr<const DFHalfDist> dfback_d1;
     if (tcache) {
@@ -1620,10 +1919,12 @@ PreparedCASPT2GradTarget prepare_caspt2_grad_target(
     if (!dfback_d1)
       dfback_d1 = fulld1->apply_J()->back_transform(coeff);
     qri->ax_plus_y(2.0, dfback_d1);
+    trace_df("effective", "dfback", "last_read", dfback_d1.get());
   }
 
   // contributions from non-separable part
   shared_ptr<Matrix> qq = form_aux_2index_fast_grad(qri, halfjj, 1.0);
+  xms_memory::event("effective", "qq", "allocated", {qq->ndim(), qq->mdim()});
 
   // separable part: see Gyorffy appendix
   // Strictly linear in d1bas, so combine d1 + smallz into a single pass when smallz is present!
@@ -1653,14 +1954,9 @@ PreparedCASPT2GradTarget prepare_caspt2_grad_target(
     ca.push_back(cd0);
     da.push_back(d1ao);
 
-    shared_ptr<DFHalfDist> sepd = halfjj->apply_density(d1ao);
-    sepd = sepd->transform_occ(d0occ);
-
-    qri->ax_plus_y(-1.0, sepd);
+    apply_separable_sepd_slabbed(qri, qq, halfjj, d1ao, d0occ);
     qri->add_direct_product(cd1, d0mo, 1.0);
-
     *qq += (*cd0 ^ *cd1) * 2.0;
-    *qq += *form_aux_2index_fast_grad(halfjj, sepd, -1.0);
     return make_tuple(cd0, d1ao);
   };
 
@@ -1668,16 +1964,13 @@ PreparedCASPT2GradTarget prepare_caspt2_grad_target(
   shared_ptr<const Matrix> d1_combined = smallz ? make_shared<Matrix>(*d1 + *smallz) : d1;
   separable_pair(d0occ, d1_combined);
 
-  // back transform the rest
-  shared_ptr<DFDist> qrs = qri->back_transform(ocoeff);
-  qrs->add_direct_product(ca, da, 1.0);
+  finish_density(plan, prep.target, prep.densities, std::move(qri), coeff, ocoeff, ca, da);
 
   timer.tick_print("Effective densities");
 
   prep.needs_grad = true;
   prep.target.d = std::move(dtotao);
   prep.target.w = std::move(xmatao);
-  prep.target.o = std::move(qrs);
   prep.target.o2 = std::move(qq);
   prep.target.v = std::move(qxmatao);
   return prep;
@@ -1690,12 +1983,37 @@ PreparedCASPT2GradTarget prepare_caspt2_grad_target(
 template<>
 shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared_ptr<const GradInfo> gradinfo) {
 #ifdef COMPILE_SMITH
-  PreparedCASPT2GradTarget prep = prepare_caspt2_grad_target(task_, geom_, ref_, dipole_, jobtitle, gradinfo);
+  if (!task_->do_hyperfine() && gradinfo->cider_eval()) {
+    vector<pair<string, shared_ptr<const GradInfo>>> single_job{{jobtitle, gradinfo}};
+    grad_ = compute_batch(single_job).front();
+    return grad_;
+  }
+  z_memory::ScopedLimits zlimits(task_->idata()->get_child_optional("casscf_opt"));
+  smith_opt::ScopedGradientOptions gradient_options(task_->idata());
+  const GradOptions raw_options(task_->idata()->get_child_optional("grad_opt"));
+  const bool eligible = mpi__->size() == 1 && !geom_->hcoreinfo()->dkh() &&
+                        !geom_->has_finite_nucleus() && !task_->do_hyperfine();
+  GradOptions options = raw_options;
+  if (options.effective_density_storage == "auto" && eligible) {
+    const uint64_t qrs_bytes = xms_memory::sizing::fp64({geom_->naux(), geom_->nbasis(), geom_->nbasis()});
+    if (qrs_bytes > (512ull << 20))
+      options.effective_density_storage = "streamed";
+  }
+  GradPlan plan;
+  if (gradinfo->cider_eval())
+    plan = plan_gradient_group(*geom_, options, task_->ref()->nocc(), 1, 0, eligible);
+  xms_memory::Workspace response(plan.response_bytes);
+  PreparedCASPT2GradTarget prep = prepare_caspt2_grad_target(task_, geom_, ref_, dipole_, jobtitle, gradinfo, plan);
   if (!prep.needs_grad)
     return make_shared<GradFile>(geom_->natom());
+  response.materialized();
 
   Timer gtimer;
-  shared_ptr<GradFile> gradient = contract_gradient(prep.target.d, prep.target.w, prep.target.o, prep.target.o2, prep.target.v);
+  grad_ = contract_gradient_group(*this, geom_, {prep.target}, prep.densities, plan, 0).front();
+  auto gradient = grad_;
+  if (plan.streamed) trace_df("GradInt", "qri", "last_read", prep.densities.front().qri.get());
+  else trace_df("GradInt", "qrs", "last_read", prep.target.o.get());
+  report_grad_passes(plan, 1);
 
   if ((jobtitle == "nacme") && !(gradinfo->nacmtype()->is_noweight()))
     gradient->scale(1.0 / prep.egap);
@@ -1703,6 +2021,7 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
   gtimer.tick_print("Gradient integral contraction");
 
   energy_ = (jobtitle == "force") ? prep.energy : 0.0;
+  ::bagel::rma_scratch::trim_idle(0);
   return gradient;
 #else
   throw logic_error("CASPT2 gradients require SMITH-generated code. Please compile BAGEL with --enable-smith");
@@ -1714,32 +2033,57 @@ shared_ptr<GradFile> GradEval<CASPT2Grad>::compute(const string jobtitle, shared
 template<>
 vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pair<string, shared_ptr<const GradInfo>>>& jobs) {
 #ifdef COMPILE_SMITH
+  z_memory::ScopedLimits zlimits(task_->idata()->get_child_optional("casscf_opt"));
+  smith_opt::ScopedGradientOptions gradient_options(task_->idata());
   vector<shared_ptr<GradFile>> outs(jobs.size());
   if (jobs.empty()) return outs;
 
-  // Hyperfine properties read single-target spin densities directly from task_
-  if (task_->do_hyperfine()) {
+  // Hyperfine properties read single-target spin densities directly from task_.
+  // Spectrum-only requests never enter the derivative contraction.
+  if (task_->do_hyperfine() ||
+      none_of(jobs.begin(), jobs.end(), [](const pair<string,shared_ptr<const GradInfo>>& j) {
+        return j.second->cider_eval();
+      })) {
     for (size_t idx = 0; idx < jobs.size(); ++idx)
       outs[idx] = compute(jobs[idx].first, jobs[idx].second);
     return outs;
   }
 
-  const size_t nbas = geom_->nbasis();
-  const size_t naux = geom_->naux();
-  const size_t qrs_bytes = naux * nbas * nbas * sizeof(double);
+  const GradOptions raw_options(task_->idata()->get_child_optional("grad_opt"));
+  const bool eligible = mpi__->size() == 1 && !geom_->hcoreinfo()->dkh() && !geom_->has_finite_nucleus();
+  GradOptions options = raw_options;
+  if (options.effective_density_storage == "auto" && eligible) {
+    const uint64_t qrs_bytes = xms_memory::sizing::fp64({geom_->naux(), geom_->nbasis(), geom_->nbasis()});
+    const uint64_t group_est = std::min<size_t>(jobs.size(), options.response_group);
+    if (xms_memory::sizing::product({group_est, qrs_bytes}) > (512ull << 20))
+      options.effective_density_storage = "streamed";
+  }
   size_t ci_capture_bytes = 0;
   if (native_csf::requested(task_->idata()) && task_->ref() && task_->ref()->nact() > 0) {
-    const size_t p_act = static_cast<size_t>(task_->ref()->nact()) * static_cast<size_t>(task_->ref()->nact());
-    const size_t triples_act = p_act * (p_act + 1) * (p_act + 2) / 6;
-    ci_capture_bytes = 3ULL * static_cast<size_t>(std::max<int>(1, task_->ref()->nstate())) * triples_act * sizeof(double);
+    const size_t a = task_->ref()->nact();
+    const size_t triples_act = xms_memory::sizing::choose(xms_memory::sizing::sum({a*a,2}),3);
+    ci_capture_bytes = xms_memory::sizing::fp64({3,size_t(std::max<int>(1,task_->ref()->nstate())),triples_act});
   }
-  const size_t per_target_batch_bytes = qrs_bytes + ci_capture_bytes;
-  size_t max_batch_bytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
-  const auto mem_snap = ::bagel::thread_budget::query_memory_snapshot();
-  if (mem_snap.available_bytes > 0)
-    max_batch_bytes = std::min<size_t>(max_batch_bytes, static_cast<size_t>(mem_snap.available_bytes / 4));
-  const size_t max_k = (per_target_batch_bytes > 0)
-      ? std::max<size_t>(1, max_batch_bytes / per_target_batch_bytes) : std::max<size_t>(1, jobs.size());
+  GradPlan plan;
+  bool plan_deferred = false;
+  if (jobs.size() == 1 && options.memory_mib > 64) {
+    // Single-target job: defer plan_gradient_group until after Phase A releases smith_
+    // so dead Phase-A allocations (B_cv / v2_other / T / L) are freed before GradInt planning.
+    plan_deferred = true;
+  } else {
+    try {
+      plan = plan_gradient_group(*geom_, options, task_->ref()->nocc(), jobs.size(), ci_capture_bytes, eligible);
+    } catch (const xms_memory::Refused&) {
+      if (options.memory_mib > 64 && jobs.size() <= options.response_group) {
+        // Retry planning after Phase A releases smith_ on this single final chunk.
+        plan_deferred = true;
+      } else {
+        throw;
+      }
+    }
+  }
+  const size_t max_k = plan_deferred ? jobs.size() : plan.group;
+  size_t passes = 0;
 
   struct LambdaBatchGuard {
     shared_ptr<Smith> smith;
@@ -1773,7 +2117,7 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
     PhaseAState() : orig_idx(0), istate(0), jstate(0), egap(0.0), energy(0.0) {}
   };
 
-  auto run_3phase_chunk = [&](const vector<size_t>& chunk_idxs) {
+  auto run_3phase_chunk = [&](const vector<size_t>& chunk_idxs, const bool is_final_chunk) {
     const size_t K = chunk_idxs.size();
     if (K == 0) return;
 
@@ -1909,6 +2253,8 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
         }
       }
     } // LambdaBatchGuard releases lambda_batch_cache RMA memory BEFORE Phase A2 starts!
+    ::bagel::rma_scratch::trim_idle(0);
+    if (K >= 2) xms_memory::event("lambda", "cache", "cleared");
 
     // ===================== PHASE A2: Batched Fused direct4 + CI_contr + exact affine patch =====================
     if (ci_batch && ci_batch->captured_count() > 0) {
@@ -1997,8 +2343,13 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
           }
           const Matrix op_gd2(*dgd2 * (1.0 / static_cast<double>(nstates)));
           for (int ist = 0; ist < nstates; ++ist) {
-            dgemv_("N", rows, nact * nact, 2.0, shared_ref.first_ptrs[static_cast<size_t>(ist)], rows,
-                   op_gd2.data(), 1, 1.0, delta_source.element_ptr(0, ist), 1);
+            const size_t ist_u = static_cast<size_t>(ist);
+            if (ist_u < shared_ref.first_ptrs.size() && shared_ref.first_ptrs[ist_u]) {
+              dgemv_("N", rows, nact * nact, 2.0, shared_ref.first_ptrs[ist_u], rows,
+                     op_gd2.data(), 1, 1.0, delta_source.element_ptr(0, ist), 1);
+            } else if (shared_ref.add_one_body) {
+              shared_ref.add_one_body(ist, op_gd2.data(), 2.0, delta_source.element_ptr(0, ist));
+            }
           }
         }
 
@@ -2027,12 +2378,17 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
 
           shared_ptr<const Matrix> dgdc = focksub_act(ddc);
           for (int ist = 0; ist < nstates; ++ist) {
+            const size_t ist_u = static_cast<size_t>(ist);
             for (int jst = 0; jst < nstates; ++jst) {
               Matrix op(*fock_act_full * dwmn(jst, ist));
               if (ist == jst)
                 op += *dgdc * (1.0 / static_cast<double>(nstates)) * 0.5;
-              dgemv_("N", rows, nact * nact, 2.0, shared_ref.first_ptrs[static_cast<size_t>(ist)], rows,
-                     op.data(), 1, 1.0, delta_source.element_ptr(0, jst), 1);
+              if (ist_u < shared_ref.first_ptrs.size() && shared_ref.first_ptrs[ist_u]) {
+                dgemv_("N", rows, nact * nact, 2.0, shared_ref.first_ptrs[ist_u], rows,
+                       op.data(), 1, 1.0, delta_source.element_ptr(0, jst), 1);
+              } else if (shared_ref.add_one_body) {
+                shared_ref.add_one_body(ist, op.data(), 2.0, delta_source.element_ptr(0, jst));
+              }
             }
           }
           Matrix delta_rot(delta_source ^ *shared_ref.xmsmat);
@@ -2101,6 +2457,7 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
       }
       a2_patch_timer.tick_print("Phase A2 affine postprocessing patch");
     }
+    if (ci_batch) xms_memory::event("CI", "deferred_batch", "last_read");
     ci_batch.reset();
     check_refs.clear();
 
@@ -2126,6 +2483,17 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
       }
     }
 
+    // On the final chunk, SMITH (v2_, t2all_, t_orthogonal_, dm2_) is never read again;
+    // release it and trim idle RMA mappings before Phase B (Y, Z, Effective densities, GradInt).
+    if (is_final_chunk) {
+      task_->release_smith();
+      ::bagel::rma_scratch::trim_idle(0);
+    }
+    if (plan_deferred) {
+      plan = plan_gradient_group(*geom_, options, task_->ref()->nocc(), K, ci_capture_bytes, eligible);
+      plan_deferred = false;
+    }
+
     // ===================== PHASE B: Batched Yrs + Block-FGMRES Z-CASSCF + Effective Densities =====================
     Timer timer;
     shared_ptr<const Reference> ref = task_->ref();
@@ -2138,8 +2506,18 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
     const int nmobasis = coeff->mdim();
     const MatView ocoeff = coeff->slice(0, nocc);
 
+    const size_t halfj_bytes =
+        static_cast<size_t>(geom_->naux()) * static_cast<size_t>(nocc) *
+        static_cast<size_t>(geom_->nbasis()) * sizeof(double);
+    const bool drop_phase_b_caches =
+        !is_final_chunk &&
+        (halfj_bytes >= 256ULL * 1024ULL * 1024ULL ||
+         (xms_memory::enabled() && xms_memory::ledger() &&
+          halfj_bytes * 4 >= xms_memory::ledger()->available()));
+    const bool release_phase_b = is_final_chunk || drop_phase_b_caches;
+
     shared_ptr<const DFHalfDist> half, halfj, halfjj;
-    tie(half, halfj, halfjj) = task_->half_transforms();
+    tie(half, halfj, halfjj) = task_->half_transforms(/*defer_halfjj=*/true);
     shared_ptr<caspt2grad_cache::TargetCache> tcache = caspt2grad_cache::find(halfj.get());
 
     casopt::ScopedConfigGuard casopt_guard(task_->idata());
@@ -2150,17 +2528,32 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
       y_inputs[k].nacme = (states[k].jobtitle == "nacme");
       y_inputs[k].d1 = states[k].d1;
       y_inputs[k].d11 = states[k].d11;
-      y_inputs[k].d2 = states[k].d2;
+      y_inputs[k].d2 = (z_batch_mode == "check") ? states[k].d2 : std::move(states[k].d2);
       y_inputs[k].d10ms = states[k].d10ms;
       y_inputs[k].d20ms = states[k].d20ms;
     }
     vector<CASPT2Grad::YBatchOutput> y_outs = task_->compute_Y_batch(
-        half, halfj, halfjj, y_inputs, /*check_parity=*/(z_batch_mode == "check"));
+        half, halfj, halfjj, y_inputs, /*check_parity=*/(z_batch_mode == "check"),
+        /*release_full=*/(release_phase_b && z_batch_mode != "check"));
+    if (!halfjj) halfjj = task_->ensure_halfjj();
 
-    // Release SMITH d2_ RMA tensors immediately before Z-CASSCF and qrs assembly
+    // Drop all batch D2 aliases plus task_/smith_ D2 retention now that Y has consumed D2.
     for (size_t k = 0; k < K; ++k) {
+      trace_df("Y", "dfback", "handoff", y_outs[k].dfback_d1.get());
       states[k].d2.reset();
       y_inputs[k].d2.reset();
+    }
+    y_inputs.clear();
+    task_->release_d2();
+    if (release_phase_b && tcache) {
+      lock_guard<mutex> lk(tcache->mu);
+      tcache->full.reset();
+    }
+    ::bagel::rma_scratch::trim_idle(0);
+    if (xms_memory::enabled()) {
+      xms_memory::event("Y", "D2", "drop_batch_aliases");
+      if (const auto d2 = task_->d2())
+        if (d2->allocated()) xms_memory::event("Y", "D2", "retained", {d2->storage_window().localsize()});
     }
     timer.tick_print("Yrs evaluation");
 
@@ -2233,11 +2626,40 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
 
     Timer ztimer;
     auto cp = make_shared<CPCASSCF>(z_targets[0].grad, civector, halfj, ref, fci, ncore,
-                                    task_->smith()->algo()->info()->shift_imag(), coeff, halfjj, z_ctx);
+                                    task_->shift_imag(), coeff, halfjj, z_ctx);
     ztimer.tick_print("Z-CASSCF object construction");
     vector<ZBatchResult> z_results = cp->solve_batch(z_targets, z_batch_mode);
+    xms_memory::event("Z", "response", "solved");
     ztimer.tick_print("Z-CASSCF solve (nested)");
     timer.tick_print("Z-CASSCF solution");
+    cp.reset();
+    z_targets.clear();
+    for (auto& y : y_outs) y.yrs.reset();
+    for (auto& st : states) {
+      st.cider.reset();
+      st.dcheck.reset();
+    }
+    if (release_phase_b) {
+      // halfj, fullo, and z_ctx are never read after Z-CASSCF completes.
+      // Release them before Effective Densities allocates qij/qijd2/qri.
+      std::function<void()> drop_halfj;
+      z_ctx.reset();
+      if (tcache) {
+        lock_guard<mutex> lk(tcache->mu);
+        tcache->full.reset();
+        tcache->fullo.reset();
+        tcache->z_ctx.reset();
+        tcache->last_dfback.reset();
+        tcache->last_fullks_ptr = nullptr;
+        if (tcache->owner_task == task_.get())
+          drop_halfj = tcache->release_owner_halfj;
+      }
+      if (halfj) trace_df("Z", "halfj", "last_read", halfj.get());
+      half.reset();
+      halfj.reset();
+      if (drop_halfj) drop_halfj();
+      ::bagel::rma_scratch::trim_idle(0);
+    }
 
     // Effective densities for each target in the chunk
     shared_ptr<const DFFullDist> qij, qijd2;
@@ -2254,7 +2676,10 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
       }
     }
 
+    xms_memory::Workspace response(xms_memory::sizing::product({K,plan.response_bytes}));
     vector<GradContractTarget> ctargets(K);
+    vector<GradDensity> densities;
+    if (plan.streamed) densities.reserve(K);
     for (size_t k = 0; k < K; ++k) {
       PhaseAState& st = states[k];
       const ZBatchResult& zr = z_results[k];
@@ -2339,8 +2764,10 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
         }
       }
 
+      trace_df("effective", "qri", "live", qri.get());
       if (y_outs[k].dfback_d1) {
         qri->ax_plus_y(2.0, y_outs[k].dfback_d1);
+        trace_df("effective", "dfback", "last_read", y_outs[k].dfback_d1.get());
         y_outs[k].dfback_d1.reset();
       } else if (y_outs[k].fulld1) {
         qri->ax_plus_y(2.0, y_outs[k].fulld1->apply_J()->back_transform(coeff));
@@ -2348,6 +2775,7 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
       }
 
       shared_ptr<Matrix> qq = form_aux_2index_fast_grad(qri, halfjj, 1.0);
+      xms_memory::event("effective", "qq", "allocated", {qq->ndim(), qq->mdim()});
       vector<shared_ptr<const Matrix>> da;
       vector<shared_ptr<const VectorB>> ca;
       {
@@ -2375,31 +2803,56 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
         ca.push_back(cd0);
         da.push_back(d1ao);
 
-        shared_ptr<DFHalfDist> sepd = halfjj->apply_density(d1ao);
-        sepd = sepd->transform_occ(d0occ);
-        qri->ax_plus_y(-1.0, sepd);
+        apply_separable_sepd_slabbed(qri, qq, halfjj, d1ao, d0occ);
         qri->add_direct_product(cd1, d0mo, 1.0);
         *qq += (*cd0 ^ *cd1) * 2.0;
-        *qq += *form_aux_2index_fast_grad(halfjj, sepd, -1.0);
       }
 
-      shared_ptr<DFDist> qrs = qri->back_transform(ocoeff);
-      qrs->add_direct_product(ca, da, 1.0);
+      finish_density(plan, ctargets[k], densities, std::move(qri), coeff, ocoeff, ca, da);
 
       ctargets[k].d = std::move(dtotao);
       ctargets[k].w = std::move(xmatao);
-      ctargets[k].o = std::move(qrs);
       ctargets[k].o2 = std::move(qq);
       ctargets[k].v = std::move(qxmatao);
+      z_results[k] = ZBatchResult{};
+      st.d1.reset();
+      st.d11.reset();
+      st.d0ms.reset();
+      st.d10ms.reset();
+      st.d20ms.reset();
+      st.vd1.reset();
     }
+    response.materialized();
     timer.tick_print("Effective densities");
+    if (release_phase_b) {
+      // halfjj, qij, qijd2, and TargetCache are never read in GradInt.
+      // Release them before Phase C and before any subsequent chunk's Phase A.
+      std::function<void()> drop_halfjj;
+      if (tcache) {
+        lock_guard<mutex> lk(tcache->mu);
+        tcache->qij.reset();
+        tcache->qijd2.reset();
+        if (tcache->owner_task == task_.get())
+          drop_halfjj = tcache->release_owner_halfjj;
+      }
+      if (halfjj) trace_df("effective", "halfjj", "last_read", halfjj.get());
+      qij.reset();
+      qijd2.reset();
+      halfjj.reset();
+      tcache.reset();
+      if (drop_halfjj) drop_halfjj();
+      ::bagel::rma_scratch::trim_idle(0);
+    }
 
     // ===================== PHASE C: Single-Pass Multi-Target GradInt =====================
     Timer gtimer;
     if (K > 1 && mpi__->rank() == 0)
       cout << "    * GradInt multi-target batch: contracting " << K << " targets in single integral pass" << endl;
-    vector<shared_ptr<GradFile>> grads = contract_gradient_batch(ctargets);
+    vector<shared_ptr<GradFile>> grads = contract_gradient_group(*this, geom_, ctargets, densities, plan, chunk_idxs.front());
+    ++passes;
     for (size_t k = 0; k < K; ++k) {
+      if (plan.streamed) trace_df("GradInt", "qri", "last_read", densities[k].qri.get());
+      else trace_df("GradInt", "qrs", "last_read", ctargets[k].o.get());
       const PhaseAState& st = states[k];
       if ((st.jobtitle == "nacme") && !(st.gradinfo->nacmtype()->is_noweight()))
         grads[k]->scale(1.0 / st.egap);
@@ -2416,7 +2869,7 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
     const shared_ptr<const GradInfo>& gradinfo = jobs[idx].second;
     if (!gradinfo->cider_eval()) {
       if (!pending_idxs.empty()) {
-        run_3phase_chunk(pending_idxs);
+        run_3phase_chunk(pending_idxs, /*is_final_chunk=*/false);
         pending_idxs.clear();
       }
       outs[idx] = compute(jobtitle, gradinfo);
@@ -2424,14 +2877,16 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
     }
     pending_idxs.push_back(idx);
     if (pending_idxs.size() >= max_k) {
-      run_3phase_chunk(pending_idxs);
+      run_3phase_chunk(pending_idxs, /*is_final_chunk=*/(idx + 1 == jobs.size()));
       pending_idxs.clear();
     }
   }
   if (!pending_idxs.empty()) {
-    run_3phase_chunk(pending_idxs);
+    run_3phase_chunk(pending_idxs, /*is_final_chunk=*/true);
     pending_idxs.clear();
   }
+  report_grad_passes(plan, passes);
+  ::bagel::rma_scratch::trim_idle(0);
   return outs;
 #else
   throw logic_error("CASPT2 gradients require SMITH-generated code. Please compile BAGEL with --enable-smith");

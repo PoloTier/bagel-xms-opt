@@ -17,11 +17,87 @@ export OMP_STACKSIZE=1G
 export OMP_MAX_ACTIVE_LEVELS=2
 ```
 
+For [example 07](07_cas12_row_efn.json), generate the larger singlet table
+in the run directory. The case uses the native RDM and CI row kernels
+for SA8-CAS(12,12). The explicit Z workspace admits a longer restart.
+The input sets `zthresh=1e-11` for derivative comparisons across restart
+lengths. See the [qualification report](../../docs/xms_opt/STREAMING.md)
+for memory measurements and the limits of the reference comparison.
+
+```bash
+python3 tools/csf_table/generate_bgcsf.py --norb 12 --nelec 12 --out cas12-12.bgcsf
+BAGEL examples/xms_opt/07_cas12_row_efn.json
+```
+
 For Native Singlet CSF examples (`02` and `03`), generate `cas12-10.bgcsf` once before running:
 
 ```bash
 python3 tools/csf_table/generate_bgcsf.py --norb 10 --nelec 12 --out cas12-10.bgcsf
 ```
+
+## Optional memory checks for example 01
+
+The development build accepts one additional top-level field beside `"bagel"`. These
+fragments show alternative values for that field in the Fulvene example.
+
+| Intended run | Field to add |
+|---|---|
+| Automatic resident preflight and trace | `"xms_memory": {}` |
+| Size the molecule and stop before the AO build | `"xms_memory": {"memory_mib": 4096, "dry_run": true}` |
+| Run the resident path if its estimates fit | `"xms_memory": {"memory_mib": 16384}` |
+| Exercise a refusal before allocating AO DF | `"xms_memory": {"memory_mib": 0}` |
+| Stop after a cold AO sample | `"xms_memory": {"ao_storage":"computed","ao_tile":1,"ao_probe":true}` |
+| Form MO integrals in requested blocks | `"xms_memory": {"memory_mib":4096,"direct_df":true,"factor_cache_mib":16}` |
+
+For a dry run, inspect `plan.feasible` in the `XMS_MEMORY` records on stderr.
+The projected panel model includes future kernels. The implementation uses
+the execution plan for the selected storage modes.
+
+For a small disk-backed run, use [example 06](06_streamed_efn_det.json)
+or add this object at the root beside `bagel` in example 01.
+The example uses a fresh working directory on a disk filesystem.
+
+```json
+{
+  "xms_memory": {
+    "memory_mib": 4096,
+    "ao_storage": "file",
+    "ao_tile": 13,
+    "scratch_dir": ".",
+    "scratch_mib": 100,
+    "direct_df": true,
+    "factor_cache_mib": 16
+  }
+}
+```
+
+Merge the following settings into the existing CASPT2 method. Keep the
+original `smith` object, geometry and targets. Use the same CASSCF and
+Z thresholds for the reference comparison.
+
+```json
+{
+  "thresh": 1e-10,
+  "thresh_micro": 1e-7,
+  "zthresh": 1e-11,
+  "smith_opt": {"enabled": true, "lambda_rhs_tile": 1, "fock_factor_reuse": true, "aibj_stream": "auto"},
+  "casscf_opt": {
+    "enabled": true, "z_verify_residual": true,
+    "z_memory_mib": 128, "z_target_tile": 1, "z_block_max_columns": 16
+  },
+  "grad_opt": {
+    "effective_density_storage": "streamed", "target_tile": 1, "aux_tile": 1,
+    "df_tile_memory_mib": 1, "audit_triples": true
+  }
+}
+```
+
+[test_stream.py](../../tools/xms_memory/test_stream.py) creates these inputs
+and checks the release outputs, shell visits, storage and cleanup.
+For a separate lambda factorization experiment, keep resident integrals and
+use `"smith_opt": {"enabled":true, "lambda_batch":"on", "gradient_factorization":"canonical", "lambda_rhs_tile":3, "canonical_target_tile":2}`.
+See the [JSON reference](../../docs/xms_opt/JSON_REFERENCE.md) and
+[qualification results](../../docs/xms_opt/STREAMING.md).
 
 ## Included Examples
 

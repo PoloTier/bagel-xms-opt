@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -44,8 +45,12 @@
 #include <src/smith/indexrange.h>
 #include <src/smith/multitensor.h>
 #include <src/smith/orthogonal.h>
+#include <src/smith/smith_opt_config.h>
 #include <src/smith/tensor.h>
+#include <src/smith/caspt2/aibj_stream.h>
 #include <src/smith/caspt2/denominator_view.h>
+#include <src/smith/caspt2/orthogonal_scratch.h>
+#include <src/util/parallel/xms_memory_budget.h>
 #include <src/util/f77.h>
 #include <src/util/parallel/mpi_interface.h>
 #include <src/util/parallel/rmawindow.h>
@@ -126,6 +131,7 @@ class OrthogonalResidualContext {
   std::vector<double> F_cx_;  // nc x na
   std::vector<double> F_xa_;  // na x nv
   std::vector<double> F_ca_;  // nc x nv
+  bool f_ca_nonzero_ = true;
 
   // Retained-row Y_K (r_K x d_K) and Z_K = Y_K * S_K (r_K x d_K), all col-major!
   std::vector<double> Y_x_, Y_h_, Y_xx_, Y_hh_, Y_xh_, Y_xxh_, Y_xhh_;
@@ -244,6 +250,17 @@ class OrthogonalResidualContext {
     std::vector<double> H01, H10, dxd01, dxd10, that01, that10;
     std::vector<double> aux0, aux1, aux2, aux3, aux4, aux5;
     std::vector<double> s_ca_loc, t_airj_ca_loc;
+
+    void prepare(const ortho_scratch::Plan& p) {
+      // Allocate once at the maximum capacity. A later resize must never
+      // trigger geometric growth or coexist with a previous backing store.
+      std::vector<double>* tile[] = {&t0,&t1,&t2,&t3,&t4,&t5,&t6,&t7};
+      std::vector<double>* aux[] = {&aux0,&aux1,&aux2,&aux3,&aux4};
+      for (size_t i = 0; i < p.tile.size(); ++i) tile[i]->resize(p.tile[i]);
+      for (size_t i = 0; i < p.aux.size(); ++i) aux[i]->resize(p.aux[i]);
+      for (auto* buf : {&H01,&dxd01,&that01}) buf->resize(p.forward);
+      for (auto* buf : {&H10,&dxd10,&that10}) buf->resize(p.reverse);
+    }
   };
 
   static inline void call_dgemm(const char* ta, const char* tb,
@@ -775,34 +792,41 @@ class OrthogonalResidualContext {
     const size_t rh = rdim_[DenominatorView::SEC_AIRJ];
 
     // Part A: +0.25 * F_ca(i0, o1+j1) * m_airs(i2, o3+j3)
-    for (size_t j3 = 0; j3 < n3; ++j3) {
-      const double* m3 = m_airs + nc * (o3 + j3);
-      for (size_t i2 = 0; i2 < nc; ++i2) {
-        const double mv = 0.25 * m3[i2];
-        for (size_t j1 = 0; j1 < n1; ++j1) {
-          const double* f1c = F_ca_.data() + nc * (o1 + j1);
-          double* dst = H_out + nc * (j1 + n1 * (i2 + nc * j3));
+    const bool has_part_a = f_ca_nonzero_ && (rdim_[DenominatorView::SEC_AIRS] > 0) && (m_airs != nullptr);
+    if (has_part_a) {
+      for (size_t j3 = 0; j3 < n3; ++j3) {
+        const double* m3 = m_airs + nc * (o3 + j3);
+        for (size_t i2 = 0; i2 < nc; ++i2) {
+          const double mv = 0.25 * m3[i2];
+          for (size_t j1 = 0; j1 < n1; ++j1) {
+            const double* f1c = F_ca_.data() + nc * (o1 + j1);
+            double* dst = H_out + nc * (j1 + n1 * (i2 + nc * j3));
 #ifdef _OPENMP
-          #pragma omp simd
+            #pragma omp simd
 #endif
-          for (size_t i0 = 0; i0 < nc; ++i0)
-            dst[i0] = mv * f1c[i0];
+            for (size_t i0 = 0; i0 < nc; ++i0)
+              dst[i0] = mv * f1c[i0];
+          }
         }
       }
     }
+    bool h_init = has_part_a;
     // Part B: -0.25 * M_cx_arbi(nc x rx) * dx_arbi_01(rx x n1*nc*n3)
-    if (rx > 0) {
+    if (rx > 0 && dx_arbi_01 != nullptr) {
       call_dgemm("N", "N", nc, n1 * nc * n3, rx,
                  -0.25, M_cx_arbi_.data(), nc, dx_arbi_01, rx,
-                 1.0, H_out, nc);
+                 h_init ? 1.0 : 0.0, H_out, nc);
+      h_init = true;
     }
     // Part C: +0.25 * dx_airj_vb1(rh x nc*n1*nc)^T * M_xa_airj(vb3: n3 x rh)^T
     // i.e. (nc*n1*nc x rh) * (rh x n3) -> (nc*n1*nc x n3) directly into H_out!
-    if (rh > 0) {
+    if (rh > 0 && dx_airj_vb1 != nullptr) {
       call_dgemm("T", "T", nc * n1 * nc, n3, rh,
                  0.25, dx_airj_vb1, rh, M_xa_airj_.data() + o3, nv_,
-                 1.0, H_out, nc * n1 * nc);
+                 h_init ? 1.0 : 0.0, H_out, nc * n1 * nc);
+      h_init = true;
     }
+    if (!h_init) std::fill_n(H_out, nc * n1 * nc * n3, 0.0);
   }
 
  public:
@@ -843,14 +867,24 @@ class OrthogonalResidualContext {
             const IndexRange& virt,
             const double e0loc,
             const double shift2,
-            const double fock_tol = 1.0e-11) {
+            const double fock_tol = 1.0e-10) {
     ready_ = false;
     istate_ = istate;
-    if (mpi__->size() != 1) return false;
-    if (closed.range().empty() || active.range().empty() || virt.range().empty()) return false;
-    if (active.size() == 0 || closed.size() == 0 || virt.size() == 0) return false;
+    if (mpi__->size() != 1) {
+      std::cerr << "ORTH_RESIDUAL init failed (state=" << istate << "): mpi_size=" << mpi__->size() << " != 1\n";
+      return false;
+    }
+    if (closed.range().empty() || active.range().empty() || virt.range().empty() ||
+        active.size() == 0 || closed.size() == 0 || virt.size() == 0) {
+      std::cerr << "ORTH_RESIDUAL init failed (state=" << istate << "): empty orbital range (c="
+                << closed.size() << ", a=" << active.size() << ", v=" << virt.size() << ")\n";
+      return false;
+    }
     // Guard a^6 active overlap construction cost (nact <= 16 -> <= 16.7M doubles = 134 MB transient)
-    if (static_cast<size_t>(active.size()) > 16) return false;
+    if (static_cast<size_t>(active.size()) > 16) {
+      std::cerr << "ORTH_RESIDUAL init failed (state=" << istate << "): nact=" << active.size() << " > 16\n";
+      return false;
+    }
 
     build_axis_info(closed, ax_c_);
     build_axis_info(virt, ax_v_);
@@ -872,26 +906,74 @@ class OrthogonalResidualContext {
       for (size_t j = 0; j < ax_v_.sz[b]; ++j)
         eig_v_[ax_v_.off[b] + j] = eig_all[ax_v_.goff[b] + j];
 
-    // Strict Tier-A diagonality check on closed-closed & virt-virt Fock blocks!
+    // Tier-A diagonality check on closed-closed & virt-virt Fock blocks
+    // (aligned with smith_dag_opt.h::inspect_diag_fock for diffuse basis sets).
     {
       std::vector<double> fcc, fvv;
       unpack_mat2(f1, closed, closed, fcc);
       unpack_mat2(f1, virt, virt, fvv);
-      double max_err = 0.0;
+      bool all_finite = true;
+      double max_diag = 0.0;
+      double max_diag_err = 0.0;
+      double max_off_closed = 0.0;
+      double max_off_virt = 0.0;
+      double frob_sq = 0.0;
       for (size_t j = 0; j < nc_; ++j) {
         for (size_t i = 0; i < nc_; ++i) {
-          const double target = (i == j) ? eig_c_[i] : 0.0;
-          max_err = std::max(max_err, std::abs(fcc[i + nc_ * j] - target));
+          const double val = fcc[i + nc_ * j];
+          if (!std::isfinite(val) || (i == j && !std::isfinite(eig_c_[i]))) {
+            all_finite = false;
+            continue;
+          }
+          if (i == j) {
+            max_diag = std::max(max_diag, std::max(std::abs(val), std::abs(eig_c_[i])));
+            max_diag_err = std::max(max_diag_err, std::abs(val - eig_c_[i]));
+          } else {
+            const double av = std::abs(val);
+            if (av > max_off_closed) max_off_closed = av;
+            frob_sq += val * val;
+          }
         }
       }
       for (size_t j = 0; j < nv_; ++j) {
         for (size_t i = 0; i < nv_; ++i) {
-          const double target = (i == j) ? eig_v_[i] : 0.0;
-          max_err = std::max(max_err, std::abs(fvv[i + nv_ * j] - target));
+          const double val = fvv[i + nv_ * j];
+          if (!std::isfinite(val) || (i == j && !std::isfinite(eig_v_[i]))) {
+            all_finite = false;
+            continue;
+          }
+          if (i == j) {
+            max_diag = std::max(max_diag, std::max(std::abs(val), std::abs(eig_v_[i])));
+            max_diag_err = std::max(max_diag_err, std::abs(val - eig_v_[i]));
+          } else {
+            const double av = std::abs(val);
+            if (av > max_off_virt) max_off_virt = av;
+            frob_sq += val * val;
+          }
         }
       }
-      if (!std::isfinite(max_err) || max_err > fock_tol)
+      const double max_offdiag = std::max(max_off_closed, max_off_virt);
+      const double max_err = std::max(max_diag_err, max_offdiag);
+      const double frob_norm = std::sqrt(frob_sq);
+      const double base_scale = std::max(1.0, max_diag);
+      const double n_orb_scale = std::sqrt(static_cast<double>(std::max<size_t>(1, nc_ + nv_)));
+      double eff_tol = fock_tol * base_scale;
+      double frob_tol = 1.0e-8 * base_scale * n_orb_scale;
+      if (::bagel::smith_opt::active_config().diag_fock_tol > 0.0) {
+        eff_tol = ::bagel::smith_opt::active_config().diag_fock_tol;
+        frob_tol = std::max(eff_tol, eff_tol * n_orb_scale * 100.0);
+      }
+      if (!all_finite || max_err > eff_tol || frob_norm > frob_tol) {
+        std::cerr << "ORTH_RESIDUAL init failed (state=" << istate
+                  << "): closed/virt f1 non-diagonal (finite=" << all_finite
+                  << ", max_err=" << max_err
+                  << " [diag_err=" << max_diag_err
+                  << ", off_closed=" << max_off_closed
+                  << ", off_virt=" << max_off_virt << "]"
+                  << ", frob=" << frob_norm << " [frob_tol=" << frob_tol << "]"
+                  << ", max_diag=" << max_diag << ", tol=" << eff_tol << ")\n";
         return false;
+      }
     }
 
     // Build per-sector tile maps & retained-rank mappings from DenominatorView!
@@ -910,11 +992,18 @@ class OrthogonalResidualContext {
           phi_ret_[iext].push_back(phi_full[mu]);
         }
       }
-      if (ret_rows_[iext].size() != rdim_[iext]) return false;
+      if (ret_rows_[iext].size() != rdim_[iext]) {
+        std::cerr << "ORTH_RESIDUAL init failed (state=" << istate << "): sector " << iext
+                  << " ret_rows=" << ret_rows_[iext].size() << " != rdim=" << rdim_[iext] << "\n";
+        return false;
+      }
 
       // Build unique axis-0 (interm) blocks directly from DenomSectorDesc!
       const DenomSectorDesc& sec = dv.sector(istate, iext);
-      if (sec.empty_dummy) return false;
+      if (sec.empty_dummy) {
+        std::cerr << "ORTH_RESIDUAL init failed (state=" << istate << "): sector " << iext << " is empty_dummy\n";
+        return false;
+      }
       std::vector<std::pair<size_t, size_t>> b0_list;  // (off0, n0)
       for (size_t bi = 0; bi < sec.blocks.size(); ++bi) {
         const size_t o0 = static_cast<size_t>(sec.blocks[bi].off[0]);
@@ -969,11 +1058,15 @@ class OrthogonalResidualContext {
           ok_map = build_sector_tile_map(sec, ax0_goff, &ax_c_.goff, nullptr, nullptr, tmap_[iext]); break;
         default: break;
       }
-      if (!ok_map) return false;
+      if (!ok_map) {
+        std::cerr << "ORTH_RESIDUAL init failed (state=" << istate << "): tile map build failed for sector " << iext << "\n";
+        return false;
+      }
     }
     if (!build_sector_tile_map(dv.sector(istate, DenominatorView::SEC_AIBJ),
                                ax_c_.goff, &ax_v_.goff, &ax_c_.goff, &ax_v_.goff,
                                tmap_[DenominatorView::SEC_AIBJ])) {
+      std::cerr << "ORTH_RESIDUAL init failed (state=" << istate << "): tile map build failed for SEC_AIBJ\n";
       return false;
     }
 
@@ -981,6 +1074,10 @@ class OrthogonalResidualContext {
     unpack_mat2(f1, closed, active, F_cx_);
     unpack_mat2(f1, active, virt, F_xa_);
     unpack_mat2(f1, closed, virt, F_ca_);
+    f_ca_nonzero_ = false;
+    for (double val : F_ca_) {
+      if (std::abs(val) > 1.0e-15) { f_ca_nonzero_ = true; break; }
+    }
 
     std::vector<double> r1, r2, r3;
     unpack_mat2(rdm1_ten, active, active, r1);
@@ -1712,6 +1809,348 @@ class OrthogonalResidualContext {
                                MultiTensor_<double>& corr_out) const {
     eval_schur_rhs_from_bd_impl(x_d_ref, nullptr, corr_out);
   }
+
+  // =========================================================================
+  // Zero-aibj RI-Streamed Helpers & Pass 1 / Pass 2 Entry Points
+  // =========================================================================
+  struct PreparedAibjState {
+    const OrthogonalResidualContext* ctx = nullptr;
+    const double* xarbi_base = nullptr;
+    std::vector<double> m_airs;                  // nc * nv
+    std::vector<std::vector<double>> dx_airj_v;  // [vb1] -> rh * nc * n1 * nc
+    bool valid = false;
+    bool is_zero = false;
+  };
+
+  size_t nc() const noexcept { return nc_; }
+  size_t na() const noexcept { return na_; }
+  size_t nv() const noexcept { return nv_; }
+  double e0loc() const noexcept { return e0loc_; }
+  double shift2() const noexcept { return shift2_; }
+  const double* eig_c() const noexcept { return eig_c_.data(); }
+  const double* eig_v() const noexcept { return eig_v_.data(); }
+  const SectorAxisInfo& ax_c() const noexcept { return ax_c_; }
+  const SectorAxisInfo& ax_v() const noexcept { return ax_v_; }
+  size_t rdim(const int sec) const noexcept { return rdim_[sec]; }
+
+  // Pre-gather 7-sector couplings (m_airs, dx_airj_v) ONCE before Pass 2 / Pass 3 tile sweeps.
+  void prepare_aibj_state(const MultiTensor_<double>* amp7_mt, PreparedAibjState& out) const {
+    if (!ready_) throw std::runtime_error("OrthogonalResidualContext::prepare_aibj_state not initialized");
+    out.ctx = this;
+    out.xarbi_base = nullptr;
+    out.m_airs.assign(nc_ * nv_, 0.0);
+    out.dx_airj_v.clear();
+    out.valid = true;
+    out.is_zero = (amp7_mt == nullptr);
+    if (!amp7_mt) return;
+
+    const auto& t_arbi = amp7_mt->at(DenominatorView::SEC_ARBI);
+    const auto& t_airj = amp7_mt->at(DenominatorView::SEC_AIRJ);
+    const auto& t_airs = amp7_mt->at(DenominatorView::SEC_AIRS);
+    if (!t_arbi && !t_airj && !t_airs) {
+      out.is_zero = true;
+      return;
+    }
+
+    const int nth = ::bagel::thread_budget::worker_threads();
+    const size_t nc = nc_, nv = nv_;
+    const size_t rh = rdim_[DenominatorView::SEC_AIRJ];
+    const size_t rxh = rdim_[DenominatorView::SEC_AIRS];
+
+    out.xarbi_base = t_arbi ? t_arbi->storage_window().local_data() : nullptr;
+
+    if (rxh > 0 && t_airs) {
+      double* xairs_base = const_cast<double*>(t_airs->storage_window().local_data());
+      std::vector<double> dx_airs(rxh * nc * nv, 0.0);
+      for (size_t vb1 = 0; vb1 < ax_v_.nblk; ++vb1) {
+        const size_t n1 = ax_v_.sz[vb1], o1 = ax_v_.off[vb1];
+        for (size_t cb0 = 0; cb0 < ax_c_.nblk; ++cb0) {
+          const size_t n0c = ax_c_.sz[cb0], o0c = ax_c_.off[cb0];
+          std::vector<double> tile(rxh * n0c * n1, 0.0);
+          gather_dx_tile_3d(DenominatorView::SEC_AIRS, cb0, vb1, n0c, n1,
+                            eig_c_.data() + o0c, eig_v_.data() + o1, -1.0, 1.0, e0_,
+                            xairs_base, false, 1.0, tile.data());
+          for (size_t j1 = 0; j1 < n1; ++j1)
+            for (size_t j0c = 0; j0c < n0c; ++j0c)
+              std::copy_n(tile.data() + rxh * (j0c + n0c * j1), rxh,
+                          dx_airs.data() + rxh * ((o0c + j0c) + nc * (o1 + j1)));
+        }
+      }
+      call_dgemm("T", "N", 1, nc * nv, rxh, 1.0, v_airs_aibj_.data(), rxh, dx_airs.data(), rxh,
+                 0.0, out.m_airs.data(), 1);
+    }
+
+    out.dx_airj_v.resize(ax_v_.nblk);
+    if (rh > 0 && t_airj) {
+      double* xairj_base = const_cast<double*>(t_airj->storage_window().local_data());
+#ifdef _OPENMP
+      #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(ax_v_.nblk >= 2 && nth > 1)
+#endif
+      for (size_t vb1 = 0; vb1 < ax_v_.nblk; ++vb1) {
+        out.dx_airj_v[vb1].assign(rh * nc * ax_v_.sz[vb1] * nc, 0.0);
+        gather_dx_airj_vblk(vb1, xairj_base, false, 1.0, out.dx_airj_v[vb1].data());
+      }
+    }
+  }
+
+  // Compute H01(i0, j1, i2, j3) and (when vb1 != vb3) H10(i0, j3, i2, j1) for any (vb1, vb3) pair.
+  void eval_H_vpair(const PreparedAibjState& prep,
+                    const size_t vb1, const size_t vb3,
+                    std::vector<double>& dxarbi01, std::vector<double>& dxarbi10,
+                    std::vector<double>& H01, std::vector<double>& H10) const {
+    const size_t nc = nc_;
+    const size_t n1 = ax_v_.sz[vb1], n3 = ax_v_.sz[vb3];
+    const size_t sz = nc * n1 * nc * n3;
+    H01.resize(sz);
+    if (vb1 != vb3) H10.resize(sz);
+    if (prep.is_zero) {
+      std::fill_n(H01.data(), sz, 0.0);
+      if (vb1 != vb3) std::fill_n(H10.data(), sz, 0.0);
+      return;
+    }
+    const size_t rx = rdim_[DenominatorView::SEC_ARBI];
+    const size_t rh = rdim_[DenominatorView::SEC_AIRJ];
+    double* xarbi_base = const_cast<double*>(prep.xarbi_base);
+    if (rx > 0 && xarbi_base) {
+      dxarbi01.resize(rx * n1 * nc * n3);
+      gather_dx_arbi_vpair(vb1, vb3, xarbi_base, false, 1.0, dxarbi01.data());
+    } else {
+      dxarbi01.assign(rx * n1 * nc * n3, 0.0);
+    }
+    const double* airj1 = (rh > 0 && vb1 < prep.dx_airj_v.size() && !prep.dx_airj_v[vb1].empty())
+        ? prep.dx_airj_v[vb1].data() : nullptr;
+    compute_H_vpair(vb1, vb3, prep.m_airs.data(), dxarbi01.data(), airj1, H01.data());
+    if (vb1 != vb3) {
+      if (rx > 0 && xarbi_base) {
+        dxarbi10.resize(rx * n3 * nc * n1);
+        gather_dx_arbi_vpair(vb3, vb1, xarbi_base, false, 1.0, dxarbi10.data());
+      } else {
+        dxarbi10.assign(rx * n3 * nc * n1, 0.0);
+      }
+      const double* airj3 = (rh > 0 && vb3 < prep.dx_airj_v.size() && !prep.dx_airj_v[vb3].empty())
+          ? prep.dx_airj_v[vb3].data() : nullptr;
+      compute_H_vpair(vb3, vb1, prep.m_airs.data(), dxarbi10.data(), airj3, H10.data());
+    }
+  }
+
+  void prepare_schur_rhs_target(const MultiTensor_<double>* src_mt,
+                                MultiTensor_<double>& out_mt) const {
+    const int nth = ::bagel::thread_budget::worker_threads();
+    if (src_mt != &out_mt) {
+      for (size_t s = 0; s < out_mt.nref(); ++s)
+        out_mt.fac(s) = (src_mt && s < src_mt->nref()) ? src_mt->fac(s) : 0.0;
+      for (int iext = 0; iext < 7; ++iext) {
+        auto d_ten = out_mt.at(iext);
+        if (!d_ten) continue;
+        if (src_mt && src_mt->at(iext)) {
+          auto s_ten = src_mt->at(iext);
+          RMAWindow<double>::visit_local({&s_ten->storage_window()}, {&d_ten->storage_window()},
+              [nth](size_t n, const std::vector<const double*>& in, const std::vector<double*>& outp) {
+                const double* sp = in[0];
+                double* dp = outp[0];
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
+#endif
+                for (size_t j = 0; j < n; ++j) dp[j] = sp[j];
+              });
+        } else {
+          auto& dwin = d_ten->storage_window();
+          RMAWindow<double>::visit_local({&dwin}, {&dwin},
+              [nth](size_t n, const std::vector<const double*>&, const std::vector<double*>& outp) {
+                double* dp = outp[0];
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(n >= 16384 && nth > 1)
+#endif
+                for (size_t j = 0; j < n; ++j) dp[j] = 0.0;
+              });
+        }
+      }
+    }
+    zero_nullspace_mt(out_mt);
+  }
+
+  // Accumulate dxd01 (and dxd10 when vb1 < vb3) into arbi/airj/airs Schur RHS accumulators for one (vb1, vb3) pair.
+  void accum_dxd_vpair_to_schur_rhs(
+      const size_t vb1, const size_t vb3,
+      const double* dxd01, const double* dxd10,
+      double* yarbi_base,
+      std::vector<double>& yr_airj_all,
+      std::vector<double>& s_ca_loc,
+      std::mutex* vb_locks,
+      std::vector<double>& that01, std::vector<double>& that10,
+      std::vector<double>& yrarbi01, std::vector<double>& yrarbi10,
+      std::vector<double>& tmp_airj) const {
+    const size_t nc = nc_, nv = nv_;
+    const size_t n1 = ax_v_.sz[vb1], o1 = ax_v_.off[vb1];
+    const size_t n3 = ax_v_.sz[vb3], o3 = ax_v_.off[vb3];
+    const size_t sz = nc * n1 * nc * n3;
+    const size_t rx = rdim_[DenominatorView::SEC_ARBI];
+    const size_t rh = rdim_[DenominatorView::SEC_AIRJ];
+    const size_t rxh = rdim_[DenominatorView::SEC_AIRS];
+
+    that01.resize(sz);
+    if (vb1 < vb3) {
+      that10.resize(sz);
+      for (size_t j3 = 0; j3 < n3; ++j3)
+        for (size_t i2 = 0; i2 < nc; ++i2)
+          for (size_t j1 = 0; j1 < n1; ++j1) {
+            const double* p0 = dxd01 + nc * (j1 + n1 * (i2 + nc * j3));
+            const double* p1 = dxd10 + nc * (j3 + n3 * (i2 + nc * j1));
+            double* t0 = that01.data() + nc * (j1 + n1 * (i2 + nc * j3));
+            double* t1 = that10.data() + nc * (j3 + n3 * (i2 + nc * j1));
+#ifdef _OPENMP
+            #pragma omp simd
+#endif
+            for (size_t i0 = 0; i0 < nc; ++i0) {
+              t0[i0] = 8.0 * p0[i0] - 4.0 * p1[i0];
+              t1[i0] = 8.0 * p1[i0] - 4.0 * p0[i0];
+            }
+          }
+    } else {
+      for (size_t j3 = 0; j3 < n3; ++j3)
+        for (size_t i2 = 0; i2 < nc; ++i2)
+          for (size_t j1 = 0; j1 < n1; ++j1) {
+            const double* p0 = dxd01 + nc * (j1 + n1 * (i2 + nc * j3));
+            const double* p1 = dxd01 + nc * (j3 + n3 * (i2 + nc * j1));
+            double* t0 = that01.data() + nc * (j1 + n1 * (i2 + nc * j3));
+#ifdef _OPENMP
+            #pragma omp simd
+#endif
+            for (size_t i0 = 0; i0 < nc; ++i0)
+              t0[i0] = 8.0 * p0[i0] - 4.0 * p1[i0];
+          }
+    }
+
+    if (rx > 0 && yarbi_base) {
+      yrarbi01.assign(rx * n1 * nc * n3, 0.0);
+      call_dgemm("T", "N", rx, n1 * nc * n3, nc,
+                 -0.5, M_cx_arbi_.data(), nc, that01.data(), nc,
+                 0.0, yrarbi01.data(), rx);
+      if (vb1 < vb3) {
+        yrarbi10.assign(rx * n3 * nc * n1, 0.0);
+        call_dgemm("T", "N", rx, n3 * nc * n1, nc,
+                   -0.5, M_cx_arbi_.data(), nc, that10.data(), nc,
+                   0.0, yrarbi10.data(), rx);
+        scatter_y_arbi_vpair(vb1, vb3, nullptr, yarbi_base, yrarbi01.data(), yrarbi10.data(), /*add_diag=*/false);
+      } else {
+        scatter_y_arbi_vpair(vb1, vb3, nullptr, yarbi_base, yrarbi01.data(), yrarbi01.data(), /*add_diag=*/false);
+      }
+    }
+    if (rh > 0 && !yr_airj_all.empty()) {
+      tmp_airj.resize(rh * nc * n1 * nc);
+      call_dgemm("T", "T", rh, nc * n1 * nc, n3,
+                 0.5, M_xa_airj_.data() + o3, nv, that01.data(), nc * n1 * nc,
+                 0.0, tmp_airj.data(), rh);
+      {
+        std::lock_guard<std::mutex> lk(vb_locks[vb1]);
+        double* dst_v = yr_airj_all.data() + rh * nc * nc * o1;
+        const size_t tot = rh * nc * n1 * nc;
+        for (size_t k = 0; k < tot; ++k) dst_v[k] += tmp_airj[k];
+      }
+      if (vb1 < vb3) {
+        tmp_airj.resize(rh * nc * n3 * nc);
+        call_dgemm("T", "T", rh, nc * n3 * nc, n1,
+                   0.5, M_xa_airj_.data() + o1, nv, that10.data(), nc * n3 * nc,
+                   0.0, tmp_airj.data(), rh);
+        std::lock_guard<std::mutex> lk(vb_locks[vb3]);
+        double* dst_v = yr_airj_all.data() + rh * nc * nc * o3;
+        const size_t tot = rh * nc * n3 * nc;
+        for (size_t k = 0; k < tot; ++k) dst_v[k] += tmp_airj[k];
+      }
+    }
+    if (rxh > 0 && !s_ca_loc.empty()) {
+      call_dgemm("N", "N", nc * n1, 1, nc * n3,
+                 0.5, that01.data(), nc * n1, F_ca_.data() + nc * o3, nc * n3,
+                 1.0, s_ca_loc.data() + nc * o1, nc * n1);
+      if (vb1 < vb3) {
+        call_dgemm("N", "N", nc * n3, 1, nc * n1,
+                   0.5, that10.data(), nc * n3, F_ca_.data() + nc * o1, nc * n1,
+                   1.0, s_ca_loc.data() + nc * o3, nc * n3);
+      }
+    }
+  }
+
+  void finalize_schur_rhs_airj_airs(const std::vector<double>& yr_airj_all,
+                                    const std::vector<double>& s_ca_all,
+                                    MultiTensor_<double>& out_mt) const {
+    const int nth = ::bagel::thread_budget::worker_threads();
+    const size_t nc = nc_;
+    const size_t rh = rdim_[DenominatorView::SEC_AIRJ];
+    const size_t rxh = rdim_[DenominatorView::SEC_AIRS];
+    if (rh > 0 && out_mt.at(DenominatorView::SEC_AIRJ)) {
+      double* yairj_base = const_cast<double*>(out_mt.at(DenominatorView::SEC_AIRJ)->storage_window().local_data());
+      constexpr double c23 = 2.0 / 3.0;
+      constexpr double c13 = 1.0 / 3.0;
+      const auto& slices = interm_slices_[DenominatorView::SEC_AIRJ];
+      const auto& tm = tmap_[DenominatorView::SEC_AIRJ];
+#ifdef _OPENMP
+      #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(ax_v_.nblk >= 2 && nth > 1)
+#endif
+      for (size_t vb1 = 0; vb1 < ax_v_.nblk; ++vb1) {
+        const size_t n1 = ax_v_.sz[vb1], o1 = ax_v_.off[vb1];
+        const double* src_v = yr_airj_all.data() + rh * nc * nc * o1;
+        for (size_t cb2 = 0; cb2 < ax_c_.nblk; ++cb2) {
+          const size_t n2c = ax_c_.sz[cb2], o2c = ax_c_.off[cb2];
+          for (size_t cb0 = 0; cb0 < ax_c_.nblk; ++cb0) {
+            const size_t n0c = ax_c_.sz[cb0], o0c = ax_c_.off[cb0];
+            for (size_t is = 0; is < slices.size(); ++is) {
+              const IntermBlockSlice& sl = slices[is];
+              if (!sl.has_any_ret) continue;
+              double* yblk = yairj_base + tm.off4(sl.b0, cb0, vb1, cb2);
+              const size_t n0 = sl.n0;
+              for (size_t j2 = 0; j2 < n2c; ++j2) {
+                const size_t ic2 = o2c + j2;
+                for (size_t j1 = 0; j1 < n1; ++j1) {
+                  for (size_t j0c = 0; j0c < n0c; ++j0c) {
+                    const size_t ic0 = o0c + j0c;
+                    double* ycol = yblk + n0 * (j0c + n0c * (j1 + n1 * j2));
+                    const double* p0 = src_v + rh * (ic0 + nc * (j1 + n1 * ic2));
+                    const double* p1 = src_v + rh * (ic2 + nc * (j1 + n1 * ic0));
+                    for (size_t j0 = 0; j0 < n0; ++j0) {
+                      const size_t rr = sl.local_to_ret[j0];
+                      if (rr != kNullIdx) ycol[j0] += c23 * p0[rr] + c13 * p1[rr];
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (rxh > 0 && out_mt.at(DenominatorView::SEC_AIRS)) {
+      double* yairs_base = const_cast<double*>(out_mt.at(DenominatorView::SEC_AIRS)->storage_window().local_data());
+      const auto& slices = interm_slices_[DenominatorView::SEC_AIRS];
+      const auto& tm = tmap_[DenominatorView::SEC_AIRS];
+      for (size_t vb1 = 0; vb1 < ax_v_.nblk; ++vb1) {
+        const size_t n1 = ax_v_.sz[vb1], o1 = ax_v_.off[vb1];
+        for (size_t cb0 = 0; cb0 < ax_c_.nblk; ++cb0) {
+          const size_t n0c = ax_c_.sz[cb0], o0c = ax_c_.off[cb0];
+          for (size_t is = 0; is < slices.size(); ++is) {
+            const IntermBlockSlice& sl = slices[is];
+            if (!sl.has_any_ret) continue;
+            double* yblk = yairs_base + tm.off3(sl.b0, cb0, vb1);
+            const size_t n0 = sl.n0;
+            for (size_t j1 = 0; j1 < n1; ++j1) {
+              for (size_t j0c = 0; j0c < n0c; ++j0c) {
+                const double sv = s_ca_all[(o0c + j0c) + nc * (o1 + j1)];
+                double* ycol = yblk + n0 * (j0c + n0c * j1);
+                for (size_t j0 = 0; j0 < n0; ++j0) {
+                  const size_t rr = sl.local_to_ret[j0];
+                  if (rr != kNullIdx) ycol[j0] += v_airs_aibj_[rr] * sv;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Single-state Pass 1 entry point (delegates to multi-state eval_schur_rhs_from_bcv_batch).
+  inline void eval_schur_rhs_from_bcv(const AibjBcvStore& bcv,
+                                      const MultiTensor_<double>* src_mt,
+                                      MultiTensor_<double>& out_mt) const;
 
   // Exact A1-Schur recovery of amp_aibj = -(bd_scale * b_d + M_{DR} x_7) / M_{DD} directly from orthogonal x_7!
   void recover_aibj(const MultiTensor_<double>& amp7_mt,
@@ -3463,6 +3902,47 @@ class OrthogonalResidualContext {
     const size_t nvpair = v_pairs_.size();
     const double s05 = std::sqrt(0.5);
 
+    // Reserve the whole team before scaling any input or publishing any
+    // output. Keep lazy per-worker ThreadScratch inside the OpenMP region
+    // (avoiding eager serial zero-touch across nth threads on team leaders and
+    // glibc arena retention of <= 17 MB chunks) and preserve mws_ across
+    // Krylov iterations (released via release_workspace() when the solve ends).
+    size_t group1_limit = B;
+    std::unique_ptr<xms_memory::Workspace> charge;
+    if (auto* pool = xms_memory::ledger()) {
+      const size_t cb = ncblk ? *std::max_element(ax_c_.sz.begin(),ax_c_.sz.end()) : 0;
+      const ortho_scratch::Shape shape{nc,na,nv,cb,rx,rh,rxx,rhh,rxh,rxxh,rxhh,
+                                       B,static_cast<size_t>(nth),fuse_fcx_arbs_arbi_};
+      const auto desired = ortho_scratch::plan(shape,ax_v_.sz,B);
+      const auto fresh = xms_memory::fresh_capacity(desired.bytes);
+      auto room = pool->available();
+      if (fresh.known)
+        room = std::min(room,xms_memory::remaining(fresh.bytes,pool->stats().pending));
+      auto p = ortho_scratch::choose(shape,ax_v_.sz,room);
+      while (p.step) {
+        try {
+          charge.reset(new xms_memory::Workspace(p.bytes));
+          break;
+        } catch (const xms_memory::Refused&) {
+          // Another state team can acquire capacity after the snapshot.
+          if (p.step == 1) {
+            room = std::min(room,pool->available());
+            break;
+          }
+          p = ortho_scratch::plan(shape,ax_v_.sz,p.step-1);
+        }
+      }
+      if (!charge)
+        throw xms_memory::Refused("orthogonal residual Group 1 requires smaller orbital tiles or more memory"
+            " (LP64 checked), minimum_bytes=" + std::to_string(p.bytes) +
+            ", allowance=" + std::to_string(room) + ", rhs=" + std::to_string(B) +
+            ", workers=" + std::to_string(nth));
+      group1_limit = p.step;
+      xms_memory::event("orthogonal_residual","multi_rhs","reserved",{p.bytes/8});
+      xms_memory::event("orthogonal_residual","H_dxd_that","reserved",
+                        {3,p.forward+p.reverse},static_cast<size_t>(nth));
+    }
+
     std::vector<double> inv_n(B, 1.0);
     std::vector<uint8_t> do_sc(B, 0);
     std::vector<double*> x_arbs(B), x_arbi(B), x_airj(B), x_risj(B), x_airs(B), x_arst(B), x_rist(B), x_aibj(B, nullptr);
@@ -3591,6 +4071,7 @@ class OrthogonalResidualContext {
     std::unique_ptr<std::mutex[]> cb_locks(new std::mutex[ncblk]);
     ::bagel::thread_budget::ParallelExceptionSlot exc;
 
+    if (charge) charge->materialized();
 #ifdef _OPENMP
     #pragma omp parallel num_threads(nth) proc_bind(close) if(nth > 1)
 #endif
@@ -4131,7 +4612,7 @@ class OrthogonalResidualContext {
           // 2.2 Group 1: aibj <-> {arbi, airj, airs} (B-batched when tile fits <= 2 MiB, else chunked!)
           {
             const size_t sz_d = nc * n1 * nc * n3;
-            const size_t g1_bstep = (sz_d * B * sizeof(double) <= 2ull * 1024 * 1024) ? B : 1;
+            const size_t g1_bstep = ortho_scratch::step(sz_d,B,group1_limit);
             auto& H01 = ts.H01;
             auto& H10 = ts.H10;
             auto& dxd01 = ts.dxd01;
@@ -5427,6 +5908,401 @@ class OrthogonalResidualContext {
     return max_abs;
   }
 };
+
+// ============================================================================
+// Zero-aibj Pass 1 (pre-PT2 Schur RHS) & Pass 2 (post-PT2 metrics + lambda
+// Schur RHS correction): ONE RI stream over B_cv shared across all N states!
+// ============================================================================
+
+namespace detail_aibj_stream {
+
+inline int choose_vpair_threads(const AibjStreamEngine& engine,
+                                const size_t nc, const size_t max_vb_sz,
+                                const size_t num_vpair_bufs,
+                                const size_t max_cap_bytes = 2048ull * 1024ull * 1024ull) {
+  size_t cap_bytes = max_cap_bytes;
+  if (auto* pool = ::bagel::xms_memory::ledger()) {
+    const uint64_t avail = pool->available();
+    if (avail > 0)
+      cap_bytes = std::min<size_t>(cap_bytes, std::max<size_t>(256ull * 1024ull * 1024ull, static_cast<size_t>(avail / 4)));
+  }
+  const size_t one_buf = nc * max_vb_sz * nc * max_vb_sz * sizeof(double);
+  const size_t per_th = std::max<size_t>(1, num_vpair_bufs * one_buf);
+  const int cap_th = std::max<int>(1, static_cast<int>(cap_bytes / per_th));
+  return engine.num_threads(0, cap_th);
+}
+
+}  // namespace detail_aibj_stream
+
+// Multi-state Pass 1: ONE RI stream over B_cv computes 7-sector Schur RHS
+//   out_mts[s] = (src_mts[s] ? *src_mts[s] : 0) + M_{RD}^(s) (-M_{DD}^(s)^{-1} (0.5 * V_aibj))
+// for all active states simultaneously with zero aibj allocation.
+inline void eval_schur_rhs_from_bcv_batch(
+    const AibjBcvStore& bcv,
+    const std::vector<const OrthogonalResidualContext*>& ctxs,
+    const std::vector<const MultiTensor_<double>*>& src_mts,
+    const std::vector<MultiTensor_<double>*>& out_mts) {
+  const size_t nst = ctxs.size();
+  if (nst == 0) return;
+  if (src_mts.size() != nst || out_mts.size() != nst)
+    throw std::invalid_argument("eval_schur_rhs_from_bcv_batch: vector size mismatch");
+
+  std::vector<size_t> active;
+  active.reserve(nst);
+  const OrthogonalResidualContext* ref_ctx = nullptr;
+  for (size_t s = 0; s < nst; ++s) {
+    if (!ctxs[s] || !out_mts[s]) continue;
+    if (!ctxs[s]->ready())
+      throw std::runtime_error("eval_schur_rhs_from_bcv_batch: context not initialized");
+    if (!ref_ctx) ref_ctx = ctxs[s];
+    active.push_back(s);
+  }
+  if (active.empty()) return;
+
+  const size_t nc = ref_ctx->nc();
+  const size_t nv = ref_ctx->nv();
+  const auto& ax_c = ref_ctx->ax_c();
+  const auto& ax_v = ref_ctx->ax_v();
+  if (bcv.nclosed() != nc || bcv.nvirt() != nv ||
+      bcv.nclosed_blocks() != ax_c.nblk || bcv.nvirt_blocks() != ax_v.nblk)
+    throw std::runtime_error("eval_schur_rhs_from_bcv_batch: B_cv tiling does not match OrthogonalResidualContext");
+
+  const size_t na_st = active.size();
+  std::vector<double*> yarbi_bases(na_st, nullptr);
+  std::vector<std::vector<double>> yr_airj_all(na_st);
+  std::vector<std::unique_ptr<std::mutex[]>> vb_locks(na_st);
+  for (size_t k = 0; k < na_st; ++k) {
+    const size_t s = active[k];
+    const auto* ctx = ctxs[s];
+    ctx->prepare_schur_rhs_target(src_mts[s], *out_mts[s]);
+    if (out_mts[s]->at(DenominatorView::SEC_ARBI))
+      yarbi_bases[k] = const_cast<double*>(out_mts[s]->at(DenominatorView::SEC_ARBI)->storage_window().local_data());
+    const size_t rh = ctx->rdim(DenominatorView::SEC_AIRJ);
+    if (rh > 0) {
+      yr_airj_all[k].assign(rh * nc * nv * nc, 0.0);
+      vb_locks[k].reset(new std::mutex[ax_v.nblk]);
+    }
+  }
+
+  AibjStreamEngine engine(bcv);
+  size_t max_vb_sz = 0;
+  for (size_t vb = 0; vb < ax_v.nblk; ++vb) max_vb_sz = std::max(max_vb_sz, ax_v.sz[vb]);
+  const int nth = detail_aibj_stream::choose_vpair_threads(engine, nc, max_vb_sz, /*bufs=*/5);
+
+  // Thread-local s_ca accumulators [tid][k] for deterministic reduction
+  std::vector<std::vector<std::vector<double>>> s_ca_tls(static_cast<size_t>(nth));
+  for (int t = 0; t < nth; ++t) {
+    s_ca_tls[static_cast<size_t>(t)].resize(na_st);
+    for (size_t k = 0; k < na_st; ++k) {
+      if (ctxs[active[k]]->rdim(DenominatorView::SEC_AIRS) > 0)
+        s_ca_tls[static_cast<size_t>(t)][k].assign(nc * nv, 0.0);
+    }
+  }
+
+  // Per-thread reusable scratch buffers (allocated once per thread)
+  struct ThreadScratch {
+    std::vector<double> dxd01, dxd10, that01, that10, yrarbi01, yrarbi10, tmp_airj;
+  };
+  std::vector<ThreadScratch> tls_ws(static_cast<size_t>(nth));
+
+  engine.for_each_vpair([&](int tid, size_t vb1, size_t vb3, AibjStreamEngine::VpairTileContext& tctx) {
+    auto& ws = tls_ws[static_cast<size_t>(tid)];
+    const double* V01 = nullptr;
+    tctx.eval_vpair_direct(V01);
+
+    const size_t n1 = ax_v.sz[vb1], o1 = ax_v.off[vb1];
+    const size_t n3 = ax_v.sz[vb3], o3 = ax_v.off[vb3];
+    const size_t sz = nc * n1 * nc * n3;
+    ws.dxd01.resize(sz);
+    if (vb1 < vb3) ws.dxd10.resize(sz);
+
+    for (size_t k = 0; k < na_st; ++k) {
+      const auto* ctx = ctxs[active[k]];
+      const double* ec = ctx->eig_c();
+      const double* ev1 = ctx->eig_v() + o1;
+      const double* ev3 = ctx->eig_v() + o3;
+      const double e0loc = ctx->e0loc();
+      const double shift2 = ctx->shift2();
+
+      // dxd01 = -(D / (D * (D + e0loc) + shift2)) * (0.5 * V01)
+      for (size_t j3 = 0; j3 < n3; ++j3) {
+        const double e3 = ev3[j3];
+        for (size_t i2 = 0; i2 < nc; ++i2) {
+          const double e32 = e3 - ec[i2];
+          for (size_t j1 = 0; j1 < n1; ++j1) {
+            const double e321 = e32 + ev1[j1];
+            const size_t col = nc * (j1 + n1 * (i2 + nc * j3));
+            const double* vp = V01 + col;
+            double* dp = ws.dxd01.data() + col;
+#ifdef _OPENMP
+            #pragma omp simd
+#endif
+            for (size_t i0 = 0; i0 < nc; ++i0) {
+              const double D = e321 - ec[i0];
+              dp[i0] = -(D / (D * (D + e0loc) + shift2)) * (0.5 * vp[i0]);
+            }
+          }
+        }
+      }
+      // Exact particle-exchange symmetry: dxd10(i0, j3, i2, j1) = dxd01(i2, j1, i0, j3) = dxd01^T!
+      if (vb1 < vb3)
+        blas::transpose(ws.dxd01.data(), static_cast<int>(nc * n1), static_cast<int>(nc * n3), ws.dxd10.data());
+
+      ctx->accum_dxd_vpair_to_schur_rhs(
+          vb1, vb3, ws.dxd01.data(), (vb1 < vb3) ? ws.dxd10.data() : nullptr,
+          yarbi_bases[k], yr_airj_all[k], s_ca_tls[static_cast<size_t>(tid)][k], vb_locks[k].get(),
+          ws.that01, ws.that10, ws.yrarbi01, ws.yrarbi10, ws.tmp_airj);
+    }
+  }, nth);
+
+  // Deterministic reduction of s_ca_tls and final G_airj^{-1} / airs scatter
+  for (size_t k = 0; k < na_st; ++k) {
+    const size_t s = active[k];
+    std::vector<double> s_ca_all;
+    if (ctxs[s]->rdim(DenominatorView::SEC_AIRS) > 0) {
+      s_ca_all.assign(nc * nv, 0.0);
+      for (int t = 0; t < nth; ++t) {
+        const auto& loc = s_ca_tls[static_cast<size_t>(t)][k];
+        for (size_t idx = 0; idx < nc * nv; ++idx) s_ca_all[idx] += loc[idx];
+      }
+    }
+    ctxs[s]->finalize_schur_rhs_airj_airs(yr_airj_all[k], s_ca_all, *out_mts[s]);
+  }
+}
+
+inline void OrthogonalResidualContext::eval_schur_rhs_from_bcv(
+    const AibjBcvStore& bcv,
+    const MultiTensor_<double>* src_mt,
+    MultiTensor_<double>& out_mt) const {
+  std::vector<const OrthogonalResidualContext*> ctxs{this};
+  std::vector<const MultiTensor_<double>*> srcs{src_mt};
+  std::vector<MultiTensor_<double>*> outs{&out_mt};
+  eval_schur_rhs_from_bcv_batch(bcv, ctxs, srcs, outs);
+}
+
+// ============================================================================
+// Zero-aibj Pass 2 (post-PT2, pre-Lambda): ONE RI stream over B_cv computes
+// exact aibj energy, metric norms, and unscaled lambda Schur RHS correction
+// M_{RD} (-M_{DD}^{-1} T_D) for all states simultaneously.
+// ============================================================================
+struct AibjPass2StateOut {
+  double e_hylleraas_aibj = 0.0;  // sum (8*T_red(01) - 4*T_red(10)) * (0.5 * V01)
+  double norm_aibj = 0.0;         // <T_D | D^2 | T_D> (dpow=2, for t1_self_norm_)
+  double cx_aibj = 0.0;           // <T_D | D   | T_D> (dpow=1, for pt2energy_)
+};
+
+inline void eval_aibj_pass2_batch(
+    const AibjBcvStore& bcv,
+    const std::vector<const OrthogonalResidualContext*>& ctxs,
+    const std::vector<const MultiTensor_<double>*>& t_orth7,
+    const std::vector<MultiTensor_<double>*>& lambda_schur_corr_out,
+    std::vector<AibjPass2StateOut>& outs) {
+  const size_t nst = ctxs.size();
+  outs.assign(nst, AibjPass2StateOut{});
+  if (nst == 0) return;
+  if (t_orth7.size() != nst)
+    throw std::invalid_argument("eval_aibj_pass2_batch: t_orth7 size mismatch");
+  if (!lambda_schur_corr_out.empty() && lambda_schur_corr_out.size() != nst)
+    throw std::invalid_argument("eval_aibj_pass2_batch: lambda_schur_corr_out size mismatch");
+
+  std::vector<size_t> active;
+  active.reserve(nst);
+  const OrthogonalResidualContext* ref_ctx = nullptr;
+  for (size_t s = 0; s < nst; ++s) {
+    if (!ctxs[s] || !t_orth7[s]) continue;
+    if (!ctxs[s]->ready())
+      throw std::runtime_error("eval_aibj_pass2_batch: context not initialized");
+    if (!ref_ctx) ref_ctx = ctxs[s];
+    active.push_back(s);
+  }
+  if (active.empty()) return;
+
+  const size_t nc = ref_ctx->nc();
+  const size_t nv = ref_ctx->nv();
+  const auto& ax_c = ref_ctx->ax_c();
+  const auto& ax_v = ref_ctx->ax_v();
+  if (bcv.nclosed() != nc || bcv.nvirt() != nv ||
+      bcv.nclosed_blocks() != ax_c.nblk || bcv.nvirt_blocks() != ax_v.nblk)
+    throw std::runtime_error("eval_aibj_pass2_batch: B_cv tiling does not match OrthogonalResidualContext");
+
+  const size_t na_st = active.size();
+  std::vector<OrthogonalResidualContext::PreparedAibjState> preps(na_st);
+  std::vector<bool> need_corr(na_st, false);
+  std::vector<double*> yarbi_bases(na_st, nullptr);
+  std::vector<std::vector<double>> yr_airj_all(na_st);
+  std::vector<std::unique_ptr<std::mutex[]>> vb_locks(na_st);
+
+  for (size_t k = 0; k < na_st; ++k) {
+    const size_t s = active[k];
+    const auto* ctx = ctxs[s];
+    ctx->prepare_aibj_state(t_orth7[s], preps[k]);
+    MultiTensor_<double>* corr_mt =
+        (s < lambda_schur_corr_out.size()) ? lambda_schur_corr_out[s] : nullptr;
+    if (corr_mt) {
+      need_corr[k] = true;
+      ctx->prepare_schur_rhs_target(nullptr, *corr_mt);
+      if (corr_mt->at(DenominatorView::SEC_ARBI))
+        yarbi_bases[k] = const_cast<double*>(corr_mt->at(DenominatorView::SEC_ARBI)->storage_window().local_data());
+      const size_t rh = ctx->rdim(DenominatorView::SEC_AIRJ);
+      if (rh > 0) {
+        yr_airj_all[k].assign(rh * nc * nv * nc, 0.0);
+        vb_locks[k].reset(new std::mutex[ax_v.nblk]);
+      }
+    }
+  }
+
+  AibjStreamEngine engine(bcv);
+  size_t max_vb_sz = 0;
+  for (size_t vb = 0; vb < ax_v.nblk; ++vb) max_vb_sz = std::max(max_vb_sz, ax_v.sz[vb]);
+  const int nth = detail_aibj_stream::choose_vpair_threads(engine, nc, max_vb_sz, /*bufs=*/8);
+
+  std::vector<std::vector<AibjPass2StateOut>> scalar_tls(
+      static_cast<size_t>(nth), std::vector<AibjPass2StateOut>(na_st));
+  std::vector<std::vector<std::vector<double>>> s_ca_tls(static_cast<size_t>(nth));
+  for (int t = 0; t < nth; ++t) {
+    s_ca_tls[static_cast<size_t>(t)].resize(na_st);
+    for (size_t k = 0; k < na_st; ++k) {
+      if (need_corr[k] && ctxs[active[k]]->rdim(DenominatorView::SEC_AIRS) > 0)
+        s_ca_tls[static_cast<size_t>(t)][k].assign(nc * nv, 0.0);
+    }
+  }
+
+  struct ThreadScratch {
+    std::vector<double> dxarbi01, dxarbi10, H01, H10;
+    std::vector<double> to01, tr01, dxd01, dxd10;
+    std::vector<double> that01, that10, yrarbi01, yrarbi10, tmp_airj;
+  };
+  std::vector<ThreadScratch> tls_ws(static_cast<size_t>(nth));
+
+  engine.for_each_vpair([&](int tid, size_t vb1, size_t vb3, AibjStreamEngine::VpairTileContext& tctx) {
+    auto& ws = tls_ws[static_cast<size_t>(tid)];
+    const double* V01 = nullptr;
+    tctx.eval_vpair_direct(V01);
+
+    const size_t n1 = ax_v.sz[vb1], o1 = ax_v.off[vb1];
+    const size_t n3 = ax_v.sz[vb3], o3 = ax_v.off[vb3];
+    const size_t sz = nc * n1 * nc * n3;
+    const double sym_w = (vb1 < vb3) ? 2.0 : 1.0;
+    ws.to01.resize(sz);
+    ws.tr01.resize(sz);
+
+    for (size_t k = 0; k < na_st; ++k) {
+      const auto* ctx = ctxs[active[k]];
+      const double* ec = ctx->eig_c();
+      const double* ev1 = ctx->eig_v() + o1;
+      const double* ev3 = ctx->eig_v() + o3;
+      const double e0loc = ctx->e0loc();
+      const double shift2 = ctx->shift2();
+      const bool do_corr = need_corr[k];
+      if (do_corr) {
+        ws.dxd01.resize(sz);
+        if (vb1 < vb3) ws.dxd10.resize(sz);
+      }
+
+      ctx->eval_H_vpair(preps[k], vb1, vb3, ws.dxarbi01, ws.dxarbi10, ws.H01, ws.H10);
+
+      // Recover T_orth and T_red = D * T_orth ONCE on (vb1, vb3)
+      const double* h1_base = (vb1 < vb3) ? ws.H10.data() : ws.H01.data();
+      const size_t h1_stride = nc * n3;
+      for (size_t j3 = 0; j3 < n3; ++j3) {
+        const double e3 = ev3[j3];
+        for (size_t i2 = 0; i2 < nc; ++i2) {
+          const double e32 = e3 - ec[i2];
+          for (size_t j1 = 0; j1 < n1; ++j1) {
+            const double e321 = e32 + ev1[j1];
+            const size_t col = nc * (j1 + n1 * (i2 + nc * j3));
+            const double* vp = V01 + col;
+            const double* h0p = ws.H01.data() + col;
+            const size_t h1_off = i2 + nc * (j3 + n3 * (nc * j1));
+            double* top = ws.to01.data() + col;
+            double* trp = ws.tr01.data() + col;
+            double* dp = do_corr ? (ws.dxd01.data() + col) : nullptr;
+            for (size_t i0 = 0; i0 < nc; ++i0) {
+              const double D = e321 - ec[i0];
+              const double inv_dd = 1.0 / (D * (D + e0loc) + shift2);
+              const double u = h0p[i0] + h1_base[h1_off + i0 * h1_stride];
+              const double to = -(0.5 * vp[i0] + u) * inv_dd;
+              const double tr = D * to;
+              top[i0] = to;
+              trp[i0] = tr;
+              if (dp) dp[i0] = -tr * inv_dd;
+            }
+          }
+        }
+      }
+
+      // Exact particle-exchange symmetry: T(i0, j3, i2, j1) = T(i2, j1, i0, j3),
+      // so (vb1, vb3) + (vb3, vb1) scalar contractions = sym_w * (vb1, vb3) with ZERO V10/to10/tr10!
+      double e_loc = 0.0, norm_loc = 0.0, cx_loc = 0.0;
+      const size_t ex_step = nc * n1;
+      for (size_t j3 = 0; j3 < n3; ++j3) {
+        for (size_t i2 = 0; i2 < nc; ++i2) {
+          for (size_t j1 = 0; j1 < n1; ++j1) {
+            const size_t c01 = nc * (j1 + n1 * (i2 + nc * j3));
+            const size_t ex_base = i2 + nc * (j1 + n1 * (nc * j3));
+            const double* v0 = V01 + c01;
+            const double* o0 = ws.to01.data() + c01;
+            const double* r0 = ws.tr01.data() + c01;
+            for (size_t i0 = 0; i0 < nc; ++i0) {
+              const double r1 = ws.tr01[ex_base + i0 * ex_step];
+              const double tc01 = 8.0 * r0[i0] - 4.0 * r1;
+              e_loc += tc01 * (0.5 * v0[i0]);
+              cx_loc += tc01 * o0[i0];
+              norm_loc += tc01 * r0[i0];
+            }
+          }
+        }
+      }
+
+      auto& sc = scalar_tls[static_cast<size_t>(tid)][k];
+      sc.e_hylleraas_aibj += sym_w * e_loc;
+      sc.norm_aibj += sym_w * norm_loc;
+      sc.cx_aibj += sym_w * cx_loc;
+
+      if (do_corr) {
+        if (vb1 < vb3)
+          blas::transpose(ws.dxd01.data(), static_cast<int>(nc * n1), static_cast<int>(nc * n3), ws.dxd10.data());
+        ctx->accum_dxd_vpair_to_schur_rhs(
+            vb1, vb3, ws.dxd01.data(), (vb1 < vb3) ? ws.dxd10.data() : nullptr,
+            yarbi_bases[k], yr_airj_all[k], s_ca_tls[static_cast<size_t>(tid)][k], vb_locks[k].get(),
+            ws.that01, ws.that10, ws.yrarbi01, ws.yrarbi10, ws.tmp_airj);
+      }
+    }
+  }, nth);
+
+  for (size_t k = 0; k < na_st; ++k) {
+    const size_t s = active[k];
+    for (int t = 0; t < nth; ++t) {
+      outs[s].e_hylleraas_aibj += scalar_tls[static_cast<size_t>(t)][k].e_hylleraas_aibj;
+      outs[s].norm_aibj += scalar_tls[static_cast<size_t>(t)][k].norm_aibj;
+      outs[s].cx_aibj += scalar_tls[static_cast<size_t>(t)][k].cx_aibj;
+    }
+    if (need_corr[k]) {
+      std::vector<double> s_ca_all;
+      if (ctxs[s]->rdim(DenominatorView::SEC_AIRS) > 0) {
+        s_ca_all.assign(nc * nv, 0.0);
+        for (int t = 0; t < nth; ++t) {
+          const auto& loc = s_ca_tls[static_cast<size_t>(t)][k];
+          for (size_t idx = 0; idx < nc * nv; ++idx) s_ca_all[idx] += loc[idx];
+        }
+      }
+      ctxs[s]->finalize_schur_rhs_airj_airs(yr_airj_all[k], s_ca_all, *lambda_schur_corr_out[s]);
+    }
+  }
+}
+
+inline AibjPass2StateOut eval_aibj_pass2(
+    const AibjBcvStore& bcv,
+    const OrthogonalResidualContext& ctx,
+    const MultiTensor_<double>& t_orth7,
+    MultiTensor_<double>* lambda_schur_corr_out = nullptr) {
+  std::vector<const OrthogonalResidualContext*> ctxs{&ctx};
+  std::vector<const MultiTensor_<double>*> ts{&t_orth7};
+  std::vector<MultiTensor_<double>*> corrs{lambda_schur_corr_out};
+  std::vector<AibjPass2StateOut> outs;
+  eval_aibj_pass2_batch(bcv, ctxs, ts, corrs, outs);
+  return outs.empty() ? AibjPass2StateOut{} : outs[0];
+}
 
 }  // namespace CASPT2
 }  // namespace SMITH

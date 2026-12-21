@@ -26,11 +26,98 @@
 #ifndef __SRC_SMITH_MSCASPT2_H
 #define __SRC_SMITH_MSCASPT2_H
 
+#include <functional>
+#include <unordered_set>
+#include <vector>
 #include <src/smith/caspt2/CASPT2.h>
 
 namespace bagel {
 namespace SMITH {
 namespace MSCASPT2{
+
+// Compact 7-sector Den1 tensor for Zero-aibj mode: omits (c, v, c, v) blocks
+// from the 4-index RMA window while carrying the pre-contracted (Q, c, v)
+// Fused-Y contribution fullks_aibj (already scaled by 0.5) directly to CASPT2Grad.
+class AibjStreamDen1Tensor final : public Tensor_<double> {
+  size_t q_ = 0;
+  size_t nc_ = 0;
+  bool closed_contiguous_ = false;
+  std::vector<Index> closed_blocks_;
+  std::vector<Index> virt_blocks_;
+  std::vector<size_t> closed_local_off_;
+  std::vector<size_t> vblock_offsets_;
+  std::shared_ptr<std::vector<double>> fullks_aibj_;
+ public:
+  AibjStreamDen1Tensor(const std::vector<IndexRange>& blocks,
+                       const std::unordered_set<size_t>& sparse_non_aibj)
+      : Tensor_<double>(blocks, /*kramers=*/false, sparse_non_aibj, /*alloc=*/true) {}
+
+  void set_fullks_aibj(const size_t q,
+                       std::vector<Index> closed_blocks,
+                       std::vector<Index> virt_blocks,
+                       std::vector<size_t> vblock_offsets,
+                       std::shared_ptr<std::vector<double>> data) {
+    q_ = q;
+    closed_blocks_ = std::move(closed_blocks);
+    virt_blocks_ = std::move(virt_blocks);
+    vblock_offsets_ = std::move(vblock_offsets);
+    fullks_aibj_ = std::move(data);
+    closed_local_off_.resize(closed_blocks_.size());
+    nc_ = 0;
+    closed_contiguous_ = !closed_blocks_.empty();
+    for (size_t cb = 0; cb < closed_blocks_.size(); ++cb) {
+      closed_local_off_[cb] = nc_;
+      if (cb > 0 && closed_blocks_[cb].offset() != closed_blocks_[cb - 1].offset() + closed_blocks_[cb - 1].size())
+        closed_contiguous_ = false;
+      nc_ += closed_blocks_[cb].size();
+    }
+  }
+
+  bool has_fullks_aibj() const noexcept {
+    return fullks_aibj_ && !fullks_aibj_->empty() && q_ > 0 && nc_ > 0;
+  }
+
+  // Packed per-vb layout: ptr[P + q * (ic + nc * jv)] at vblock_offsets_[vb].
+  void scatter_fullks_aibj(double* fullks_base, const size_t fullks_nocc1,
+                           const double scale = 1.0) const noexcept {
+    if (!has_fullks_aibj() || !fullks_base) return;
+    const size_t ncb = closed_blocks_.size();
+    const size_t nvb = virt_blocks_.size();
+    const size_t qnc = q_ * nc_;
+    const double* base = fullks_aibj_->data();
+    for (size_t vb = 0; vb < nvb; ++vb) {
+      const size_t nv_b = virt_blocks_[vb].size();
+      const size_t v_mo = virt_blocks_[vb].offset();
+      const double* vblk = base + vblock_offsets_[vb];
+      if (closed_contiguous_) {
+        const size_t c_mo0 = closed_blocks_[0].offset();
+        for (size_t jv = 0; jv < nv_b; ++jv) {
+          double* dst = fullks_base + q_ * (c_mo0 + fullks_nocc1 * (v_mo + jv));
+          const double* src = vblk + qnc * jv;
+          if (scale == 1.0) {
+            for (size_t idx = 0; idx < qnc; ++idx) dst[idx] += src[idx];
+          } else {
+            for (size_t idx = 0; idx < qnc; ++idx) dst[idx] += scale * src[idx];
+          }
+        }
+      } else {
+        for (size_t jv = 0; jv < nv_b; ++jv) {
+          const double* src_v = vblk + qnc * jv;
+          for (size_t cb = 0; cb < ncb; ++cb) {
+            const size_t qncb = q_ * closed_blocks_[cb].size();
+            double* dst = fullks_base + q_ * (closed_blocks_[cb].offset() + fullks_nocc1 * (v_mo + jv));
+            const double* src = src_v + q_ * closed_local_off_[cb];
+            if (scale == 1.0) {
+              for (size_t idx = 0; idx < qncb; ++idx) dst[idx] += src[idx];
+            } else {
+              for (size_t idx = 0; idx < qncb; ++idx) dst[idx] += scale * src[idx];
+            }
+          }
+        }
+      }
+    }
+  }
+};
 
 class MSCASPT2 {
   protected:
@@ -114,7 +201,10 @@ class MSCASPT2 {
     // in orthogonal basis
     std::shared_ptr<Orthogonal_Basis> l_orthogonal_;
     std::shared_ptr<Orthogonal_Basis> t_orthogonal_;
+    std::shared_ptr<const Denom<double>> denom_;
+    std::vector<double> eig_;
     std::vector<double> nimag_;
+    std::vector<double> tl_norm_aibj_;
 
     std::shared_ptr<VecRDM<1>> etensor1_;
     std::shared_ptr<VecRDM<2>> etensor2_;
@@ -201,6 +291,7 @@ class MSCASPT2 {
     std::shared_ptr<Dvec> ci_deriv() const { return ci_deriv_; }
     std::shared_ptr<const Matrix> dcheck() const { return dcheck_; }
     std::vector<double> nimag() const { return nimag_; }
+    const std::vector<double>& tl_norm_aibj() const { return tl_norm_aibj_; }
 };
 
 // Multi-target batched Fused direct4 + CI derivative contraction (Issue #2).
@@ -226,6 +317,7 @@ struct FusedBatchSharedRef {
   std::shared_ptr<const void> rdm_cache_keepalive;
   std::vector<const double*> c_ptrs;
   std::vector<const double*> first_ptrs;
+  std::function<void(int, const double*, double, double*)> add_one_body;
 };
 
 struct DeferredFusedBatchImpl;

@@ -43,7 +43,11 @@
 #include <src/grad/cpcasscf.h>
 #include <src/scf/hf/fock.h>
 #include <src/smith/caspt2grad.h>
+#ifdef COMPILE_SMITH
+#include <src/smith/caspt2/MSCASPT2.h>
+#endif
 #include <src/util/f77.h>
+#include <src/df/ao_panels.h>
 #include <src/util/parallel/resources.h>
 
 using namespace std;
@@ -851,6 +855,12 @@ shared_ptr<DFFullDist> CASPT2Grad::contract_D1(shared_ptr<const DFFullDist> full
     mpi__->barrier();
   }
 
+  // Zero-aibj Fused-Y: scatter pre-contracted (Q, c, v) aibj contribution into fullks
+  if (const auto* sden1 = dynamic_cast<const SMITH::MSCASPT2::AibjStreamDen1Tensor*>(d2_.get())) {
+    if (sden1->has_fullks_aibj())
+      sden1->scatter_fullks_aibj(optr, nocc1, 1.0);
+  }
+
   const double t1 = ynow();
 
   // Exact factored & parallel one-body part (exclusive output slices per loop)
@@ -1040,7 +1050,10 @@ tuple<shared_ptr<Matrix>, shared_ptr<const DFFullDist>>
     auto dkl = rdm1_occ->copy(); // D0SA
     dkl->sqrt();
     dkl->scale(1.0 / sqrt(2.0));
-    if (halfj && geom_->df() && halfj->block().size() == 1 && geom_->df()->block().size() == 1
+    const bool df_single_or_panel =
+        geom_->df() && (geom_->df()->block().size() == 1 ||
+                        dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get()) != nullptr);
+    if (halfj && df_single_or_panel && halfj->block().size() == 1
         && nocc > 0 && static_cast<int>(halfj->nocc()) == nocc) {
       // Exact equivalent of Fock<1>(geom_, hcore->clone(), nullptr, ocoeff * *dkl, false, true)
       // reusing halfj without redundant compute_half_transform + apply_J.
@@ -1094,7 +1107,10 @@ tuple<shared_ptr<Matrix>, shared_ptr<const DFFullDist>>
     // 2 Y3 = 2 Y3_ri * dm0_ji
     auto dmrao = make_shared<Matrix>((*coeff_ * *d1_) ^ *coeff_);
     shared_ptr<Matrix> j_ao_occ;
-    if (halfj && geom_->df() && halfj->block().size() == 1 && geom_->df()->block().size() == 1) {
+    const bool df_single_or_panel_y3 =
+        geom_->df() && (geom_->df()->block().size() == 1 ||
+                        dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get()) != nullptr);
+    if (halfj && df_single_or_panel_y3 && halfj->block().size() == 1) {
       shared_ptr<const VectorB> cd1 = geom_->df()->compute_cd(dmrao, nullptr, /*number_of_j=*/1);
       j_ao_occ = halfj->compute_Jop_from_cd(cd1)->transpose();
     } else {

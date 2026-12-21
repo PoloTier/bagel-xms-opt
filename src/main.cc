@@ -29,6 +29,7 @@
 #include <src/util/exception.h>
 #include <src/util/parallel/mpi_interface.h>
 #include <src/util/parallel/resources.h>
+#include <src/util/parallel/xms_memory_trace.h>
 
 using namespace std;
 using namespace bagel;
@@ -44,6 +45,9 @@ int main(int argc, char** argv) {
     } else {
       throw runtime_error("no input file provided");
     }
+  } catch (const xms_memory::Refused& e) {
+    cerr << "XMS memory preflight: " << e.what() << endl;
+    return 2;
   } catch (const Termination& e) {
     cout << "  -- Termination requested --" << endl;
     cout << "  message: " << e.what() << endl;
@@ -57,6 +61,8 @@ int main(int argc, char** argv) {
       cout << "  ERROR: EXCEPTION RAISED:  " << e.what() << endl;
     if (resources__)
       resources__->proc()->cout_off();
+    // A failed solver or audit must also fail the command and its batch job.
+    return 1;
   } catch (...) {
     throw;
   }

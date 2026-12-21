@@ -24,6 +24,7 @@
 
 
 #include <src/df/df.h>
+#include <src/df/ao_panels.h>
 #include <src/df/dfdistt.h>
 #include <src/integral/rys/eribatch.h>
 #include <src/integral/libint/libint.h>
@@ -138,6 +139,7 @@ pair<const double*, shared_ptr<RysInt>> DFDist::compute_batch(array<shared_ptr<c
 
 
 shared_ptr<DFHalfDist> DFDist::compute_half_transform(const MatView c) const {
+  if (auto* panels = dynamic_cast<const xms_memory::PanelDF*>(this)) return panels->half(c);
   const int nocc = c.extent(1);
   auto out = make_shared<DFHalfDist>(df_ ? df_ : shared_from_this(), nocc);
   for (auto& i : block_)
@@ -147,6 +149,7 @@ shared_ptr<DFHalfDist> DFDist::compute_half_transform(const MatView c) const {
 
 
 shared_ptr<DFHalfDist> DFDist::compute_half_transform_swap(const MatView c) const {
+  if (auto* panels = dynamic_cast<const xms_memory::PanelDF*>(this)) return panels->half(c);
   const int nocc = c.extent(1);
   auto out = make_shared<DFHalfDist>(df_ ? df_ : shared_from_this(), nocc);
   for (auto& i : block_)

@@ -108,7 +108,7 @@ CONFIG_CLEAN_FILES =
 CONFIG_CLEAN_VPATH_FILES =
 LTLIBRARIES = $(noinst_LTLIBRARIES)
 libbagel_df_la_LIBADD =
-am_libbagel_df_la_OBJECTS = dfblock.lo df.lo dfdistt.lo paralleldf.lo \
+am_libbagel_df_la_OBJECTS = ao_panels.lo dfblock.lo df.lo dfdistt.lo paralleldf.lo \
 	complexdf.lo complexdf_base.lo reldf.lo reldfhalf.lo \
 	reldffull.lo reldffullt.lo relcdmatrix.lo breit2index.lo
 libbagel_df_la_OBJECTS = $(am_libbagel_df_la_OBJECTS)
@@ -133,7 +133,7 @@ depcomp = $(SHELL) $(top_srcdir)/depcomp
 am__maybe_remake_depfiles = depfiles
 am__depfiles_remade = ./$(DEPDIR)/breit2index.Plo \
 	./$(DEPDIR)/complexdf.Plo ./$(DEPDIR)/complexdf_base.Plo \
-	./$(DEPDIR)/df.Plo ./$(DEPDIR)/dfblock.Plo \
+	./$(DEPDIR)/ao_panels.Plo ./$(DEPDIR)/df.Plo ./$(DEPDIR)/dfblock.Plo \
 	./$(DEPDIR)/dfdistt.Plo ./$(DEPDIR)/paralleldf.Plo \
 	./$(DEPDIR)/relcdmatrix.Plo ./$(DEPDIR)/reldf.Plo \
 	./$(DEPDIR)/reldffull.Plo ./$(DEPDIR)/reldffullt.Plo \
@@ -324,7 +324,7 @@ top_build_prefix = @top_build_prefix@
 top_builddir = @top_builddir@
 top_srcdir = @top_srcdir@
 noinst_LTLIBRARIES = libbagel_df.la
-libbagel_df_la_SOURCES = dfblock.cc df.cc dfdistt.cc paralleldf.cc complexdf.cc complexdf_base.cc reldf.cc reldfhalf.cc reldffull.cc reldffullt.cc relcdmatrix.cc breit2index.cc
+libbagel_df_la_SOURCES = ao_panels.cc dfblock.cc df.cc dfdistt.cc paralleldf.cc complexdf.cc complexdf_base.cc reldf.cc reldfhalf.cc reldffull.cc reldffullt.cc relcdmatrix.cc breit2index.cc
 AM_CXXFLAGS = -I$(top_srcdir)
 all: all-am
 
@@ -384,6 +384,7 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/complexdf.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/complexdf_base.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/df.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/ao_panels.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/dfblock.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/dfdistt.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/paralleldf.Plo@am__quote@ # am--include-marker
@@ -554,6 +555,7 @@ distclean: distclean-am
 	-rm -f ./$(DEPDIR)/complexdf.Plo
 	-rm -f ./$(DEPDIR)/complexdf_base.Plo
 	-rm -f ./$(DEPDIR)/df.Plo
+	-rm -f ./$(DEPDIR)/ao_panels.Plo
 	-rm -f ./$(DEPDIR)/dfblock.Plo
 	-rm -f ./$(DEPDIR)/dfdistt.Plo
 	-rm -f ./$(DEPDIR)/paralleldf.Plo
@@ -611,6 +613,7 @@ maintainer-clean: maintainer-clean-am
 	-rm -f ./$(DEPDIR)/complexdf.Plo
 	-rm -f ./$(DEPDIR)/complexdf_base.Plo
 	-rm -f ./$(DEPDIR)/df.Plo
+	-rm -f ./$(DEPDIR)/ao_panels.Plo
 	-rm -f ./$(DEPDIR)/dfblock.Plo
 	-rm -f ./$(DEPDIR)/dfdistt.Plo
 	-rm -f ./$(DEPDIR)/paralleldf.Plo

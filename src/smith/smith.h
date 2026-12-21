@@ -98,6 +98,7 @@ class Smith : public Method {
     std::shared_ptr<const Matrix> dm1() const { return dm1_; }
     std::shared_ptr<const Matrix> dm11() const { return dm11_; }
     std::shared_ptr<const Tensor> dm2() const { return dm2_; }
+    void release_dm2() { dm2_.reset(); }
     std::shared_ptr<const Matrix> dcheck() const { return dcheck_; }
     std::shared_ptr<const Matrix> sdm1() const { return sdm1_; }
     std::shared_ptr<const Matrix> sdm11() const { return sdm11_; }

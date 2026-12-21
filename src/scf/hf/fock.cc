@@ -7,11 +7,36 @@
 #include <src/scf/hf/fock.h>
 #include <src/casopt/context.h>
 #include <src/casopt/df_store.h>
+#include <src/df/ao_panels.h>
 #include <src/util/f77.h>
 #include <vector>
 
 using namespace std;
 using namespace bagel;
+
+namespace {
+// Build whitened DFHalfDist directly via PanelDF::half_batch(..., apply_j=true)
+// when df is a PanelDF (eliminating the duplicate unwhitened halfbj buffer:
+// -11.74 GiB in RHF/CASSCF and -20.0 GiB in SCF startup on 2TPE aug-cc-pVDZ),
+// and release halfbj immediately on resident DFDist.
+shared_ptr<DFHalfDist> build_whitened_half_fock(const shared_ptr<const DFDist>& df, const MatView& ocoeff) {
+  if (const auto* panels = dynamic_cast<const xms_memory::PanelDF*>(df.get())) {
+    Matrix oc(ocoeff);
+    const size_t q = panels->naux();
+    const size_t n = panels->nbasis0();
+    const size_t k = oc.mdim();
+    auto out = make_shared<DFHalfDist>(df, static_cast<int>(k));
+    auto blk = make_shared<DFBlock>(panels->aux_dist(), panels->aux_dist(), q, k, n, 0, 0, 0);
+    panels->half_batch(oc.data(), n, k, blk->data(), /*apply_j=*/true);
+    out->add_block(blk);
+    return out;
+  }
+  shared_ptr<DFHalfDist> halfbj = df->compute_half_transform(ocoeff);
+  shared_ptr<DFHalfDist> half = halfbj->apply_J();
+  halfbj.reset();
+  return half;
+}
+} // namespace
 
 
 // Non-DF Fock matrix, standard basis
@@ -170,9 +195,9 @@ void Fock<DF>::fock_two_electron_part(shared_ptr<const Matrix> den_ex) {
   }
   if (nocc == 0) return;
 
-  shared_ptr<DFHalfDist> halfbj = df->compute_half_transform(coeff->slice(0, nocc));
-  shared_ptr<DFHalfDist> half = halfbj->apply_J();
+  shared_ptr<DFHalfDist> half = build_whitened_half_fock(df, coeff->slice(0, nocc));
   *this += *half->form_2index(half, -0.5);
+  half.reset();
   *this += *df->compute_Jop(density_);
 }
 
@@ -228,11 +253,8 @@ void Fock<DF>::fock_two_electron_part_with_coeff(const MatView ocoeff, const boo
   }
 
   if (scale_exchange != 0.0) {
-    shared_ptr<DFHalfDist> halfbj = df->compute_half_transform(ocoeff);
-    pdebug.tick_print("First index transform");
-
-    shared_ptr<DFHalfDist> half = halfbj->apply_J();
-    pdebug.tick_print("Metric multiply");
+    shared_ptr<DFHalfDist> half = build_whitened_half_fock(df, ocoeff);
+    pdebug.tick_print("First index transform + metric");
 
     *this += *half->form_2index(half, -1.0 * scale_exchange);
     pdebug.tick_print("Exchange build");
@@ -242,6 +264,7 @@ void Fock<DF>::fock_two_electron_part_with_coeff(const MatView ocoeff, const boo
       auto coeff = make_shared<const Matrix>(*oc.transpose() * (2.0 * scale_coulomb));
       *this += *df->compute_Jop(half, coeff, true);
     } else {
+      if (!store_half_) half.reset();
       shared_ptr<Matrix> jop = df->compute_Jop(density_);
       if (scale_coulomb != 1.0)
         jop->scale(scale_coulomb);

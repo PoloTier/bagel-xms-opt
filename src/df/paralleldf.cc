@@ -23,6 +23,7 @@
 //
 
 #include <src/df/paralleldf.h>
+#include <src/df/ao_panels.h>
 #include <src/df/dfdistt.h>
 
 using namespace std;
@@ -36,6 +37,10 @@ ParallelDF::ParallelDF(const size_t naux, const size_t nb1, const size_t nb2, sh
 
 
 shared_ptr<Matrix> ParallelDF::form_2index(shared_ptr<const ParallelDF> o, const double a, const bool swap) const {
+  if (auto* panels = dynamic_cast<const xms_memory::PanelDF*>(this))
+    return panels->contract(*o,a,swap);
+  if (auto* panels = dynamic_cast<const xms_memory::PanelDF*>(o.get()))
+    return panels->contract(*this,a,!swap);
   if (block_.size() != 1 || o->block_.size() != 1) throw logic_error("so far assumes block_.size() == 1");
   shared_ptr<Matrix> out = (!swap) ? block_[0]->form_2index(o->block_[0], a) : o->block_[0]->form_2index(block_[0], a);
   if (!serial_)
@@ -125,6 +130,11 @@ shared_ptr<btas::Tensor3<double>> ParallelDF::get_block(const int i, const int i
 
 
 shared_ptr<Matrix> ParallelDF::compute_Jop_from_cd(shared_ptr<const VectorB> tmp0) const {
+  if (auto* panels = dynamic_cast<const xms_memory::PanelDF*>(this)) {
+    auto out = make_shared<Matrix>(nindex1_,nindex2_);
+    panels->coulomb(tmp0->data(),out->data());
+    return out;
+  }
   if (block_.size() != 1) throw logic_error("compute_Jop so far assumes block_.size() == 1");
   shared_ptr<Matrix> out = block_[0]->form_mat(tmp0->slice(block_[0]->astart(), block_[0]->astart()+block_[0]->asize()));
   // all reduce
@@ -141,9 +151,13 @@ shared_ptr<VectorB> ParallelDF::compute_cd(const shared_ptr<const Matrix> den, s
   auto tmp0 = make_shared<VectorB>(naux_);
 
   // D = (D|rs)*d_rs
-  if (block_.size() != 1) throw logic_error("compute_Jop so far assumes block_.size() == 1");
-  shared_ptr<VectorB> tmp = block_[0]->form_vec(den);
-  copy_n(tmp->data(), block_[0]->asize(), tmp0->data()+block_[0]->astart());
+  if (auto* panels = dynamic_cast<const xms_memory::PanelDF*>(this)) {
+    panels->density(*den,tmp0->data());
+  } else {
+    if (block_.size() != 1) throw logic_error("compute_Jop so far assumes block_.size() == 1");
+    shared_ptr<VectorB> tmp = block_[0]->form_vec(den);
+    copy_n(tmp->data(), block_[0]->asize(), tmp0->data()+block_[0]->astart());
+  }
   // All reduce
   if (!serial_)
     tmp0->allreduce();

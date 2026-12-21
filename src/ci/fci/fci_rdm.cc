@@ -32,6 +32,7 @@
 #include <omp.h>
 #endif
 #include <src/ci/fci/fci.h>
+#include <src/ci/fci/csf_row_panels.h>
 #include <src/smith/smith_opt_config.h>
 #include <src/util/parallel/thread_budget.h>
 #include <src/ci/fci/ci_deriv_pairs.h>
@@ -1147,6 +1148,11 @@ FCI::build_csf_rdm_cache(shared_ptr<const Matrix> fock) const {
       p > static_cast<size_t>(numeric_limits<int>::max()))
     throw length_error("build_csf_rdm_cache: dimensions exceed BLAS integer range");
 
+  // A cache larger than the retention limit must be handled by the row
+  // producer. Guard both backing vectors before the first allocation.
+  const size_t words = csf_rows::cdf_words(nstate_,rows,p);
+  if (words > (512ull << 20)/sizeof(double))
+    throw length_error("build_csf_rdm_cache: C/D/F requires CSF row panels");
   auto cache = make_shared<csf_rdm4::StateRdmCache>();
   cache->table = table;
   cache->rows = rows;

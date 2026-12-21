@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -399,19 +400,29 @@ void amplitude_pair_terms(const TensorT& t, const TensorT& l, const TensorT& d, 
   }
 }
 
-// Memoizing MSCASPT2::feed_rdm inside make_d2_imag keeps one dense copy of the 1-4 RDMs per
-// (bra, ket) pair alive for the whole call.  Allowed while that fits the budget
-// BAGEL_DSHIFT_RDM_CACHE_MB (default 1024 MB); above it every call rebuilds them (legacy behaviour).
-inline bool feed_rdm_cache_fits(const size_t nact, const int nstates, const bool sssr) {
+// Direct4 projects the fourth rank separately, so its feed memoizes ranks 1..3
+// only. In the explicit route the last consumer upgrades the same entry to 1..4.
+inline bool feed_rdm_cache_fits(const size_t nact, const int nstates, const bool sssr,
+                                const bool with_four = true, size_t* accepted_words = nullptr) {
 #ifdef DSHIFT_CONTRACT_STANDALONE
   const double budget = 1024.0 * 1024.0 * 1024.0;
 #else
   const double budget = ::bagel::smith_opt::active_config().dshift_rdm_cache_mb * 1024.0 * 1024.0;
 #endif
-  const double n2 = static_cast<double>(nact) * nact;
-  const double per_pair = 8.0 * (n2 + n2 * n2 + n2 * n2 * n2 + n2 * n2 * n2 * n2);
-  const double npairs = sssr ? nstates : static_cast<double>(nstates) * nstates;
-  return per_pair * npairs <= budget;
+  if (nstates <= 0 || !nact || !(budget > 0.0)) return false;
+  const size_t limit = std::numeric_limits<size_t>::max();
+  size_t words = (budget >= static_cast<double>(limit) ? limit : static_cast<size_t>(budget))
+               / sizeof(double) / static_cast<size_t>(nstates);
+  if (!sssr) words /= static_cast<size_t>(nstates);
+  const size_t per_pair = words;
+  size_t rank_words = 1;
+  for (int rank = 1; rank <= (with_four ? 4 : 3); ++rank) {
+    if (rank_words > words / nact / nact) return false;
+    rank_words *= nact * nact;
+    words -= rank_words;
+  }
+  if (accepted_words) *accepted_words = (per_pair - words) * nstates * (sssr ? 1 : nstates);
+  return true;
 }
 
 // check-mode helpers: max |a - b| and max |a|

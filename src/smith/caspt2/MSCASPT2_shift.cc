@@ -32,6 +32,7 @@
 #include <src/smith/caspt2/denominator_view.h>
 #include <src/util/parallel/resources.h>
 #include <src/util/parallel/thread_budget.h>
+#include <src/util/parallel/xms_memory_budget.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -2309,8 +2310,22 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
 
   // Store the collected ranks by state pair when the complete cache fits. A later
   // rank-four consumer adds just that tensor to a previously populated entry.
+  unique_ptr<xms_memory::Workspace> feed_workspace;
   map<pair<int,int>, FedRdms> feed_rdm_cache;
-  const bool cache_feed_rdm = !legacy && dshift_contract::feed_rdm_cache_fits(nact, nstates, info_->sssr());
+  size_t feed_words = 0;
+  bool cache_feed_rdm = !legacy && dshift_contract::feed_rdm_cache_fits(
+      nact, nstates, info_->sssr(), direct4_weights == nullptr, &feed_words);
+  if (cache_feed_rdm && xms_memory::ledger()) {
+    try {
+      feed_workspace.reset(new xms_memory::Workspace(feed_words * sizeof(double)));
+    } catch (const xms_memory::Refused&) {
+      // Optional memoization. The uncached route gathers one pair per worker.
+      cache_feed_rdm = false;
+    }
+  }
+  if (xms_memory::enabled())
+    xms_memory::event("dshift",direct4_weights ? "feed123" : "feed1234",
+                      cache_feed_rdm ? "admitted" : "bypass",{cache_feed_rdm ? feed_words : 0});
   const bool full_feed = ::bagel::smith_opt::active_config().dshift_full_feed;
   const bool all_ranks = !direct4_weights && (legacy || full_feed);
   auto feed_rdm_cached = [&](const int bra, const int ket, const bool needs_four) -> FedRdms {
@@ -2520,10 +2535,13 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
 
     auto run_all_sectors_state = [&](const int is, Matrix& dshift_out,
                                      Simple1StateScratch& ws, vector<double>& rmat_buf) {
-      // 1) aibj (runs even when nact == 0)
-      fast_dshift_aibj(*t_all[Excitations::aibj][is], *l_all[Excitations::aibj][is],
-                       t_orthogonal_->closed(), t_orthogonal_->virt(),
-                       ncore, shift2, dshift_out, nimag[is], nimag[is]);
+      // 1) aibj (runs even when nact == 0; skipped when Zero-aibj Pass 3 already handled it)
+      if (t_all[Excitations::aibj][is] && l_all[Excitations::aibj][is] &&
+          t_all[Excitations::aibj][is]->allocated() && l_all[Excitations::aibj][is]->allocated()) {
+        fast_dshift_aibj(*t_all[Excitations::aibj][is], *l_all[Excitations::aibj][is],
+                         t_orthogonal_->closed(), t_orthogonal_->virt(),
+                         ncore, shift2, dshift_out, nimag[is], nimag[is]);
+      }
 
       if (nact == 0) return;
 
@@ -4221,7 +4239,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
         vector<RDM<3>*> e3_v, e4_v;
         vector<Matrix> loc_dshift;
         int outer_arst = 1, inner_arst = 1;
-        if (state_par_dshift) {
+        if (state_par_dshift && cache_feed_rdm) {
           const size_t nact6 = nact * nact * nact * nact * nact * nact;
           const size_t wbytes = 3ull * nact6 * sizeof(double) + 4ull * 1024ull * 1024ull;
           const size_t extra_reserved = static_cast<size_t>(nstates) * dshift->ndim() * dshift->mdim() * sizeof(double);
@@ -4673,7 +4691,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
         vector<RDM<3>*> e3_v, e4_v;
         vector<Matrix> loc_dshift;
         int outer_rist = 1, inner_rist = 1;
-        if (state_par_dshift) {
+        if (state_par_dshift && cache_feed_rdm) {
           const size_t nact6 = nact * nact * nact * nact * nact * nact;
           const size_t wbytes = 3ull * nact6 * sizeof(double) + 4ull * 1024ull * 1024ull;
           const size_t extra_reserved = static_cast<size_t>(nstates) * dshift->ndim() * dshift->mdim() * sizeof(double);
@@ -5102,8 +5120,9 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
             l_v[st] = l_orthogonal_->data(st)->at(iext).get();
           }
           run_stage1_par(0, [&](int st, Matrix& dshift_out) {
-            fast_dshift_aibj(*t_v[st], *l_v[st], t_orthogonal_->closed(), t_orthogonal_->virt(),
-                             ncore, shift2, dshift_out, nimag[st], nimag[st]);
+            if (t_v[st] && l_v[st] && t_v[st]->allocated() && l_v[st]->allocated())
+              fast_dshift_aibj(*t_v[st], *l_v[st], t_orthogonal_->closed(), t_orthogonal_->virt(),
+                               ncore, shift2, dshift_out, nimag[st], nimag[st]);
           });
         } else {
         for (int istate = 0; istate != nstates; ++istate) { // state of T
@@ -5112,6 +5131,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
             const int pos = iext + (info_->sssr() ? 0 : is);
             const shared_ptr<Tensor_<double>> l = l_orthogonal_->data(istate)->at(pos);
             const shared_ptr<Tensor_<double>> t = t_orthogonal_->data(istate)->at(pos);
+            if (!t || !l || !t->allocated() || !l->allocated()) continue;
             if (use_fast_dshift) {
               fast_dshift_aibj(*t, *l, t_orthogonal_->closed(), t_orthogonal_->virt(),
                                ncore, shift2, *dshift, nimag[istate], nimag[is]);

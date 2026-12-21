@@ -29,6 +29,7 @@
 #include <src/grad/gradeval.h>
 #include <src/grad/finite.h>
 #include <src/util/parallel/mpi_interface.h>
+#include <src/util/parallel/xms_memory_trace.h>
 #include <src/wfn/get_energy.h>
 
 using namespace std;
@@ -106,6 +107,15 @@ shared_ptr<GradFile> Force::compute() {
       for (auto& jm : *joblist) {
         const string mtitle = to_lower(jm->get<string>("title", "force"));
         jobs.emplace_back(mtitle, make_shared<const GradInfo>(jm));
+      }
+      if (xms_memory::enabled() && !jobs.empty()) {
+        // Capture the caller's ordering before Lambda deduplicates state pairs.
+        xms_memory::replan("targets", -1, -1, -1, -1, -1, jobs.size());
+        for (size_t idx = 0; idx < jobs.size(); ++idx) {
+          const auto& gi = jobs[idx].second;
+          const int i = gi->target_state();
+          xms_memory::target(idx, i, jobs[idx].first == "nacme" ? gi->target_state2() : i);
+        }
       }
       if (jobs.size() > 1 && mpi__->size() == 1 && !geom_->hcoreinfo()->dkh() && !geom_->has_finite_nucleus()) {
         vector<shared_ptr<GradFile>> outs = force->compute_batch(jobs);
@@ -196,6 +206,11 @@ shared_ptr<GradFile> Force::compute() {
       ref = force->ref();
       if (compute_dipole)
         force->compute_dipole();
+      if (xms_memory::enabled()) {
+        xms_memory::replan("targets", -1, -1, -1, -1, -1, 1);
+        const int i = gradinfo->target_state();
+        xms_memory::target(0, i, jobtitle == "nacme" ? gradinfo->target_state2() : i);
+      }
       out = force->compute(jobtitle, gradinfo);
       force_dipole_ = force->dipole();
 

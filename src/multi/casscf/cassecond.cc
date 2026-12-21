@@ -41,6 +41,8 @@
 #include <src/casopt/trust_region.h>
 #include <src/prop/hyperfine.h>
 #include <src/prop/multipole.h>
+#include <src/util/parallel/xms_memory_budget.h>
+#include <src/df/ao_panels.h>
 
 using namespace std;
 using namespace bagel;
@@ -74,12 +76,15 @@ void CASSecond::compute() {
   casopt::ScopedConfigGuard casopt_cfg_guard(casopt_cfg);
   casopt::CasMacroProfile casopt_prof;
   const double t_cas_all0 = casopt_cfg.profile ? casopt::now_sec() : 0.0;
-  const bool single_rank_df = (mpi__->size() == 1 && geom_->df() && geom_->df()->block().size() == 1);
+  const auto* panel_df = dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get());
+  const bool dense_single_rank_df = (mpi__->size() == 1 && geom_->df() && geom_->df()->block().size() == 1);
+  const bool single_rank_df = dense_single_rank_df || (mpi__->size() == 1 && panel_df != nullptr);
 
   // Milestone 2: Geometry-lifetime packed upper-triangle whitened DF store & reusable micro scratch (freed before CASPT2/grad!)
+  unique_ptr<xms_memory::Workspace> packed_reservation;
   casopt::PackedWhitenedDF packed_df;
   casopt::CasMicroScratch micro_scratch;
-  if (casopt_cfg.enabled && casopt_cfg.df_store == "packed_whitened" && single_rank_df) {
+  if (casopt_cfg.enabled && casopt_cfg.df_store == "packed_whitened" && dense_single_rank_df) {
     const int q_df = static_cast<int>(geom_->df()->block(0)->asize());
     const int n_df = static_cast<int>(geom_->df()->block(0)->b1size());
     const size_t need_bytes = casopt::PackedWhitenedDF::packed_bytes(q_df, n_df);
@@ -94,9 +99,21 @@ void CASSecond::compute() {
       }
     }
     if (need_bytes <= budget_bytes) {
+      unique_ptr<xms_memory::Workspace> panel;
+      if (xms_memory::enabled()) {
+        packed_reservation.reset(new xms_memory::Workspace(need_bytes));
+        const size_t width = std::max(256, casopt_cfg.df_pair_tile);
+        panel.reset(new xms_memory::Workspace(sizeof(double) * width * q_df));
+        xms_memory::event("casscf", "raw_panel", "reserved", {size_t(q_df), width});
+      }
       const double ts0 = casopt::now_sec();
       packed_df.build(*geom_->df(), casopt_cfg.df_pair_tile);
       const double ts1 = casopt::now_sec();
+      if (packed_reservation) {
+        panel.reset();
+        packed_reservation->materialized();
+        xms_memory::event("casscf", "ao_packed", "allocated", {size_t(packed_df.q), packed_df.m});
+      }
       casopt_prof.setup_total += ts1 - ts0;
       if (mpi__->rank() == 0) {
         cout << "    * CASOPT PackedWhitenedDF built: " << fixed << setprecision(1)
@@ -117,7 +134,7 @@ void CASSecond::compute() {
   int thc_consec_rejects = 0;
   int thc_total_rejects = 0;
   bool thc_latched_exact = false;
-  if (casopt_cfg.enabled && casopt_cfg.hessian == "thc" && single_rank_df) {
+  if (casopt_cfg.enabled && casopt_cfg.hessian == "thc" && dense_single_rank_df) {
     const double tthc0 = casopt::now_sec();
     if (thc_k.build(geom_, casopt_cfg, packed_df.ready ? &packed_df : nullptr, /*keep_D=*/false)) {
       const double tthc1 = casopt::now_sec();
@@ -1219,6 +1236,10 @@ void CASSecond::compute() {
 
   // Explicitly release PackedWhitenedDF, CasMicroScratch & SymmetricAOTHCK before returning to CASPT2 / Z-CASSCF!
   packed_df.release();
+  if (packed_reservation) {
+    packed_reservation.reset();
+    xms_memory::event("casscf", "ao_packed", "released");
+  }
   micro_scratch.release();
   thc_k.release();
 
@@ -1300,6 +1321,12 @@ shared_ptr<RotFile> CASSecond::compute_denom(shared_ptr<const DFHalfDist> half, 
         denom->ele_va(j, i) += 2.0 * (*cfock)(j+nocc_, j+nocc_) * rdm1(i, i) - 2.0 * fcd(i, i);
 
     const int nao = coeff_->ndim();
+    auto build_j = [&](int nri, const double* cd, Matrix& tmp) {
+      if (const auto* panels = dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get()))
+        panels->coulomb(cd,tmp.data());
+      else
+        dgemv_("T",nri,nao*nao,1.0,geom_->df()->block(0)->data(),nri,cd,1,0.0,tmp.data(),1);
+    };
     if (nclosed_) {
       auto vvc = half_1j->compute_second_transform(vcoeff)->form_4index_diagonal()->transpose();
       denom->ax_plus_y_vc(12.0, *vvc);
@@ -1308,7 +1335,7 @@ shared_ptr<RotFile> CASSecond::compute_denom(shared_ptr<const DFHalfDist> half, 
       const int nri = vgcc->block(0)->asize();
       Matrix tmp(nao, nao);
       for (int i = 0; i != nclosed_; ++i) {
-        dgemv_("T", nri, nao*nao, 1.0, geom_->df()->block(0)->data(), nri, vgcc->block(0)->data()+nri*(i+nclosed_*i), 1, 0.0, tmp.data(), 1);
+        build_j(nri,vgcc->block(0)->data()+nri*(i+nclosed_*i),tmp);
         if (!vgcc->serial())
           tmp.allreduce();
         Matrix tmp0 = vcoeff % tmp * vcoeff;
@@ -1321,7 +1348,7 @@ shared_ptr<RotFile> CASSecond::compute_denom(shared_ptr<const DFHalfDist> half, 
       shared_ptr<const DFFullDist> vgaa = vaa->apply_2rdm(*fci_->rdm2_av());
       Matrix tmp(nao, nao);
       for (int i = 0; i != nact_; ++i) {
-        dgemv_("T", nri, nao*nao, 1.0, geom_->df()->block(0)->data(), nri, vgaa->block(0)->data()+nri*(i+nact_*i), 1, 0.0, tmp.data(), 1);
+        build_j(nri,vgaa->block(0)->data()+nri*(i+nact_*i),tmp);
         if (!vgaa->serial())
           tmp.allreduce();
         Matrix tmp0 = vcoeff % tmp * vcoeff;
@@ -1364,7 +1391,7 @@ shared_ptr<RotFile> CASSecond::compute_denom(shared_ptr<const DFHalfDist> half, 
       vgaa = vgaa->transform_occ1(make_shared<Matrix>(rdm1));
       vgaa->ax_plus_y(-1.0, vaa);
       for (int i = 0; i != nact_; ++i) {
-        dgemv_("T", nri, nao*nao, 1.0, geom_->df()->block(0)->data(), nri, vgaa->block(0)->data()+nri*(i+nact_*i), 1, 0.0, tmp.data(), 1);
+        build_j(nri,vgaa->block(0)->data()+nri*(i+nact_*i),tmp);
         if (!vgaa->serial())
           tmp.allreduce();
         Matrix tmp0 = ccoeff % tmp * ccoeff;

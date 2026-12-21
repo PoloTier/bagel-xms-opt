@@ -718,7 +718,8 @@ shared_ptr<MultiTensor_<double>> Orthogonal_Basis::weight_by_denom(const int ist
     for (int ist = 0; ist != nstates_; ++ist) {
       if (!sssr_ || ist == istate) {
         const int pos = Excitations::aibj + (sssr_ ? 0 : ist);
-        mul_view(Excitations::aibj, original->at(pos), out->at(pos));
+        if (original->at(pos))
+          mul_view(Excitations::aibj, original->at(pos), out->at(pos));
       }
     }
     return out;
@@ -747,7 +748,8 @@ shared_ptr<MultiTensor_<double>> Orthogonal_Basis::weight_by_denom(const int ist
     for (int ist = 0; ist != nstates_; ++ist) {
       if (!sssr_ || ist == istate) {
         const int pos = Excitations::aibj + (sssr_ ? 0 : ist);
-        mul_tensor(original->at(pos), denom_[istate]->at(pos), out->at(pos));
+        if (original->at(pos) && denom_[istate]->at(pos))
+          mul_tensor(original->at(pos), denom_[istate]->at(pos), out->at(pos));
       }
     }
     return out;
@@ -866,6 +868,7 @@ shared_ptr<MultiTensor_<double>> Orthogonal_Basis::weight_by_denom(const int ist
         for (int ist = 0; ist != nstates_; ++ist) {
           if (!sssr_ || ist == istate) {
             const int pos = iext + (sssr_ ? 0 : ist);
+            if (!original->at(pos) || !denom_[istate]->at(pos)) continue;
             out->at(pos) = original->at(pos)->clone();
             for (auto& i3 : virt_)
               for (auto& i2 : closed_)
@@ -977,6 +980,7 @@ shared_ptr<MultiTensor_<double>> Orthogonal_Basis::get_contravariant(const int i
         for (int ist = 0; ist != nstates_; ++ist) {
           if (!sssr_ || ist == istate) {
             const int pos = iext + (sssr_ ? 0 : ist);
+            if (!data_[istate]->at(pos)) continue;
             out->at(pos) = data_[istate]->at(pos)->clone();
             if (parallel_ortho_enabled() && mpi__->size() == 1) {
               struct T4 { Index i0, i1, i2, i3; };
@@ -3698,6 +3702,7 @@ void Orthogonal_Basis::update(shared_ptr<const Orthogonal_Basis> r, const int is
         for (int ist = 0; ist != nstates_; ++ist) {
           if (!sssr_ || ist == istate) {
             const int pos = iext + (sssr_ ? 0 : ist);
+            if (!data_[istate]->at(pos) || !r->data(istate)->at(pos) || !denom_[istate]->at(pos)) continue;
             for (auto& i3 : virt_)
               for (auto& i2 : closed_)
                 for (auto& i1 : virt_)
@@ -3939,6 +3944,7 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
     for (int ist = 0; ist != nstates_; ++ist) {
       if (!sssr_ || istate == ist) {
         const int pos = Excitations::aibj + (sssr_ ? 0 : ist);
+        if (!data_[istate]->at(pos) || !s->data(istate)->at(pos)) continue;
         const Tensor_<double>* dt = dview ? nullptr : denom_[istate]->at(pos).get();
         esector[Excitations::aibj] += contra_sector_dot(
             Excitations::aibj,
@@ -3984,6 +3990,7 @@ double Orthogonal_Basis::print_convergence(shared_ptr<const Orthogonal_Basis> s,
   for (int ist = 0; ist != nstates_; ++ist) {
     if (!sssr_ || istate == ist) {
       const int pos = Excitations::aibj + (sssr_ ? 0 : ist);
+      if (!tcovar->at(pos) || !s->data(istate)->at(pos)) continue;
       esector[Excitations::aibj] += tcovar->at(pos)->dot_product(s->data(istate)->at(pos));
       if (r->data(istate)->at(pos))
         esector[Excitations::aibj] += tcovar->at(pos)->dot_product(r->data(istate)->at(pos));
@@ -4234,10 +4241,12 @@ double Orthogonal_Basis::metric_dot(const Orthogonal_Basis& other, const int ist
   double total = 0.0;
   {
     const int pos = Excitations::aibj;
-    const Tensor_<double>* dt = (dpow > 0 && !dview) ? denom_[istate]->at(pos).get() : nullptr;
-    total += contra_dot(Excitations::aibj,
-                        *data_[istate]->at(pos), *other.data_[istate]->at(pos), dt,
-                        closed_, virt_, closed_, virt_, 8.0, -4.0);
+    if (data_[istate]->at(pos) && other.data_[istate]->at(pos)) {
+      const Tensor_<double>* dt = (dpow > 0 && !dview) ? denom_[istate]->at(pos).get() : nullptr;
+      total += contra_dot(Excitations::aibj,
+                          *data_[istate]->at(pos), *other.data_[istate]->at(pos), dt,
+                          closed_, virt_, closed_, virt_, 8.0, -4.0);
+    }
   }
   for (int iext = Excitations::arbs; iext != Excitations::aibj; ++iext) {
     const int dataindex = iext + istate * Excitations::total;

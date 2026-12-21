@@ -38,6 +38,9 @@
 #endif
 #include <src/ci/fci/fci.h>
 #include <src/ci/fci/csf_rdm4.h>
+#include <src/ci/fci/csf_row_panels.h>
+#include <src/ci/fci/native_csf/native_context.h>
+#include <src/util/parallel/xms_memory_budget.h>
 #include <src/smith/extrap.h>
 #include <src/smith/moint.h>
 #include <src/smith/spinfreebase.h>
@@ -46,6 +49,7 @@
 #include <src/smith/rdm_bra_plan.h>
 #include <src/smith/smith_util.h>
 #include <src/util/parallel/thread_budget.h>
+#include <src/util/parallel/xms_memory_trace.h>
 #include <src/mat1e/cap.h>
 
 using namespace std;
@@ -314,6 +318,145 @@ int rdm_bra_width(int nstates, size_t ndet, int nact) {
   return width;
 }
 
+// Keep the reservation alive across aliases held by downstream direct4 and
+// CI consumers. The cache itself is released before the ledger entry.
+struct CdfOwner {
+  shared_ptr<const csf_rdm4::StateRdmCache> cache;
+  ~CdfOwner() {
+    cache.reset();
+    xms_memory::release(this);
+  }
+};
+
+// Query the actual table before allocating either cache vector. The streamed
+// output distinguishes an optional cache miss from an inactive native path.
+shared_ptr<const csf_rdm4::StateRdmCache> admitted_csf_cache(
+    const SMITH_Info<double>& info, const FCI& fci, shared_ptr<const Matrix> fock,
+    shared_ptr<const csf_rdm4::Table>& streamed) {
+  const auto* ctx = native_csf::current();
+  if (!ctx) return fci.build_csf_rdm_cache(fock);
+  const auto det = info.ciwfn()->det();
+  auto table = csf_rdm4::load(ctx->table_path.c_str(), det->norb(), det->nelea(), det->neleb(), det->size());
+  if (info.cimaxchunk() <= 0) throw xms_memory::Refused("cimaxchunk must be positive");
+  const size_t p = csf_rows::product(table->norb(),table->norb());
+  const size_t words = csf_rows::cdf_words(info.ciwfn()->nstates(), table->ncsf(), p);
+  if (words <= static_cast<size_t>(info.cimaxchunk()) && words <= (512ull << 20) / sizeof(double)) {
+    auto* pool = xms_memory::ledger();
+    if (!pool) return fci.build_csf_rdm_cache(fock);
+    const size_t bytes = words * sizeof(double);
+    auto owner = make_shared<CdfOwner>();
+    try {
+      pool->acquire(owner.get(),bytes,xms_memory::fresh_capacity(bytes));
+    } catch (const xms_memory::Refused&) {
+      streamed = table;
+      return nullptr;
+    }
+    owner->cache = fci.build_csf_rdm_cache(fock);
+    pool->materialized(owner.get());
+    return shared_ptr<const csf_rdm4::StateRdmCache>(owner,owner->cache.get());
+  }
+  streamed = table;
+  return nullptr;
+}
+
+// Fast single-rank parallel rank-6 Tensor_<double> fill directly into local RMA storage,
+// replacing serial tile-by-tile allocation and stride division in fill_block<6>.
+shared_ptr<Tensor_<double>> fill_rank6_local(
+    const shared_ptr<const RDM<3>>& input, const size_t nact, const int nclo,
+    const IndexRange& active_range, const double scale = 1.0) {
+  if (mpi__->size() != 1 || nact == 0 || active_range.nblock() == 0) {
+    if (scale == 1.0)
+      return fill_block<6, double>(input, vector<int>(6, nclo), vector<IndexRange>(6, active_range));
+    auto scaled = input->clone();
+    scaled->scale(scale);
+    return fill_block<6, double>(scaled, vector<int>(6, nclo), vector<IndexRange>(6, active_range));
+  }
+  auto target = make_shared<Tensor_<double>>(vector<IndexRange>(6, active_range));
+  target->allocate();
+  const double* const src = input->data();
+  const auto& blocks = active_range.range();
+  const size_t nb = blocks.size();
+  const size_t n6 = nact * nact * nact * nact * nact * nact;
+  const int nth = thread_budget::worker_threads();
+
+  if (nb == 1 && blocks.front().size() == nact && target->storage_window().localsize() == n6) {
+    RMAWindow<double>::visit_local(
+        {&target->storage_window()}, {&target->storage_window()},
+        [&](size_t, const vector<const double*>&, const vector<double*>& outp) {
+          double* const base = outp[0];
+#ifdef _OPENMP
+          #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && !omp_in_parallel() && n6 >= 16384)
+#endif
+          for (size_t i = 0; i < n6; ++i)
+            base[i] = (scale == 1.0) ? src[i] : (scale * src[i]);
+        });
+    return target;
+  }
+
+  struct Tile6 {
+    size_t blk_off;
+    size_t o0, o1, o2, o3, o4, o5;
+    size_t s0, s1, s2, s3, s4, s5;
+  };
+  const size_t ntiles = nb * nb * nb * nb * nb * nb;
+  vector<Tile6> tiles;
+  tiles.reserve(ntiles);
+  for (const auto& i5 : blocks)
+    for (const auto& i4 : blocks)
+      for (const auto& i3 : blocks)
+        for (const auto& i2 : blocks)
+          for (const auto& i1 : blocks)
+            for (const auto& i0 : blocks) {
+              const size_t key = generate_hash_key(i0, i1, i2, i3, i4, i5);
+              const size_t blk_off = std::get<1>(target->storage_window().locate(key));
+              tiles.push_back(Tile6{
+                  blk_off,
+                  static_cast<size_t>(i0.offset() - nclo),
+                  static_cast<size_t>(i1.offset() - nclo),
+                  static_cast<size_t>(i2.offset() - nclo),
+                  static_cast<size_t>(i3.offset() - nclo),
+                  static_cast<size_t>(i4.offset() - nclo),
+                  static_cast<size_t>(i5.offset() - nclo),
+                  i0.size(), i1.size(), i2.size(), i3.size(), i4.size(), i5.size()});
+            }
+
+  RMAWindow<double>::visit_local(
+      {&target->storage_window()}, {&target->storage_window()},
+      [&](size_t, const vector<const double*>&, const vector<double*>& outp) {
+        double* const base = outp[0];
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if (nth > 1 && !omp_in_parallel() && ntiles > 1)
+#endif
+        for (size_t t = 0; t < ntiles; ++t) {
+          const auto& tl = tiles[t];
+          double* dst = base + tl.blk_off;
+          for (size_t io5 = 0; io5 < tl.s5; ++io5) {
+            const size_t c5 = (tl.o5 + io5) * nact;
+            for (size_t io4 = 0; io4 < tl.s4; ++io4) {
+              const size_t c4 = (c5 + tl.o4 + io4) * nact;
+              for (size_t io3 = 0; io3 < tl.s3; ++io3) {
+                const size_t c3 = (c4 + tl.o3 + io3) * nact;
+                for (size_t io2 = 0; io2 < tl.s2; ++io2) {
+                  const size_t c2 = (c3 + tl.o2 + io2) * nact;
+                  for (size_t io1 = 0; io1 < tl.s1; ++io1) {
+                    const double* const sptr = src + (c2 + tl.o1 + io1) * nact + tl.o0;
+                    if (scale == 1.0) {
+                      std::copy_n(sptr, tl.s0, dst);
+                    } else {
+                      for (size_t io0 = 0; io0 < tl.s0; ++io0)
+                        dst[io0] = scale * sptr[io0];
+                    }
+                    dst += tl.s0;
+                  }
+                }
+              }
+            }
+          }
+        }
+      });
+  return target;
+}
+
 }
 
 
@@ -360,10 +503,6 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
     if (!info_->sssr() || bra == ket)
       denom->append(bra, ket, rdm1, rdm2, rdm3, rdm4f);
 
-    // then scale rdm4f to compensate (rdm4f may be null on off-diagonal SS-SR diag_only pairs)
-    if (rdm4f)
-      rdm4f->scale(rdm4factor);
-
     unique_ptr<double[]> data0(new double[1]);
     data0[0] = bra == ket ? 1.0 : 0.0;
     auto rdm0t = make_shared<Tensor_<double>>(vector<IndexRange>());
@@ -372,10 +511,10 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
       rdm0t->put_block(data0);
     auto rdm1t = fill_block<2,double>(rdm1, vector<int>(2,nclo), vector<IndexRange>(2,active_));
     auto rdm2t = fill_block<4,double>(rdm2, vector<int>(4,nclo), vector<IndexRange>(4,active_));
-    auto rdm3t = fill_block<6,double>(rdm3, vector<int>(6,nclo), vector<IndexRange>(6,active_));
+    auto rdm3t = fill_rank6_local(rdm3, static_cast<size_t>(nact), nclo, active_, 1.0);
     shared_ptr<Tensor_<double>> rdm4ft;
     if (rdm4f)
-      rdm4ft = fill_block<6,double>(rdm4f, vector<int>(6,nclo), vector<IndexRange>(6,active_));
+      rdm4ft = fill_rank6_local(rdm4f, static_cast<size_t>(nact), nclo, active_, rdm4factor);
 
     rdm0all_->emplace(bra, ket, rdm0t);
     rdm1all_->emplace(bra, ket, rdm1t);
@@ -472,8 +611,159 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
     width = rdm_bra_width(nstates, info_->ciwfn()->det()->size(), nact);
     const auto& opt_cfg = smith_opt::active_config();
     FCI_bare fci_bare(info_->ciwfn());
-    auto csf_cache = fci_bare.build_csf_rdm_cache(fockact_);
-    if (csf_cache) {
+    shared_ptr<const csf_rdm4::Table> streamed;
+    auto csf_cache = admitted_csf_cache(*info_,fci_bare,fockact_,streamed);
+    if (streamed) {
+      if (build_full_diagonal || opt_cfg.sssr_offdiag_rdm4f == "check")
+        throw xms_memory::Refused("CSF RDM cache exceeds budget for explicit rank-four or full-Gram check");
+      const size_t d = streamed->ncsf(), n = streamed->norb(), p = n*n;
+      if (d > static_cast<size_t>(numeric_limits<int>::max()))
+        throw xms_memory::Refused("RDM: CSF vector length exceeds LP64");
+      const size_t per_row = p*(p+1)/2 + 2*p;
+      const size_t fixed = csf_rows::product(3,d); // C_bra, C_ket, weighted ket
+      const size_t packed = csf_rows::PackedTriples::words(p);
+      // Pair outputs and packed Gram columns have distinct lifetimes from
+      // cimaxchunk (the row workspace in doubles). Bound their joint peak too.
+      const size_t other = 2*packed + 2*p*p*p + 4*p*p + 2*p;
+      size_t cap = min<size_t>(info_->cimaxchunk(), (192ull << 20)/sizeof(double));
+      if (auto* pool = xms_memory::ledger()) {
+        auto avail = xms_memory::fresh_capacity((cap+other)*sizeof(double));
+        avail.intersect(pool->available());
+        cap = min<size_t>(cap, xms_memory::remaining(avail.bytes/sizeof(double),other));
+      }
+      const size_t tile = csf_rows::slab_rows<xms_memory::Refused>("RDM",d,cap,fixed,per_row);
+      xms_memory::Workspace work((other + fixed + tile*per_row)*sizeof(double));
+      const bool all_f = opt_cfg.sssr_offdiag_rdm4f != "diag_only";
+      const int limit = opt_cfg.rdm_bra_max_kets > 0 ? min(nstates,opt_cfg.rdm_bra_max_kets) : nstates;
+      width = static_cast<int>(csf_rows::ket_width(limit,d,p,tile,info_->cimaxchunk(),all_f));
+      std::printf("NATIVE_CSF_RDM_ROWS rows=%zu tile=%zu packed=%zu cdf_words=%zu ket_width=%d\n",
+                  d,tile,packed,csf_rows::cdf_words(nstates,d,p),width);
+      if (xms_memory::enabled())
+        xms_memory::event("rdm","row_workspace","allocated",{fixed+tile*per_row});
+      const auto ci = info_->ciwfn()->civectors();
+      auto gram = [](int m, int ncol, int k, const double* a, const double* b, double beta, double* c) {
+        dgemm_("T","N",m,ncol,k,1.0,a,k,b,k,beta,c,m);
+      };
+      using CSFAction = csf_rows::Actions<csf_rdm4::CSR>;
+      using CSFTransition = csf_rows::Transition<csf_rdm4::CSR>;
+      const int workers = thread_budget::worker_threads();
+
+      // Optional Tier-1 single-bra transposed singles buffer (~249 MiB on CAS(12,12)),
+      // admitted only within 512 MiB ceiling and live ledger headroom (reused across all bras).
+      unique_ptr<xms_memory::Workspace> first_T_work;
+      bool use_bra_first_T = false;
+      {
+        const size_t ft_words = csf_rows::product(d, p);
+        constexpr size_t ft_cap_words = (512ull << 20) / sizeof(double);
+        const size_t ijmax = static_cast<size_t>(info_->cimaxchunk());
+        if (ft_words > 0 && ft_words <= ft_cap_words &&
+            (ijmax == 0 || ijmax >= ft_words || ijmax >= 16000000ull)) {
+          try {
+            first_T_work.reset(new xms_memory::Workspace(ft_words * sizeof(double)));
+            use_bra_first_T = true;
+          } catch (const xms_memory::Refused&) {
+            first_T_work.reset();
+          }
+        }
+      }
+      vector<double> dbra_T(use_bra_first_T ? d * p : 0);
+
+      // Near-regular tournament orientation of K_N (max 5 kets/bra on SA8, diagonal first):
+      // covers every unordered pair {u, v} (0 <= u <= v < nstates) exactly once while balancing
+      // ket batch width across bras and reusing dbra_T across chunks of the same bra.
+      vector<vector<int>> bra_kets(static_cast<size_t>(nstates));
+      for (int u = 0; u < nstates; ++u) {
+        bra_kets[static_cast<size_t>(u)].push_back(u);
+        for (int v = u + 1; v < nstates; ++v) {
+          const int dist = v - u;
+          const int owner = (2 * dist <= nstates) ? u : v;
+          const int partner = (owner == u) ? v : u;
+          bra_kets[static_cast<size_t>(owner)].push_back(partner);
+        }
+      }
+
+      vector<double> cb(d);
+      for (int bra = 0; bra < nstates; ++bra) {
+        const auto& kets = bra_kets[static_cast<size_t>(bra)];
+        if (kets.empty()) continue;
+        streamed->compress(ci->data(bra)->data(), cb.data());
+        const CSFAction left{streamed->excitations(),d,n,cb.data(),fockact_->data(),workers};
+        if (use_bra_first_T)
+          left.build_first_T(dbra_T.data());
+        ++bra_groups;
+        for (size_t k0 = 0; k0 < kets.size(); k0 += static_cast<size_t>(width)) {
+          const int nk = static_cast<int>(min<size_t>(static_cast<size_t>(width), kets.size() - k0));
+          vector<shared_ptr<RDM<1>>> ones(nk);
+          vector<shared_ptr<RDM<2>>> twos(nk);
+          vector<csf_rows::PackedTriples> threes;
+          vector<unique_ptr<csf_rows::PackedTriples>> fours(nk);
+          threes.reserve(nk);
+          {
+            vector<double> ck(d * nk);
+            vector<CSFTransition> group;
+            group.reserve(nk);
+            for (int j = 0; j < nk; ++j) {
+              const int ket = kets[k0 + static_cast<size_t>(j)];
+              const double* c_ket_ptr = cb.data();
+              if (ket != bra) {
+                double* const column = ck.data() + static_cast<size_t>(j) * d;
+                streamed->compress(ci->data(ket)->data(), column);
+                c_ket_ptr = column;
+              }
+              const CSFAction right{streamed->excitations(),d,n,c_ket_ptr,fockact_->data(),workers};
+              ones[j] = make_shared<RDM<1>>(nact);
+              twos[j] = make_shared<RDM<2>>(nact);
+              threes.emplace_back(n);
+              if (all_f || bra == ket) fours[j].reset(new csf_rows::PackedTriples(n));
+              group.push_back(CSFTransition{right,ones[j]->data(),twos[j]->data(),&threes.back(),fours[j].get()});
+            }
+            csf_rows::transitions(left,group.data(),nk,tile,gram,use_bra_first_T ? dbra_T.data() : nullptr);
+          }
+          ++batches;
+          const size_t half = p * (p + 1) / 2;
+          const size_t batch_tile = (nk > 1)
+              ? min<size_t>(tile, max<size_t>(64, (48ull << 20) / (sizeof(double) * max<size_t>(1, half))))
+              : tile;
+          local_slabs += (d - 1) / batch_tile + 1;
+          // The ket columns and excitation panels are dead. Reuse a single RDM<3>
+          // scratch pair across all orientations to avoid repeated 23 MiB zero-allocations.
+          shared_ptr<RDM<3>> three_buf = make_shared<RDM<3>>(nact);
+          shared_ptr<RDM<3>> four_f_buf;
+          if (all_f) four_f_buf = make_shared<RDM<3>>(nact);
+          for (int j = 0; j < nk; ++j) {
+            const int ket = kets[k0 + static_cast<size_t>(j)];
+            auto& one = ones[j];
+            auto& two = twos[j];
+            auto store = [&](int b, int k, bool transpose) {
+              threes[j].expand(three_buf->data(), transpose);
+              shared_ptr<RDM<3>> four_f;
+              if (fours[j]) {
+                if (!four_f_buf) four_f_buf = make_shared<RDM<3>>(nact);
+                fours[j]->expand(four_f_buf->data(), transpose);
+                four_f = four_f_buf;
+              }
+              store_rdms(b, k, one, two, three_buf, four_f, nullptr);
+            };
+            store(bra,ket,true);
+            if (bra != ket) {
+              auto one_t = one->clone();
+              auto two_t = two->clone();
+              sort_indices<1,0,0,1,1,1>(one->data(),one_t->data(),nact,nact);
+              sort_indices<1,0,3,2,0,1,1,1>(two->data(),two_t->data(),nact,nact,nact,nact);
+              one = std::move(one_t);
+              two = std::move(two_t);
+              store(ket,bra,false);
+            }
+          }
+        }
+      }
+      if (xms_memory::enabled())
+        xms_memory::event("rdm","row_workspace","last_read",{fixed+tile*per_row});
+    } else if (csf_cache) {
+      if (xms_memory::enabled()) {
+        xms_memory::event("rdm", "C", "allocated", {csf_cache->c_all.size()});
+        xms_memory::event("rdm", "DF", "allocated", {csf_cache->df_all.size()});
+      }
       const string& offdiag_rdm4f_mode = opt_cfg.sssr_offdiag_rdm4f;
       const bool diag_only_rdm4f = info_->sssr() && info_->method() == "caspt2" && offdiag_rdm4f_mode == "diag_only";
       const bool check_rdm4f = info_->sssr() && info_->method() == "caspt2" && offdiag_rdm4f_mode == "check";
@@ -659,6 +949,9 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
       if (info_->rdm4_eval() && csf_cache->bytes() <= 512ULL * 1024ULL * 1024ULL) {
         csf_rdm_cache_ = csf_cache;
       }
+      if (xms_memory::enabled())
+        xms_memory::event("rdm", "CDF", csf_rdm_cache_ ? "retained" : "last_read",
+                          {csf_cache->bytes() / sizeof(double)});
       csf_cache.reset();
 
       // Flatten computed upper-triangle pairs for parallel adjoint + denom->append + fill_block.
@@ -851,6 +1144,22 @@ void SpinFreeMethod<double>::feed_rdm_denom() {
         scalar_pair(bra, ket);
   }
   const size_t full_diagonals = build_full_diagonal ? nstates : 0;
+  if (xms_memory::enabled()) {
+    // Count only materialized windows. Off-diagonal rdm4 and rdm4f
+    // entries can be null depending on the SS-SR/direct4 settings.
+    auto trace_pairs = [](const char* object, const shared_ptr<Vec<Tensor_<double>>>& pairs) {
+      if (!pairs) return;
+      size_t elements = 0;
+      for (const auto& entry : *pairs)
+        if (entry.second && entry.second->allocated())
+          elements += entry.second->storage_window().localsize();
+      if (elements)
+        xms_memory::event("rdm", object, "retained", {elements});
+    };
+    trace_pairs("rdm3", rdm3all_);
+    trace_pairs("rdm4f", rdm4fall_);
+    trace_pairs("rdm4", rdm4all_);
+  }
   const size_t pairs = static_cast<size_t>(nstates) * (static_cast<size_t>(nstates) + 1) / 2;
   cout << "    * RDM bra batch: mode=" << (batch ? "shared" : "pair")
        << " eligible_pairs=" << (eligible ? pairs - full_diagonals : 0)
@@ -1578,7 +1887,8 @@ SpinFreeMethod<double>::build_target_ket_rdms(const vector<int>& target_states,
   shared_ptr<const csf_rdm4::StateRdmCache> cache = csf_rdm_cache_;
   if (!cache) {
     if (!fockact_) return nullptr;
-    cache = fci_bare.build_csf_rdm_cache(fockact_);
+    shared_ptr<const csf_rdm4::Table> streamed;
+    cache = admitted_csf_cache(*info_,fci_bare,fockact_,streamed);
   }
   if (!cache) return nullptr;
 

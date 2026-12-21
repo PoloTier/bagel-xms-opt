@@ -40,6 +40,8 @@
 #include <src/util/archive.h>
 #include <src/util/io/moldenout.h>
 #include <src/util/namd/namd_session.h>
+#include <src/util/parallel/xms_memory_trace.h>
+#include <src/df/ao_panels.h>
 
 using namespace std;
 using namespace bagel;
@@ -67,6 +69,9 @@ void bagel::run_bagel_from_json(const string& input) {
 void bagel::impl::run_bagel_(shared_ptr<const PTree> idata) {
 
   print_header();
+
+  const auto keys = idata->get_child("bagel");
+  xms_memory::Session memory(idata->get_child_optional("xms_memory"), keys);
 
   shared_ptr<const Geometry> geom;
   shared_ptr<const Reference> ref;
@@ -344,8 +349,6 @@ void bagel::impl::run_bagel_(shared_ptr<const PTree> idata) {
     }
   };
 
-  shared_ptr<const PTree> keys = idata->get_child("bagel");
-
   for (auto& itree : *keys) {
 
     const string title = to_lower(itree->get<string>("title", ""));
@@ -356,7 +359,11 @@ void bagel::impl::run_bagel_(shared_ptr<const PTree> idata) {
     } else if (title == "namd_self_test") {
       namd::run_namd_self_test(itree);
     } else {
-      dispatch_method_block(itree, geom, ref);
+      try {
+        dispatch_method_block(itree, geom, ref);
+      } catch (const xms_memory::DryRunComplete&) {
+        break;
+      }
     }
 
     // Save functionality
@@ -370,6 +377,16 @@ void bagel::impl::run_bagel_(shared_ptr<const PTree> idata) {
 
   }
 
+  if (xms_memory::enabled()) {
+    if (geom) {
+      if (const auto* panels = dynamic_cast<const xms_memory::PanelDF*>(geom->df().get()))
+        panels->print_stats();
+    }
+    saved.clear();
+    ref.reset();
+    geom.reset();
+    memory.finish();
+  }
   print_footer();
 }
 

@@ -90,7 +90,7 @@ void RHF::compute() {
           aodensity_ = coeff_->form_density_rhf(nocc_);
           focka = make_shared<const Fock<0>>(geom_, hcore_, aodensity_, schwarz_);
         } else {
-          focka = make_shared<const Fock<1>>(geom_, hcore_, nullptr, coeff_->slice(0, nocc_), do_grad_, true/*rhf*/);
+          focka = make_shared<const Fock<1>>(geom_, hcore_, nullptr, coeff_->slice(0, nocc_), false, true/*rhf*/);
         }
       } else {
         aodensity_ = coeff_->form_density_rhf(nocc_);
@@ -136,12 +136,18 @@ void RHF::compute() {
         previous_fock = make_shared<Fock<0>>(geom_, previous_fock, densitychange, schwarz_);
         mpi__->broadcast(const_pointer_cast<Matrix>(previous_fock)->data(), previous_fock->size(), 0);
       } else {
+        // Release the previous Fock<1> (and its DFHalfDist half_) before allocating the next one.
+        previous_fock.reset();
         previous_fock = make_shared<Fock<1>>(geom_, hcore_, nullptr, coeff_->slice(0, nocc_), do_grad_, true/*rhf*/);
       }
     } else {
       previous_fock = compute_Fock_FMM(aodensity_, make_shared<const Matrix>(coeff_->slice(0, nocc_)));
     }
-    shared_ptr<const DistMatrix> fock = previous_fock->distmatrix();
+    // Copy to a plain Matrix before distmatrix()/DIIS so DIIS never pins Fock<1>::half_
+    // (when ScaLAPACK is disabled, Matrix::distmatrix() returns shared_from_this()).
+    shared_ptr<const DistMatrix> fock = (dodf_ && !dofmm_)
+        ? make_shared<const Matrix>(*previous_fock)->distmatrix()
+        : previous_fock->distmatrix();
 
     energy_  = 0.5*aodensity->dot_product(*hcore+*fock) + geom_->nuclear_repulsion();
 
@@ -162,6 +168,7 @@ void RHF::compute() {
       cout << indent << endl << indent << "  * Max iteration reached in SCF." << endl << endl;
       break;
     }
+    if (dodf_ && !dofmm_) previous_fock.reset();
 
     if (diis_ || iter >= diis_start_) {
       fock = diis_->extrapolate({fock, error_vector});

@@ -27,14 +27,19 @@
 
 
 #include <src/smith/caspt2/MSCASPT2.h>
+#include <src/smith/caspt2/aibj_stream.h>
 #include <src/smith/caspt2/fast_density_deci.h>
+#include <src/smith/caspt2/orthogonal_residual.h>
 #include <src/smith/smith_opt_config.h>
 #include <src/smith/caspt2/direct_rdm4.h>
 #include <src/ci/fci/rdm4_vjp.h>
 #include <src/ci/fci/native_csf/native_context.h>
 #include <src/ci/fci/native_csf/csf_ci_kernel.h>
 #include <src/smith/caspt2/dshift_contract.h>
+#include <src/util/f77.h>
+#include <src/util/math/algo.h>
 #include <src/util/parallel/thread_budget.h>
+#include <src/util/parallel/xms_memory_budget.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -98,6 +103,110 @@ using FlatDeci3 = bagel::SMITH::MSCASPT2::detail::FlatDeci3;
 using DeciTCachePayload = bagel::SMITH::MSCASPT2::detail::DeciTCachePayload;
 using DeciTCache = bagel::SMITH::MSCASPT2::detail::DeciTCache;
 using FactoredSSSRDeci = bagel::SMITH::MSCASPT2::detail::FactoredSSSRDeci;
+
+struct FlatDeciQ {
+  bool valid = false;
+  double d0 = 0.0;
+  std::vector<double> d1, d2, d3, d4;
+};
+
+struct DeciTTCachePayload {
+  std::vector<FlatDeciQ> entries;
+};
+
+// Cross-target cache for state-diagonal Q(T_m, T_m) = make_deciq(T_m, T_m).
+// Uses weak_ptr keys only so it never extends Smith / t2all_ lifetimes.
+struct DeciTTCache {
+  std::mutex mu;
+  std::weak_ptr<const CIWfn> ciwfn_key;
+  bool had_ciwfn = false;
+  std::weak_ptr<const Tensor> f1_key;
+  std::vector<std::weak_ptr<const Tensor>> t2_keys;
+  size_t cached_nact = 0;
+  std::shared_ptr<DeciTTCachePayload> payload;
+
+  static DeciTTCache& instance() {
+    static DeciTTCache inst;
+    return inst;
+  }
+
+  void clear_locked() {
+    ciwfn_key.reset();
+    had_ciwfn = false;
+    f1_key.reset();
+    t2_keys.clear();
+    cached_nact = 0;
+    payload.reset();
+  }
+
+  bool matches_locked(
+      const std::shared_ptr<const SMITH_Info<double>>& info,
+      const std::shared_ptr<const Tensor>& f1,
+      const std::vector<std::shared_ptr<MultiTensor>>& t2all,
+      const int nstates,
+      const size_t nact) {
+    if (!payload) return false;
+    auto ciwfn_sp = ciwfn_key.lock();
+    auto f1_sp = f1_key.lock();
+    if (!f1_sp || (had_ciwfn && !ciwfn_sp)) {
+      clear_locked();
+      return false;
+    }
+    const std::shared_ptr<const CIWfn> cur_ciwfn = (info && nact > 0) ? info->ciwfn() : std::shared_ptr<const CIWfn>();
+    if (ciwfn_sp != cur_ciwfn || f1_sp != f1 || cached_nact != nact ||
+        t2_keys.size() != static_cast<size_t>(nstates))
+      return false;
+    for (int k = 0; k < nstates; ++k) {
+      auto tk = t2_keys[k].lock();
+      if (!tk || tk != t2all[k]->at(k)) {
+        if (!tk) clear_locked();
+        return false;
+      }
+    }
+    return true;
+  }
+
+  std::shared_ptr<const DeciTTCachePayload> lookup(
+      const std::shared_ptr<const SMITH_Info<double>>& info,
+      const std::shared_ptr<const Tensor>& f1,
+      const std::vector<std::shared_ptr<MultiTensor>>& t2all,
+      const int nstates,
+      const size_t nact) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!matches_locked(info, f1, t2all, nstates, nact)) return nullptr;
+    return payload;
+  }
+
+  void merge_store(
+      const std::shared_ptr<const SMITH_Info<double>>& info,
+      const std::shared_ptr<const Tensor>& f1,
+      const std::vector<std::shared_ptr<MultiTensor>>& t2all,
+      const int nstates,
+      const size_t nact,
+      const std::vector<FlatDeciQ>& newly_built) {
+    std::lock_guard<std::mutex> lk(mu);
+    auto next = std::make_shared<DeciTTCachePayload>();
+    if (matches_locked(info, f1, t2all, nstates, nact) &&
+        payload->entries.size() == static_cast<size_t>(nstates)) {
+      next->entries = payload->entries;
+    } else {
+      next->entries.resize(static_cast<size_t>(nstates));
+    }
+    for (int k = 0; k < nstates && static_cast<size_t>(k) < newly_built.size(); ++k) {
+      if (newly_built[static_cast<size_t>(k)].valid)
+        next->entries[static_cast<size_t>(k)] = newly_built[static_cast<size_t>(k)];
+    }
+    const std::shared_ptr<const CIWfn> cur_ciwfn = (info && nact > 0) ? info->ciwfn() : std::shared_ptr<const CIWfn>();
+    ciwfn_key = cur_ciwfn;
+    had_ciwfn = static_cast<bool>(cur_ciwfn);
+    f1_key = f1;
+    t2_keys.resize(static_cast<size_t>(nstates));
+    for (int k = 0; k < nstates; ++k)
+      t2_keys[k] = t2all[k]->at(k);
+    cached_nact = nact;
+    payload = std::move(next);
+  }
+};
 
 struct ScopedFactoredDeci {
   const bagel::SMITH::MSCASPT2::MSCASPT2* owner = nullptr;
@@ -648,6 +757,8 @@ bool can_use_direct_den1_aibj(
     const std::vector<std::shared_ptr<MultiTensor>>& lall,
     const std::vector<std::shared_ptr<MultiTensor>>& t2all,
     const int nstates) {
+  if (dynamic_cast<const ::bagel::SMITH::MSCASPT2::AibjStreamDen1Tensor*>(&Den1) != nullptr)
+    return false;
   if (nstates <= 0 || mpi__->size() != 1 || !Den1.allocated() || !Den1.storage_window().is_local_storage())
     return false;
   if (static_cast<int>(lall.size()) < nstates || static_cast<int>(t2all.size()) < nstates)
@@ -793,6 +904,1140 @@ bool all_finite_vecrdm(const VecRdmPtr& vec) {
   }
   return true;
 }
+
+std::shared_ptr<::bagel::SMITH::MSCASPT2::AibjStreamDen1Tensor> make_den1_stream_no_aibj(
+    const Tensor& v2,
+    const IndexRange& closed,
+    const IndexRange& active,
+    const IndexRange& virt) {
+  std::unordered_set<size_t> sparse;
+  auto add_key = [&sparse](const Index& i0, const Index& i1, const Index& i2, const Index& i3) {
+    sparse.insert(generate_hash_key(i2, i3, i0, i1));
+  };
+  for (const auto& i2 : active)
+    for (const auto& i0 : active)
+      for (const auto& i3 : virt)
+        for (const auto& i1 : virt)
+          add_key(i0, i1, i2, i3);
+  for (const auto& i0 : active)
+    for (const auto& i3 : virt)
+      for (const auto& i2 : closed)
+        for (const auto& i1 : virt)
+          add_key(i0, i1, i2, i3);
+  for (const auto& i3 : active)
+    for (const auto& i2 : closed)
+      for (const auto& i1 : virt)
+        for (const auto& i0 : closed)
+          add_key(i0, i1, i2, i3);
+  for (const auto& i3 : active)
+    for (const auto& i1 : active)
+      for (const auto& i2 : closed)
+        for (const auto& i0 : closed)
+          add_key(i0, i1, i2, i3);
+  for (const auto& i3 : active)
+    for (const auto& i2 : active)
+      for (const auto& i1 : virt)
+        for (const auto& i0 : closed) {
+          add_key(i0, i1, i2, i3);
+          add_key(i2, i1, i0, i3);
+        }
+  for (const auto& i3 : active)
+    for (const auto& i2 : active)
+      for (const auto& i0 : active)
+        for (const auto& i1 : virt)
+          add_key(i0, i1, i2, i3);
+  for (const auto& i3 : active)
+    for (const auto& i1 : active)
+      for (const auto& i0 : active)
+        for (const auto& i2 : closed)
+          add_key(i0, i1, i2, i3);
+  return std::make_shared<::bagel::SMITH::MSCASPT2::AibjStreamDen1Tensor>(v2.indexrange(), sparse);
+}
+
+// ============================================================================
+// Wave 2 Zero-aibj Pass 3: Single RI-Streamed Fused Contraction across all N
+// states for a gradient target (targetJ, targetI):
+//   - tl_norm_aibj[s] = <T_D^(s) | D^2 | L_D^(s)>
+//   - dshift_aibj diagonal (exact fast_dshift_aibj)
+//   - den2_aibj (exact fast_density_deci Pass 2A + Pass 2B)
+//   - deci_aibj (exact deci3(T)_caca, deci3(L)_caca, deci2_caca, + all 22 deciq caca tasks)
+//   - fullks_aibj(Q, c, v) (exact 0.5-scaled Fused-Y contraction B_cv * Den1_aibj)
+// Zero full aibj allocation (c^2 v^2 never materialized).
+// ============================================================================
+struct AibjPass3Result {
+  bool active = false;
+  std::vector<double> tl_norm_aibj;
+  std::vector<double> dshift_diag;              // length nmo = C + A + V
+  std::vector<double> den2_add;                 // nmo * nmo col-major
+  std::vector<double> deci3_d0_T;               // length nstates
+  std::vector<double> deci_delta_d0;            // length nstates (post Z+A(Z))
+  std::vector<std::vector<double>> deci_delta_d1; // [nstates][A*A] (post Z+A(Z))
+  std::shared_ptr<std::vector<double>> fullks_aibj;
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void pass3_recover_aibj_simd(
+    const size_t C, const size_t n1, const size_t n3,
+    const double* ec, const double* ev1, const double* ev3,
+    const double e0loc, const double shift2, const double bd_lam_scale,
+    const double* V01, const double* HT01, const double* HL01,
+    double* to_inout, double* tr, double* lo_inout, double* lr) {
+  // On entry: to_inout holds HT10^T and lo_inout holds HL10^T (already contiguous in (i0, j1, i2, j3)).
+  for (size_t j3 = 0; j3 < n3; ++j3) {
+    const double e3 = ev3[j3];
+    for (size_t i2 = 0; i2 < C; ++i2) {
+      const double e32 = e3 - ec[i2];
+      for (size_t j1 = 0; j1 < n1; ++j1) {
+        const double e321 = e32 + ev1[j1];
+        const size_t col = C * (j1 + n1 * (i2 + C * j3));
+        const double* vp = V01 + col;
+        const double* ht0p = HT01 + col;
+        const double* hl0p = HL01 + col;
+        double* top = to_inout + col;
+        double* trp = tr + col;
+        double* lop = lo_inout + col;
+        double* lrp = lr + col;
+#ifdef _OPENMP
+        #pragma omp simd
+#endif
+        for (size_t i0 = 0; i0 < C; ++i0) {
+          const double D = e321 - ec[i0];
+          const double inv_dd = 1.0 / (D * (D + e0loc) + shift2);
+          const double uT = ht0p[i0] + top[i0];
+          const double uL = hl0p[i0] + lop[i0];
+          const double tov = -(0.5 * vp[i0] + uT) * inv_dd;
+          const double lov = -(bd_lam_scale * tov + uL) * inv_dd;
+          top[i0] = tov;
+          trp[i0] = D * tov;
+          lop[i0] = lov;
+          lrp[i0] = D * lov;
+        }
+      }
+    }
+  }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void pass3_accum_spin_and_scalars_simd(
+    const size_t C, const size_t A,
+    const size_t n1, const size_t o1, const size_t n3, const size_t o3,
+    const double* ec, const double* ev3,
+    const double ws, const double shift2, const double e0_s,
+    const bool need_den2, const bool need_deci,
+    const double* V01, const double* to, const double* tr,
+    const double* lo, const double* lr,
+    double* tr_T, double* lr_T, double* lo_T,
+    double* Tsp, double* Lsp, double* W01_sum, double* ds_p,
+    double& tl_loc, double& s208_loc,
+    double& d3T_loc, double& d3L_loc, double& d2_loc, double& dqf_loc) {
+  tl_loc = 0.0;
+  s208_loc = 0.0;
+  d3T_loc = 0.0;
+  d3L_loc = 0.0;
+  d2_loc = 0.0;
+  dqf_loc = 0.0;
+  const size_t S = C * n1;
+  const bool do_deci = need_deci && (A > 0);
+  const double two_ws = 2.0 * ws;
+  constexpr size_t B = 8;
+
+  for (size_t j3 = 0; j3 < n3; ++j3) {
+    const double ev3_j = ev3[j3];
+    double ds_a3 = 0.0;
+    for (size_t j1 = 0; j1 < n1; ++j1) {
+      const size_t base = C * (j1 + n1 * (C * j3));
+      // L1/L2-blocked 8x8 transpose of (i0, i2) -> X_T[i0 + C * i2] = X[base + i0 * S + i2]
+      for (size_t b2 = 0; b2 < C; b2 += B) {
+        const size_t e2 = std::min(b2 + B, C);
+        for (size_t b0 = 0; b0 < C; b0 += B) {
+          const size_t e0 = std::min(b0 + B, C);
+          for (size_t r = b0; r < e0; ++r) {
+            const size_t roff = base + r * S;
+            const double* sr_tr = tr + roff;
+            const double* sr_lr = lr + roff;
+            const double* sr_lo = lo + roff;
+            for (size_t c = b2; c < e2; ++c) {
+              const size_t tidx = r + C * c;
+              tr_T[tidx] = sr_tr[c];
+              lr_T[tidx] = sr_lr[c];
+              lo_T[tidx] = sr_lo[c];
+            }
+          }
+        }
+      }
+
+      double ds_j1_tot = 0.0;
+      for (size_t i2 = 0; i2 < C; ++i2) {
+        const double ec2_ev3 = ec[i2] + ev3_j;
+        const size_t col = base + i2 * S;
+        const double* vp = V01 + col;
+        const double* top = to + col;
+        const double* trp = tr + col;
+        const double* lop = lo + col;
+        const double* lrp = lr + col;
+        const double* tr1p = tr_T + C * i2;
+        const double* lr1p = lr_T + C * i2;
+        const double* lo1p = lo_T + C * i2;
+        double* tspp = Tsp + col;
+        double* lspp = Lsp + col;
+        double* w01p = (need_den2 && W01_sum) ? (W01_sum + col) : nullptr;
+        double ds_row = 0.0;
+        double tl_row = 0.0, s208_row = 0.0;
+        if (w01p && do_deci) {
+          double d3T_r = 0.0, d3L_r = 0.0, d2_r = 0.0, dqf_r = 0.0;
+#ifdef _OPENMP
+          #pragma omp simd reduction(+:ds_row,tl_row,s208_row,d3T_r,d3L_r,d2_r,dqf_r)
+#endif
+          for (size_t i0 = 0; i0 < C; ++i0) {
+            const double tr0 = trp[i0], tr1 = tr1p[i0];
+            const double lr0 = lrp[i0], lr1 = lr1p[i0];
+            const double to0 = top[i0];
+            const double lo0 = lop[i0], lo1 = lo1p[i0];
+            const double lh0 = lr0 + ws * tr0;
+            const double lh1 = lr1 + ws * tr1;
+            const double tsp_v = 2.0 * tr0 - tr1;
+            const double lsp_v = 2.0 * lh0 - lh1;
+            tspp[i0] = tsp_v;
+            lspp[i0] = lsp_v;
+            const double ld2_0 = lr0 + two_ws * tr0;
+            const double ld2_1 = lr1 + two_ws * tr1;
+            w01p[i0] += 4.0 * ld2_0 - 2.0 * ld2_1;
+            tl_row += (8.0 * tr0 - 4.0 * tr1) * lr0;
+            const double lam = shift2 * (8.0 * lo0 - 4.0 * lo1) * to0;
+            ds_p[i0] += lam;
+            ds_row += lam;
+            s208_row += 4.0 * tr0 * lsp_v;
+            const double v0 = vp[i0];
+            d3T_r += v0 * (16.0 * tr0 + 4.0 * tr1);
+            d3L_r += v0 * (16.0 * lr0 + 4.0 * lr1);
+            d2_r += e0_s * tr0 * (64.0 * lh0 + 16.0 * lh1);
+            dqf_r += ec2_ev3 * (256.0 * tr0 * lh0 + 64.0 * tr1 * lh0);
+          }
+          d3T_loc += d3T_r;
+          d3L_loc += d3L_r;
+          d2_loc += d2_r;
+          dqf_loc += dqf_r;
+        } else {
+          double d3T_r = 0.0, d3L_r = 0.0, d2_r = 0.0, dqf_r = 0.0;
+#ifdef _OPENMP
+          #pragma omp simd reduction(+:ds_row,tl_row,s208_row,d3T_r,d3L_r,d2_r,dqf_r)
+#endif
+          for (size_t i0 = 0; i0 < C; ++i0) {
+            const double tr0 = trp[i0], tr1 = tr1p[i0];
+            const double lr0 = lrp[i0], lr1 = lr1p[i0];
+            const double to0 = top[i0];
+            const double lo0 = lop[i0], lo1 = lo1p[i0];
+            const double lh0 = lr0 + ws * tr0;
+            const double lh1 = lr1 + ws * tr1;
+            const double tsp_v = 2.0 * tr0 - tr1;
+            const double lsp_v = 2.0 * lh0 - lh1;
+            tspp[i0] = tsp_v;
+            lspp[i0] = lsp_v;
+            if (w01p) {
+              const double ld2_0 = lr0 + two_ws * tr0;
+              const double ld2_1 = lr1 + two_ws * tr1;
+              w01p[i0] += 4.0 * ld2_0 - 2.0 * ld2_1;
+            }
+            tl_row += (8.0 * tr0 - 4.0 * tr1) * lr0;
+            const double lam = shift2 * (8.0 * lo0 - 4.0 * lo1) * to0;
+            ds_p[i0] += lam;
+            ds_row += lam;
+            s208_row += 4.0 * tr0 * lsp_v;
+            if (do_deci) {
+              const double v0 = vp[i0];
+              d3T_r += v0 * (16.0 * tr0 + 4.0 * tr1);
+              d3L_r += v0 * (16.0 * lr0 + 4.0 * lr1);
+              d2_r += e0_s * tr0 * (64.0 * lh0 + 16.0 * lh1);
+              dqf_r += ec2_ev3 * (256.0 * tr0 * lh0 + 64.0 * tr1 * lh0);
+            }
+          }
+          if (do_deci) {
+            d3T_loc += d3T_r;
+            d3L_loc += d3L_r;
+            d2_loc += d2_r;
+            dqf_loc += dqf_r;
+          }
+        }
+        tl_loc += tl_row;
+        s208_loc += s208_row;
+        ds_p[i2] += ds_row;
+        ds_j1_tot += ds_row;
+      }
+      ds_p[C + A + o1 + j1] -= ds_j1_tot;
+      ds_a3 += ds_j1_tot;
+    }
+    ds_p[C + A + o3 + j3] -= ds_a3;
+  }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void pass3_unpack_xvcv_contiguous(
+    const std::vector<Index>& ablocks,
+    const std::vector<Index>& cblocks,
+    const Index& ba2, const Index& ba4,
+    const size_t A, const size_t C, const size_t n1, const size_t n3,
+    const size_t a_off, const size_t c_off,
+    const ::bagel::SMITH::MSCASPT2::fast_dd::impl::LinearTensorView& tv,
+    const ::bagel::SMITH::MSCASPT2::fast_dd::impl::LinearTensorView& lv,
+    double* T_xvcv, double* L_xvcv) {
+  // Layout of T_xvcv / L_xvcv: A x (n1 * C * n3), i.e. (x, j1, i2, j3) matching
+  // (bx1, ba2, bc2, ba4) directly so single-block active_ uses pure contiguous memcpy!
+  const double alp = lv.alpha;
+  const size_t An1 = A * n1;
+  for (size_t ibx = 0; ibx < ablocks.size(); ++ibx) {
+    const Index& bx1 = ablocks[ibx];
+    const size_t ox1 = bx1.offset() - a_off;
+    const size_t nx1 = bx1.size();
+    const bool full_a = (nx1 == A && ox1 == 0);
+    for (size_t ibc = 0; ibc < cblocks.size(); ++ibc) {
+      const Index& bc2 = cblocks[ibc];
+      const size_t nc2 = bc2.size();
+      const size_t o2c = bc2.offset() - c_off;
+      const double *pa = nullptr, *pb = nullptr;
+      size_t sz4 = 0;
+      if (tv.get_ptrs_4d(bx1, ba2, bc2, ba4, pa, pb, sz4) && pa) {
+        if (full_a) {
+          const size_t chunk = An1 * nc2;
+          for (size_t j3 = 0; j3 < n3; ++j3)
+            std::copy_n(pa + chunk * j3, chunk, T_xvcv + An1 * (o2c + C * j3));
+        } else {
+          for (size_t j3 = 0; j3 < n3; ++j3)
+            for (size_t j2c = 0; j2c < nc2; ++j2c)
+              for (size_t j1 = 0; j1 < n1; ++j1) {
+                const double* sp = pa + nx1 * (j1 + n1 * (j2c + nc2 * j3));
+                double* dp = T_xvcv + ox1 + A * (j1 + n1 * ((o2c + j2c) + C * j3));
+                std::copy_n(sp, nx1, dp);
+              }
+        }
+      }
+      if (lv.get_ptrs_4d(bx1, ba2, bc2, ba4, pa, pb, sz4)) {
+        if (full_a) {
+          const size_t chunk = An1 * nc2;
+          for (size_t j3 = 0; j3 < n3; ++j3) {
+            double* dp = L_xvcv + An1 * (o2c + C * j3);
+            if (pa && pb) {
+              const double* spa = pa + chunk * j3;
+              const double* spb = pb + chunk * j3;
+#ifdef _OPENMP
+              #pragma omp simd
+#endif
+              for (size_t idx = 0; idx < chunk; ++idx) dp[idx] = spa[idx] + alp * spb[idx];
+            } else if (pa) {
+              std::copy_n(pa + chunk * j3, chunk, dp);
+            } else if (pb) {
+              const double* spb = pb + chunk * j3;
+#ifdef _OPENMP
+              #pragma omp simd
+#endif
+              for (size_t idx = 0; idx < chunk; ++idx) dp[idx] = alp * spb[idx];
+            }
+          }
+        } else {
+          for (size_t j3 = 0; j3 < n3; ++j3)
+            for (size_t j2c = 0; j2c < nc2; ++j2c)
+              for (size_t j1 = 0; j1 < n1; ++j1) {
+                const size_t soff = nx1 * (j1 + n1 * (j2c + nc2 * j3));
+                double* dp = L_xvcv + ox1 + A * (j1 + n1 * ((o2c + j2c) + C * j3));
+                if (pa && pb) {
+                  for (size_t jx1 = 0; jx1 < nx1; ++jx1) dp[jx1] = pa[soff + jx1] + alp * pb[soff + jx1];
+                } else if (pa) {
+                  std::copy_n(pa + soff, nx1, dp);
+                } else if (pb) {
+                  for (size_t jx1 = 0; jx1 < nx1; ++jx1) dp[jx1] = alp * pb[soff + jx1];
+                }
+              }
+        }
+      }
+    }
+  }
+}
+
+AibjPass3Result eval_aibj_pass3_target(
+    const ::bagel::SMITH::CASPT2::AibjBcvStore& bcv,
+    const std::shared_ptr<const SMITH_Info<double>>& info,
+    const std::shared_ptr<const Matrix>& heff,
+    const std::vector<double>& e0all,
+    const Tensor& f1,
+    const std::shared_ptr<const Denom<double>>& denom,
+    const std::shared_ptr<Orthogonal_Basis>& t_orth,
+    const std::shared_ptr<Orthogonal_Basis>& l_orth,
+    const std::vector<std::shared_ptr<MultiTensor>>& t2all,
+    const std::vector<std::shared_ptr<MultiTensor>>& lall,
+    const std::shared_ptr<Vec<Tensor>>& rdm0all,
+    const std::shared_ptr<Vec<Tensor>>& rdm1all,
+    const std::shared_ptr<Vec<Tensor>>& rdm2all,
+    const std::shared_ptr<Vec<Tensor>>& rdm3all,
+    const IndexRange& closed,
+    const IndexRange& active,
+    const IndexRange& virt,
+    const int nstates,
+    const int targetJ,
+    const int targetI,
+    const bool need_den2,
+    const bool need_deci) {
+  namespace fdd_impl = ::bagel::SMITH::MSCASPT2::fast_dd::impl;
+  AibjPass3Result res;
+  const size_t C = static_cast<size_t>(closed.size());
+  const size_t A = static_cast<size_t>(active.size());
+  const size_t V = static_cast<size_t>(virt.size());
+  const size_t nmo = C + A + V;
+  const size_t q = bcv.naux();
+  const size_t nst = static_cast<size_t>(nstates);
+  const double shift2 = info->shift() * info->shift();
+
+  res.active = true;
+  res.tl_norm_aibj.assign(nst, 0.0);
+  res.dshift_diag.assign(nmo, 0.0);
+  res.den2_add.assign(nmo * nmo, 0.0);
+  res.deci3_d0_T.assign(nst, 0.0);
+  res.deci_delta_d0.assign(nst, 0.0);
+  res.deci_delta_d1.assign(nst, std::vector<double>(A * A, 0.0));
+  if (need_den2)
+    res.fullks_aibj = std::make_shared<std::vector<double>>(bcv.total_elements(), 0.0);
+  if (C == 0 || V == 0 || nst == 0) return res;
+
+  const auto dv_all = t_orth->denom_view();
+  if (!dv_all || !denom)
+    throw std::runtime_error("eval_aibj_pass3_target requires DenominatorView and Denom");
+
+  const auto& cblocks = closed.range();
+  const auto& ablocks = active.range();
+  const auto& vblocks = virt.range();
+  const size_t ncb = cblocks.size();
+  const size_t nvb = vblocks.size();
+  const size_t c_off = cblocks.front().offset();
+  const size_t a_off = A > 0 ? ablocks.front().offset() : 0;
+  const size_t v_off = vblocks.front().offset();
+
+  // 1. Unpack small Fock subblocks (f1_act, f1_ca, f1_ac, f1_va, f1_av, f1_cv, f1_vc)
+  auto unpack_f1_block = [&](const IndexRange& r0, const IndexRange& r1, std::vector<double>& dst) {
+    const size_t nr = static_cast<size_t>(r0.size());
+    const size_t nc_r = static_cast<size_t>(r1.size());
+    dst.assign(nr * nc_r, 0.0);
+    if (nr == 0 || nc_r == 0) return;
+    const double* fbase = f1.storage_window().local_data();
+    const size_t o0_base = r0.front().offset();
+    const size_t o1_base = r1.front().offset();
+    for (const auto& b1 : r1.range()) {
+      const size_t o1 = b1.offset() - o1_base, n1 = b1.size();
+      for (const auto& b0 : r0.range()) {
+        size_t foff = 0, fsz = 0;
+        if (!fdd_impl::locate_2d(f1, b0, b1, foff, fsz)) continue;
+        const size_t o0 = b0.offset() - o0_base, n0 = b0.size();
+        const double* src = fbase + foff;
+        for (size_t j1 = 0; j1 < n1; ++j1)
+          std::copy_n(src + n0 * j1, n0, dst.data() + o0 + nr * (o1 + j1));
+      }
+    }
+  };
+  std::vector<double> f1_act, f1_ca, f1_ac, f1_va, f1_av, f1_cv, f1_vc;
+  unpack_f1_block(active, active, f1_act);
+  if (need_deci && A > 0) {
+    unpack_f1_block(closed, active, f1_ca);
+    unpack_f1_block(active, closed, f1_ac);
+    unpack_f1_block(virt, active, f1_va);
+    unpack_f1_block(active, virt, f1_av);
+    unpack_f1_block(closed, virt, f1_cv);
+    unpack_f1_block(virt, closed, f1_vc);
+  }
+  bool has_f1_cv = false;
+  if (need_deci && A > 0) {
+    for (double val : f1_cv) if (std::abs(val) > 1.0e-15) { has_f1_cv = true; break; }
+    if (!has_f1_cv)
+      for (double val : f1_vc) if (std::abs(val) > 1.0e-15) { has_f1_cv = true; break; }
+  }
+
+  // 2. Per-state OrthogonalResidualContext + PreparedAibjState + RDM1/M_T/M_L
+  std::vector<::bagel::SMITH::CASPT2::OrthogonalResidualContext> ctxs(nst);
+  std::vector<::bagel::SMITH::CASPT2::OrthogonalResidualContext::PreparedAibjState> prep_T(nst), prep_L(nst);
+  std::vector<double> w_state(nst, 0.0);
+  std::vector<double> r0_st(nst, 0.0);
+  std::vector<std::vector<double>> G65_st(nst), G16T_st(nst), M_T_st(nst), M_L_st(nst);
+  std::vector<fdd_impl::LinearTensorView> tv_st, lv_st;
+  tv_st.reserve(nst);
+  lv_st.reserve(nst);
+
+  const size_t A2 = A * A;
+  for (size_t s = 0; s < nst; ++s) {
+    const int si = static_cast<int>(s);
+    w_state[s] = (*heff)(si, targetJ) * (*heff)(si, targetI);
+    const auto r0t = rdm0all->at(si, si);
+    const auto r1t = rdm1all->at(si, si);
+    const auto r2t = rdm2all->at(si, si);
+    const auto r3t = rdm3all->at(si, si);
+
+    r0_st[s] = fdd_impl::unpack_rdm0(r0t.get());
+    std::vector<double> r1_flat;
+    fdd_impl::unpack_rdm1(r1t.get(), A, r1_flat);
+
+    double e0loc_sum = 0.0;
+    for (size_t x1 = 0; x1 < A; ++x1)
+      for (size_t x0 = 0; x0 < A; ++x0)
+        e0loc_sum += f1_act[x0 + A * x1] * r1_flat[x0 + A * x1];
+    const double e0loc_diag = e0loc_sum - e0all[s];
+
+    if (!ctxs[s].init(si, f1, *r1t, *r2t, *r3t, *denom, *dv_all,
+                      closed, active, virt, e0loc_diag, shift2))
+      throw std::runtime_error("eval_aibj_pass3_target: OrthogonalResidualContext::init failed");
+
+    ctxs[s].prepare_aibj_state(t_orth->data(si).get(), prep_T[s]);
+    ctxs[s].prepare_aibj_state(l_orth->data(si).get(), prep_L[s]);
+
+    G65_st[s].assign(A2, 0.0);
+    G16T_st[s].assign(A2, 0.0);
+    for (size_t x0 = 0; x0 < A; ++x0)
+      for (size_t x1 = 0; x1 < A; ++x1) {
+        const double r1_10 = r1_flat[x1 + A * x0];
+        const double r1_01 = r1_flat[x0 + A * x1];
+        G65_st[s][x1 + A * x0] = r1_10;
+        G16T_st[s][x1 + A * x0] = ((x0 == x1) ? (2.0 * r0_st[s]) : 0.0) - r1_01;
+      }
+
+    const Tensor& td = *t2all[s]->at(si);
+    const Tensor& ld = *lall[s]->at(si);
+    tv_st.emplace_back(td, 0.0, nullptr);
+    lv_st.emplace_back(ld, w_state[s], &td);
+
+    // Precompute M_T(C, V) and M_L(C, V) matching fast_density_deci.h Pass 1C exact formula
+    M_T_st[s].assign(C * V, 0.0);
+    M_L_st[s].assign(C * V, 0.0);
+    if (A > 0) {
+      const auto& tv = tv_st[s];
+      const auto& lv = lv_st[s];
+      const double alp = lv.alpha;
+      for (const auto& ba : vblocks) {
+        const size_t na = ba.size(), ao = ba.offset() - v_off;
+        for (const auto& bc : cblocks) {
+          const size_t nc_b = bc.size(), co = bc.offset() - c_off;
+          const size_t nca = nc_b * na;
+          std::vector<double> T_airs(A2 * nca, 0.0), T_arbs(A2 * nca, 0.0);
+          std::vector<double> L_airs(A2 * nca, 0.0), L_arbs(A2 * nca, 0.0);
+          for (const auto& bx1 : ablocks) {
+            const size_t o1 = bx1.offset() - a_off, n1b = bx1.size();
+            for (const auto& bx0 : ablocks) {
+              const size_t o0 = bx0.offset() - a_off, n0b = bx0.size();
+              const double *pa = nullptr, *pb = nullptr;
+              size_t sz = 0;
+              // xvcx: (bx0, ba, bc, bx1)
+              if (tv.get_ptrs_4d(bx0, ba, bc, bx1, pa, pb, sz) && pa) {
+                for (size_t jx1 = 0; jx1 < n1b; ++jx1)
+                  for (size_t jc = 0; jc < nc_b; ++jc)
+                    for (size_t ja = 0; ja < na; ++ja) {
+                      const size_t soff = n0b * (ja + na * (jc + nc_b * jx1));
+                      std::copy_n(pa + soff, n0b,
+                                  T_airs.data() + o0 + A * (o1 + jx1) + A2 * (jc + nc_b * ja));
+                    }
+              }
+              if (lv.get_ptrs_4d(bx0, ba, bc, bx1, pa, pb, sz)) {
+                for (size_t jx1 = 0; jx1 < n1b; ++jx1)
+                  for (size_t jc = 0; jc < nc_b; ++jc)
+                    for (size_t ja = 0; ja < na; ++ja) {
+                      const size_t soff = n0b * (ja + na * (jc + nc_b * jx1));
+                      double* dp = L_airs.data() + o0 + A * (o1 + jx1) + A2 * (jc + nc_b * ja);
+                      if (pa && pb) {
+                        for (size_t jx0 = 0; jx0 < n0b; ++jx0) dp[jx0] = pa[soff + jx0] + alp * pb[soff + jx0];
+                      } else if (pa) {
+                        std::copy_n(pa + soff, n0b, dp);
+                      } else {
+                        for (size_t jx0 = 0; jx0 < n0b; ++jx0) dp[jx0] = alp * pb[soff + jx0];
+                      }
+                    }
+              }
+              // cvxx: (bc, ba, bx0, bx1)
+              if (tv.get_ptrs_4d(bc, ba, bx0, bx1, pa, pb, sz) && pa) {
+                for (size_t jx1 = 0; jx1 < n1b; ++jx1)
+                  for (size_t jx0 = 0; jx0 < n0b; ++jx0)
+                    for (size_t ja = 0; ja < na; ++ja) {
+                      const size_t soff = nc_b * (ja + na * (jx0 + n0b * jx1));
+                      const size_t p = (o0 + jx0) + A * (o1 + jx1);
+                      for (size_t jc = 0; jc < nc_b; ++jc)
+                        T_arbs[p + A2 * (jc + nc_b * ja)] = pa[soff + jc];
+                    }
+              }
+              if (lv.get_ptrs_4d(bc, ba, bx0, bx1, pa, pb, sz)) {
+                for (size_t jx1 = 0; jx1 < n1b; ++jx1)
+                  for (size_t jx0 = 0; jx0 < n0b; ++jx0)
+                    for (size_t ja = 0; ja < na; ++ja) {
+                      const size_t soff = nc_b * (ja + na * (jx0 + n0b * jx1));
+                      const size_t p = (o0 + jx0) + A * (o1 + jx1);
+                      if (pa && pb) {
+                        for (size_t jc = 0; jc < nc_b; ++jc)
+                          L_arbs[p + A2 * (jc + nc_b * ja)] = pa[soff + jc] + alp * pb[soff + jc];
+                      } else if (pa) {
+                        for (size_t jc = 0; jc < nc_b; ++jc)
+                          L_arbs[p + A2 * (jc + nc_b * ja)] = pa[soff + jc];
+                      } else {
+                        for (size_t jc = 0; jc < nc_b; ++jc)
+                          L_arbs[p + A2 * (jc + nc_b * ja)] = alp * pb[soff + jc];
+                      }
+                    }
+              }
+            }
+          }
+          for (size_t ja = 0; ja < na; ++ja) {
+            const size_t ag = ao + ja;
+            for (size_t jc = 0; jc < nc_b; ++jc) {
+              const size_t cg = co + jc;
+              const size_t off_ca = A2 * (jc + nc_b * ja);
+              double mt = 0.0, ml = 0.0;
+              for (size_t x1 = 0; x1 < A; ++x1)
+                for (size_t x0 = 0; x0 < A; ++x0) {
+                  const double tc = 2.0 * T_arbs[off_ca + x0 + A * x1] - T_airs[off_ca + x0 + A * x1];
+                  const double lc = 2.0 * L_arbs[off_ca + x0 + A * x1] - L_airs[off_ca + x0 + A * x1];
+                  mt += G65_st[s][x1 + A * x0] * tc;
+                  ml += G65_st[s][x0 + A * x1] * lc;
+                }
+              M_T_st[s][cg + C * ag] = mt;
+              M_L_st[s][cg + C * ag] = ml;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Global accumulators across all (vb1, vb3) tiles
+  std::vector<double> D_cc(C * C, 0.0), D_vv(V * V, 0.0), D_cv(C * V, 0.0), D_vc(V * C, 0.0);
+  std::vector<double> s208_st(nst, 0.0), d0_d3_T_st(nst, 0.0), d0_d3_L_st(nst, 0.0);
+  std::vector<double> d0_d2_st(nst, 0.0), d0_dq_fock_st(nst, 0.0);
+  std::vector<std::vector<double>> I79_st(nst, std::vector<double>(V * A, 0.0));
+  std::vector<std::vector<double>> I190_st(nst, std::vector<double>(A * V, 0.0));
+  std::vector<std::vector<double>> I246_st(nst, std::vector<double>(C * A, 0.0));
+  std::vector<std::vector<double>> I222_st(nst, std::vector<double>(A * C, 0.0));
+  std::vector<std::vector<double>> F_T_st(has_f1_cv ? nst : 0, std::vector<double>(C * V, 0.0));
+  std::vector<std::vector<double>> F_L_st(has_f1_cv ? nst : 0, std::vector<double>(C * V, 0.0));
+
+  const int nth_tot = ::bagel::thread_budget::worker_threads();
+  size_t max_vb_sz = 0;
+  for (size_t vb = 0; vb < nvb; ++vb) max_vb_sz = std::max(max_vb_sz, vblocks[vb].size());
+  const size_t one_tile_bytes = C * max_vb_sz * C * max_vb_sz * sizeof(double);
+  size_t th_cap = 4ull * 1024ull * 1024ull * 1024ull;
+  if (auto* pool = ::bagel::xms_memory::ledger()) {
+    const uint64_t avail = pool->available();
+    if (avail > 0)
+      th_cap = std::min<size_t>(th_cap, std::max<size_t>(512ull * 1024ull * 1024ull, static_cast<size_t>(avail / 4)));
+  }
+  const size_t per_th_bytes = std::max<size_t>(1, 11ull * one_tile_bytes + (need_den2 ? q * C * max_vb_sz * sizeof(double) : 0ull));
+  const int cap_th = std::max<int>(1, static_cast<int>(th_cap / per_th_bytes));
+
+  // Cap D_vv slab buffer (2 * C * max_vb_sz * C * V * 8 per state in chunk) and group vb1 blocks for >95% load balance!
+  const size_t dv_slab_one_state = 2ull * C * max_vb_sz * C * V * sizeof(double);
+  size_t dv_cap = 5ull * 1024ull * 1024ull * 1024ull;
+  if (auto* pool = ::bagel::xms_memory::ledger()) {
+    const uint64_t avail = pool->available();
+    if (avail > 0) dv_cap = std::min<size_t>(dv_cap, static_cast<size_t>(avail / 4));
+  }
+  const size_t s_chunk = std::max<size_t>(1, std::min<size_t>(nst, dv_cap / std::max<size_t>(1, dv_slab_one_state)));
+  const size_t max_g_by_mem = std::max<size_t>(1, dv_cap / std::max<size_t>(1, s_chunk * dv_slab_one_state));
+  const size_t vb1_group = std::max<size_t>(1, std::min<size_t>({nvb, max_g_by_mem, size_t(4)}));
+  const int nth = std::max<int>(1, std::min<int>({nth_tot, cap_th, static_cast<int>(vb1_group * nvb)}));
+
+  // Thread-local accumulators persisted across vb1 groups
+  struct ThreadAccum {
+    std::vector<double> tl_norm, ds_diag, D_cc, D_cv, D_vc;
+    std::vector<double> s208, d0_d3_T, d0_d3_L, d0_d2, d0_dq_fock;
+    std::vector<std::vector<double>> I79, I190, I246, I222, F_T, F_L;
+    std::vector<double> F_tmp;
+    std::vector<double> V01, dxarbi01, dxarbi10, HT01, HT10, HL01, HL10;
+    std::vector<double> to, tr, lo, lr, Tsp, Lsp, W01_sum;
+    std::vector<double> tr_T, lr_T, lo_T, vc_tmp, T_xvcv, L_xvcv, f1_cv_col, f1_vc_col;
+  };
+  std::vector<ThreadAccum> tls(static_cast<size_t>(nth));
+  for (int t = 0; t < nth; ++t) {
+    auto& ta = tls[static_cast<size_t>(t)];
+    ta.tl_norm.assign(nst, 0.0);
+    ta.ds_diag.assign(nmo, 0.0);
+    ta.D_cc.assign(C * C, 0.0);
+    ta.D_cv.assign(C * V, 0.0);
+    ta.D_vc.assign(V * C, 0.0);
+    ta.s208.assign(nst, 0.0);
+    ta.d0_d3_T.assign(nst, 0.0);
+    ta.d0_d3_L.assign(nst, 0.0);
+    ta.d0_d2.assign(nst, 0.0);
+    ta.d0_dq_fock.assign(nst, 0.0);
+    ta.I79.assign(nst, std::vector<double>(V * A, 0.0));
+    ta.I190.assign(nst, std::vector<double>(A * V, 0.0));
+    ta.I246.assign(nst, std::vector<double>(C * A, 0.0));
+    ta.I222.assign(nst, std::vector<double>(A * C, 0.0));
+    ta.tr_T.resize(C * C);
+    ta.lr_T.resize(C * C);
+    ta.lo_T.resize(C * C);
+    if (has_f1_cv) {
+      ta.F_T.assign(nst, std::vector<double>(C * V, 0.0));
+      ta.F_L.assign(nst, std::vector<double>(C * V, 0.0));
+    }
+  }
+
+  std::vector<std::vector<std::vector<double>>> T_cvcx_grp(vb1_group, std::vector<std::vector<double>>(nst));
+  std::vector<std::vector<std::vector<double>>> L_cvcx_grp(vb1_group, std::vector<std::vector<double>>(nst));
+  std::vector<std::vector<std::vector<double>>> M_T_grp(vb1_group, std::vector<std::vector<double>>(nst));
+  std::vector<std::vector<std::vector<double>>> M_L_grp(vb1_group, std::vector<std::vector<double>>(nst));
+  std::vector<std::vector<std::vector<double>>> T_vb1_slab(vb1_group, std::vector<std::vector<double>>(s_chunk));
+  std::vector<std::vector<std::vector<double>>> Lsp_vb1_slab(vb1_group, std::vector<std::vector<double>>(s_chunk));
+  std::unique_ptr<std::mutex[]> vb1_locks(need_den2 ? new std::mutex[vb1_group] : nullptr);
+
+  for (size_t vb1_base = 0; vb1_base < nvb; vb1_base += vb1_group) {
+    const size_t G = std::min<size_t>(vb1_group, nvb - vb1_base);
+
+    // Pre-gather M_T_grp, M_L_grp, T_cvcx_grp, L_cvcx_grp ONCE per (g, state)
+    for (size_t g = 0; g < G; ++g) {
+      const size_t vb1 = vb1_base + g;
+      const Index& ba2 = vblocks[vb1];
+      const size_t n1 = ba2.size();
+      const size_t o1 = ba2.offset() - v_off;
+      const size_t K_vb1 = C * n1 * C;
+      for (size_t s = 0; s < nst; ++s) {
+        M_T_grp[g][s].resize(C * n1);
+        M_L_grp[g][s].resize(C * n1);
+        for (size_t j1 = 0; j1 < n1; ++j1) {
+          std::copy_n(M_T_st[s].data() + C * (o1 + j1), C, M_T_grp[g][s].data() + C * j1);
+          std::copy_n(M_L_st[s].data() + C * (o1 + j1), C, M_L_grp[g][s].data() + C * j1);
+        }
+        T_cvcx_grp[g][s].assign(K_vb1 * A, 0.0);
+        L_cvcx_grp[g][s].assign(K_vb1 * A, 0.0);
+        if (A > 0) {
+          const auto& tv = tv_st[s];
+          const auto& lv = lv_st[s];
+          const double alp = lv.alpha;
+          for (const auto& bx0 : ablocks) {
+            const size_t ox0 = bx0.offset() - a_off, nx0 = bx0.size();
+            for (const auto& bc3 : cblocks) {
+              const size_t nc3 = bc3.size(), o3c = bc3.offset() - c_off;
+              for (const auto& bc1 : cblocks) {
+                const size_t nc1 = bc1.size(), o1c = bc1.offset() - c_off;
+                const double *pa = nullptr, *pb = nullptr;
+                size_t sz = 0;
+                if (tv.get_ptrs_4d(bc1, ba2, bc3, bx0, pa, pb, sz) && pa) {
+                  for (size_t jx0 = 0; jx0 < nx0; ++jx0)
+                    for (size_t j3c = 0; j3c < nc3; ++j3c)
+                      for (size_t j1 = 0; j1 < n1; ++j1) {
+                        const size_t soff = nc1 * (j1 + n1 * (j3c + nc3 * jx0));
+                        double* dp = T_cvcx_grp[g][s].data() + o1c + C * (j1 + n1 * (o3c + j3c)) + K_vb1 * (ox0 + jx0);
+                        std::copy_n(pa + soff, nc1, dp);
+                      }
+                }
+                if (lv.get_ptrs_4d(bc1, ba2, bc3, bx0, pa, pb, sz)) {
+                  for (size_t jx0 = 0; jx0 < nx0; ++jx0)
+                    for (size_t j3c = 0; j3c < nc3; ++j3c)
+                      for (size_t j1 = 0; j1 < n1; ++j1) {
+                        const size_t soff = nc1 * (j1 + n1 * (j3c + nc3 * jx0));
+                        double* dp = L_cvcx_grp[g][s].data() + o1c + C * (j1 + n1 * (o3c + j3c)) + K_vb1 * (ox0 + jx0);
+                        if (pa && pb) {
+                          for (size_t j1c = 0; j1c < nc1; ++j1c) dp[j1c] = pa[soff + j1c] + alp * pb[soff + j1c];
+                        } else if (pa) {
+                          std::copy_n(pa + soff, nc1, dp);
+                        } else if (pb) {
+                          for (size_t j1c = 0; j1c < nc1; ++j1c) dp[j1c] = alp * pb[soff + j1c];
+                        }
+                      }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    for (size_t s0 = 0; s0 < nst; s0 += s_chunk) {
+      const size_t sc = std::min<size_t>(s_chunk, nst - s0);
+      for (size_t g = 0; g < G; ++g) {
+        const size_t K_vb1 = C * vblocks[vb1_base + g].size() * C;
+        for (size_t ds = 0; ds < sc; ++ds) {
+          T_vb1_slab[g][ds].resize(K_vb1 * V);
+          Lsp_vb1_slab[g][ds].resize(K_vb1 * V);
+        }
+      }
+
+      const size_t ntasks = G * nvb;
+      const bool run_omp = (nth > 1 && ntasks >= 2);
+      ::bagel::thread_budget::ParallelExceptionSlot exc;
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(nth) proc_bind(close) if (run_omp)
+#endif
+      {
+        ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(run_omp ? 1 : nth_tot);
+#ifdef _OPENMP
+        const int tid = run_omp ? omp_get_thread_num() : 0;
+#else
+        const int tid = 0;
+#endif
+        auto& ta = tls[static_cast<size_t>(tid)];
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 1)
+#endif
+        for (size_t tidx = 0; tidx < ntasks; ++tidx) {
+          if (exc.has_exception()) continue;
+          exc.run([&]() {
+            const size_t g = tidx / nvb;
+            const size_t vb3 = tidx % nvb;
+            const size_t vb1 = vb1_base + g;
+            const Index& ba2 = vblocks[vb1];
+            const Index& ba4 = vblocks[vb3];
+            const size_t n1 = ba2.size();
+            const size_t o1 = ba2.offset() - v_off;
+            const size_t n3 = ba4.size();
+            const size_t o3 = ba4.offset() - v_off;
+            const size_t K_vb1 = C * n1 * C;
+            const size_t sz = K_vb1 * n3;
+            const size_t K_rest = n1 * C * n3;
+
+            // Direct packed vblock_ptr(vb) -> ONE wide BLAS-3 DGEMM builds V01(C*n1, C*n3)!
+            const double* B1_ptr = bcv.vblock_ptr(vb1);
+            const double* B3_ptr = bcv.vblock_ptr(vb3);
+            ta.V01.resize(sz);
+            dgemm_("T", "N", static_cast<int>(C * n1), static_cast<int>(C * n3), static_cast<int>(q),
+                   1.0, B1_ptr, static_cast<int>(q),
+                   B3_ptr, static_cast<int>(q),
+                   0.0, ta.V01.data(), static_cast<int>(C * n1));
+
+            if (need_den2) ta.W01_sum.assign(sz, 0.0);
+            if (has_f1_cv) {
+              ta.f1_cv_col.resize(C * n3);
+              ta.f1_vc_col.resize(C * n3);
+              for (size_t j3 = 0; j3 < n3; ++j3) {
+                for (size_t i2 = 0; i2 < C; ++i2) {
+                  ta.f1_cv_col[i2 + C * j3] = f1_cv[i2 + C * (o3 + j3)];
+                  ta.f1_vc_col[i2 + C * j3] = f1_vc[(o3 + j3) + V * i2];
+                }
+              }
+            }
+
+            ta.to.resize(sz);
+            ta.tr.resize(sz);
+            ta.lo.resize(sz);
+            ta.lr.resize(sz);
+            ta.Tsp.resize(sz);
+            ta.Lsp.resize(sz);
+            if (A > 0) ta.vc_tmp.resize(C * n3);
+
+            for (size_t ds = 0; ds < sc; ++ds) {
+              const size_t s = s0 + ds;
+              const auto& ctx = ctxs[s];
+              const double* ec = ctx.eig_c();
+              const double* ev1 = ctx.eig_v() + o1;
+              const double* ev3 = ctx.eig_v() + o3;
+              const double e0loc = ctx.e0loc();
+              const double ws = w_state[s];
+              const double bd_lam_scale = -2.0 * shift2 * ws;
+              const double e0_s = e0all[s];
+
+              ctx.eval_H_vpair(prep_T[s], vb1, vb3, ta.dxarbi01, ta.dxarbi10, ta.HT01, ta.HT10);
+              ctx.eval_H_vpair(prep_L[s], vb1, vb3, ta.dxarbi01, ta.dxarbi10, ta.HL01, ta.HL10);
+              // Transpose HT10/HL10 into contiguous (i0, j1, i2, j3) layout inside ta.to/ta.lo for unit-stride SIMD!
+              blas::transpose((vb1 != vb3) ? ta.HT10.data() : ta.HT01.data(),
+                              static_cast<int>(C * n3), static_cast<int>(C * n1), ta.to.data());
+              blas::transpose((vb1 != vb3) ? ta.HL10.data() : ta.HL01.data(),
+                              static_cast<int>(C * n3), static_cast<int>(C * n1), ta.lo.data());
+
+              pass3_recover_aibj_simd(
+                  C, n1, n3, ec, ev1, ev3, e0loc, shift2, bd_lam_scale,
+                  ta.V01.data(), ta.HT01.data(), ta.HL01.data(),
+                  ta.to.data(), ta.tr.data(), ta.lo.data(), ta.lr.data());
+
+              double tl_loc = 0.0, s208_loc = 0.0;
+              double d3T_loc = 0.0, d3L_loc = 0.0, d2_loc = 0.0, dqf_loc = 0.0;
+              pass3_accum_spin_and_scalars_simd(
+                  C, A, n1, o1, n3, o3, ec, ev3, ws, shift2, e0_s, need_den2, need_deci,
+                  ta.V01.data(), ta.to.data(), ta.tr.data(), ta.lo.data(), ta.lr.data(),
+                  ta.tr_T.data(), ta.lr_T.data(), ta.lo_T.data(),
+                  ta.Tsp.data(), ta.Lsp.data(),
+                  need_den2 ? ta.W01_sum.data() : nullptr, ta.ds_diag.data(),
+                  tl_loc, s208_loc, d3T_loc, d3L_loc, d2_loc, dqf_loc);
+              ta.tl_norm[s] += tl_loc;
+              ta.s208[s] += s208_loc;
+              if (need_deci && A > 0) {
+                ta.d0_d3_T[s] += d3T_loc;
+                ta.d0_d3_L[s] += d3L_loc;
+                ta.d0_d2[s] += d2_loc;
+                ta.d0_dq_fock[s] += dqf_loc;
+              }
+
+              // Stage columns [o3..o3+n3) for exact V x V D_vv DGEMM after parallel loop
+              std::copy_n(ta.tr.data(), sz, T_vb1_slab[g][ds].data() + K_vb1 * o3);
+              std::copy_n(ta.Lsp.data(), sz, Lsp_vb1_slab[g][ds].data() + K_vb1 * o3);
+
+              // D_cc directly via particle-exchange symmetry (i0 is already fastest -> ZERO reorder/copy!):
+              //   D_cc(i, j) += -8 * sum_{j1, i2, j3} Lsp(i, j1, i2, j3) * T(j, j1, i2, j3)
+              dgemm_("N", "T", static_cast<int>(C), static_cast<int>(C), static_cast<int>(K_rest),
+                     -8.0, ta.Lsp.data(), static_cast<int>(C),
+                     ta.tr.data(), static_cast<int>(C),
+                     1.0, ta.D_cc.data(), static_cast<int>(C));
+
+              if (A > 0) {
+                const size_t cn1 = C * n1;
+                const size_t cn3 = C * n3;
+                // D_cv & D_vc via single BLAS-2 DGEMV calls (replaces C*n3 scalar ddot_ calls!)
+                dgemv_("T", static_cast<int>(cn1), static_cast<int>(cn3),
+                       2.0, ta.Lsp.data(), static_cast<int>(cn1),
+                       M_T_grp[g][s].data(), 1, 1.0, ta.D_cv.data() + C * o3, 1);
+                dgemv_("T", static_cast<int>(cn1), static_cast<int>(cn3),
+                       2.0, ta.Tsp.data(), static_cast<int>(cn1),
+                       M_L_grp[g][s].data(), 1, 0.0, ta.vc_tmp.data(), 1);
+                for (size_t j3 = 0; j3 < n3; ++j3)
+                  for (size_t i2 = 0; i2 < C; ++i2)
+                    ta.D_vc[(o3 + j3) + V * i2] += ta.vc_tmp[i2 + C * j3];
+
+                // I79(V, A) & I190_193(A, V) via pre-packed T_cvcx_grp & L_cvcx_grp
+                dgemm_("T", "N", static_cast<int>(n3), static_cast<int>(A), static_cast<int>(K_vb1),
+                       2.0, ta.Lsp.data(), static_cast<int>(K_vb1),
+                       T_cvcx_grp[g][s].data(), static_cast<int>(K_vb1),
+                       1.0, ta.I79[s].data() + o3, static_cast<int>(V));
+                dgemm_("T", "N", static_cast<int>(A), static_cast<int>(n3), static_cast<int>(K_vb1),
+                       2.0, L_cvcx_grp[g][s].data(), static_cast<int>(K_vb1),
+                       ta.Tsp.data(), static_cast<int>(K_vb1),
+                       1.0, ta.I190[s].data() + A * o3, static_cast<int>(A));
+
+                // I246(C, A) & I222(A, C) directly via particle-exchange symmetry (ZERO T_2b/Lsp_2b reorder!):
+                ta.T_xvcv.assign(A * K_rest, 0.0);
+                ta.L_xvcv.assign(A * K_rest, 0.0);
+                pass3_unpack_xvcv_contiguous(
+                    ablocks, cblocks, ba2, ba4, A, C, n1, n3, a_off, c_off,
+                    tv_st[s], lv_st[s], ta.T_xvcv.data(), ta.L_xvcv.data());
+                dgemm_("N", "T", static_cast<int>(C), static_cast<int>(A), static_cast<int>(K_rest),
+                       -2.0, ta.Lsp.data(), static_cast<int>(C),
+                       ta.T_xvcv.data(), static_cast<int>(A),
+                       1.0, ta.I246[s].data(), static_cast<int>(C));
+                dgemm_("N", "T", static_cast<int>(A), static_cast<int>(C), static_cast<int>(K_rest),
+                       -2.0, ta.L_xvcv.data(), static_cast<int>(A),
+                       ta.Tsp.data(), static_cast<int>(C),
+                       1.0, ta.I222[s].data(), static_cast<int>(A));
+              }
+
+              // Optional f1(c, v) contraction for deciq I472/I526/I577..I589
+              if (has_f1_cv) {
+                dgemv_("N", static_cast<int>(C * n1), static_cast<int>(C * n3),
+                       1.0, ta.Tsp.data(), static_cast<int>(C * n1),
+                       ta.f1_vc_col.data(), 1, 1.0, ta.F_T[s].data() + C * o1, 1);
+                dgemv_("N", static_cast<int>(C * n1), static_cast<int>(C * n3),
+                       1.0, ta.Lsp.data(), static_cast<int>(C * n1),
+                       ta.f1_cv_col.data(), 1, 1.0, ta.F_L[s].data() + C * o1, 1);
+              }
+            }
+
+            // Fused-Y: F_tmp(Q, C*n1) = B_vb3(Q, C*n3) * W01_sum(C*n1, C*n3)^T -> directly into packed fullks_aibj!
+            if (need_den2) {
+              const size_t f_elems = q * C * n1;
+              ta.F_tmp.resize(f_elems);
+              dgemm_("N", "T", static_cast<int>(q), static_cast<int>(C * n1), static_cast<int>(C * n3),
+                     1.0, B3_ptr, static_cast<int>(q),
+                     ta.W01_sum.data(), static_cast<int>(C * n1),
+                     0.0, ta.F_tmp.data(), static_cast<int>(q));
+              std::lock_guard<std::mutex> lk(vb1_locks[g]);
+              blas::ax_plus_y_n(1.0, ta.F_tmp.data(), f_elems,
+                                res.fullks_aibj->data() + bcv.vblock_offset(vb1));
+            }
+          });
+        }
+      }
+      exc.rethrow_if_any();
+
+      // Exact V x V D_vv BLAS-3 DGEMM using full MKL threads
+      {
+        ::bagel::thread_budget::ScopedMklLocalThreads mkl_all(nth_tot);
+        for (size_t g = 0; g < G; ++g) {
+          const size_t K_vb1 = C * vblocks[vb1_base + g].size() * C;
+          for (size_t ds = 0; ds < sc; ++ds) {
+            dgemm_("T", "N", static_cast<int>(V), static_cast<int>(V), static_cast<int>(K_vb1),
+                   8.0, T_vb1_slab[g][ds].data(), static_cast<int>(K_vb1),
+                   Lsp_vb1_slab[g][ds].data(), static_cast<int>(K_vb1),
+                   1.0, D_vv.data(), static_cast<int>(V));
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Deterministic thread reduction
+  for (int t = 0; t < nth; ++t) {
+    const auto& ta = tls[static_cast<size_t>(t)];
+    for (size_t i = 0; i < nmo; ++i) res.dshift_diag[i] += ta.ds_diag[i];
+    fdd_impl::add_inplace(D_cc, ta.D_cc);
+    fdd_impl::add_inplace(D_cv, ta.D_cv);
+    fdd_impl::add_inplace(D_vc, ta.D_vc);
+    for (size_t s = 0; s < nst; ++s) {
+      res.tl_norm_aibj[s] += ta.tl_norm[s];
+      s208_st[s] += ta.s208[s];
+      d0_d3_T_st[s] += ta.d0_d3_T[s];
+      d0_d3_L_st[s] += ta.d0_d3_L[s];
+      d0_d2_st[s] += ta.d0_d2[s];
+      d0_dq_fock_st[s] += ta.d0_dq_fock[s];
+      fdd_impl::add_inplace(I79_st[s], ta.I79[s]);
+      fdd_impl::add_inplace(I190_st[s], ta.I190[s]);
+      fdd_impl::add_inplace(I246_st[s], ta.I246[s]);
+      fdd_impl::add_inplace(I222_st[s], ta.I222[s]);
+      if (has_f1_cv) {
+        fdd_impl::add_inplace(F_T_st[s], ta.F_T[s]);
+        fdd_impl::add_inplace(F_L_st[s], ta.F_L[s]);
+      }
+    }
+  }
+
+  // 5. Finalize den2 blocks (D_xx, D_xv, D_vx, D_xc, D_cx) and assemble den2_add(nmo, nmo)
+  std::vector<double> D_xx(A * A, 0.0), D_xv(A * V, 0.0), D_vx(V * A, 0.0), D_xc(A * C, 0.0), D_cx(C * A, 0.0);
+  if (A > 0) {
+    ::bagel::thread_budget::ScopedMklLocalThreads mkl_all(nth_tot);
+    for (size_t s = 0; s < nst; ++s) {
+      for (size_t x1 = 0; x1 < A; ++x1)
+        for (size_t x0 = 0; x0 < A; ++x0)
+          D_xx[x0 + A * x1] += s208_st[s] * G65_st[s][x1 + A * x0];
+      dgemm_("N", "T", static_cast<int>(A), static_cast<int>(V), static_cast<int>(A),
+             1.0, G16T_st[s].data(), static_cast<int>(A), I79_st[s].data(), static_cast<int>(V),
+             1.0, D_xv.data(), static_cast<int>(A));
+      dgemm_("T", "N", static_cast<int>(V), static_cast<int>(A), static_cast<int>(A),
+             1.0, I190_st[s].data(), static_cast<int>(A), G16T_st[s].data(), static_cast<int>(A),
+             1.0, D_vx.data(), static_cast<int>(V));
+      dgemm_("T", "N", static_cast<int>(A), static_cast<int>(C), static_cast<int>(A),
+             1.0, G65_st[s].data(), static_cast<int>(A), I222_st[s].data(), static_cast<int>(A),
+             1.0, D_xc.data(), static_cast<int>(A));
+      dgemm_("N", "T", static_cast<int>(C), static_cast<int>(A), static_cast<int>(A),
+             1.0, I246_st[s].data(), static_cast<int>(C), G65_st[s].data(), static_cast<int>(A),
+             1.0, D_cx.data(), static_cast<int>(C));
+    }
+  }
+
+  auto scatter_sub = [&](const size_t r0, const size_t c0, const size_t nr, const size_t nc_s,
+                         const std::vector<double>& src) {
+    for (size_t j = 0; j < nc_s; ++j)
+      for (size_t i = 0; i < nr; ++i)
+        res.den2_add[(r0 + i) + nmo * (c0 + j)] += src[i + nr * j];
+  };
+  scatter_sub(0,     0,     C, C, D_cc);
+  scatter_sub(0,     C,     C, A, D_cx);
+  scatter_sub(0,     C + A, C, V, D_cv);
+  scatter_sub(C,     0,     A, C, D_xc);
+  scatter_sub(C,     C,     A, A, D_xx);
+  scatter_sub(C,     C + A, A, V, D_xv);
+  scatter_sub(C + A, 0,     V, C, D_vc);
+  scatter_sub(C + A, C,     V, A, D_vx);
+  scatter_sub(C + A, C + A, V, V, D_vv);
+
+  // 6. Finalize exact deci_aibj (deci3(T)_caca + post-symmetrized delta_d0, delta_d1)
+  if (need_deci && A > 0) {
+    for (size_t s = 0; s < nst; ++s) {
+      res.deci3_d0_T[s] = d0_d3_T_st[s];
+
+      // I385_caca(x1, x0) = sum_{a4} f1_va(a4, x1)*I190(x0, a4) + sum_{a4} f1_av(x0, a4)*I79(a4, x1)
+      std::vector<double> I385_caca(A2, 0.0);
+      for (size_t x0 = 0; x0 < A; ++x0)
+        for (size_t x1 = 0; x1 < A; ++x1) {
+          double acc = 0.0;
+          for (size_t a4 = 0; a4 < V; ++a4)
+            acc += f1_va[a4 + V * x1] * I190_st[s][x0 + A * a4]
+                 + f1_av[x0 + A * a4] * I79_st[s][a4 + V * x1];
+          I385_caca[x1 + A * x0] = acc;
+        }
+
+      // I471_caca(x1, x0) = sum_{c3} f1_ca(c3, x0)*I246(c3, x1) + sum_{c4} f1_ac(x1, c4)*I222(x0, c4) + I471_cv
+      std::vector<double> I471_caca(A2, 0.0);
+      for (size_t x0 = 0; x0 < A; ++x0)
+        for (size_t x1 = 0; x1 < A; ++x1) {
+          double acc = 0.0;
+          for (size_t c3 = 0; c3 < C; ++c3)
+            acc += f1_ca[c3 + C * x0] * I246_st[s][c3 + C * x1]
+                 + f1_ac[x1 + A * c3] * I222_st[s][x0 + A * c3];
+          I471_caca[x1 + A * x0] = acc;
+        }
+
+      if (has_f1_cv) {
+        const auto& tv = tv_st[s];
+        const auto& lv = lv_st[s];
+        const double alp = lv.alpha;
+        const auto& FT = F_T_st[s];
+        const auto& FL = F_L_st[s];
+        for (const auto& ba : vblocks) {
+          const size_t na = ba.size(), ao = ba.offset() - v_off;
+          for (const auto& bc : cblocks) {
+            const size_t nc_b = bc.size(), co = bc.offset() - c_off;
+            for (const auto& bx1 : ablocks) {
+              const size_t ox1 = bx1.offset() - a_off, nx1 = bx1.size();
+              for (const auto& bx0 : ablocks) {
+                const size_t ox0 = bx0.offset() - a_off, nx0 = bx0.size();
+                const double *pa = nullptr, *pb = nullptr;
+                size_t sz4 = 0;
+                // Task393: L_half(x0, a, c, x1) * (-2 * FT(c, a)) -> I471(x1, x0)
+                if (lv.get_ptrs_4d(bx0, ba, bc, bx1, pa, pb, sz4)) {
+                  for (size_t jx1 = 0; jx1 < nx1; ++jx1)
+                    for (size_t jc = 0; jc < nc_b; ++jc)
+                      for (size_t ja = 0; ja < na; ++ja) {
+                        const double wft = -2.0 * FT[(co + jc) + C * (ao + ja)];
+                        const size_t soff = nx0 * (ja + na * (jc + nc_b * jx1));
+                        for (size_t jx0 = 0; jx0 < nx0; ++jx0) {
+                          const double lv_val = (pa ? pa[soff + jx0] : 0.0) + (pb ? alp * pb[soff + jx0] : 0.0);
+                          I471_caca[(ox1 + jx1) + A * (ox0 + jx0)] += wft * lv_val;
+                        }
+                      }
+                }
+                // Task396: L_half(c, a, x0, x1) * (+4 * FT(c, a)) -> I471(x1, x0)
+                if (lv.get_ptrs_4d(bc, ba, bx0, bx1, pa, pb, sz4)) {
+                  for (size_t jx1 = 0; jx1 < nx1; ++jx1)
+                    for (size_t jx0 = 0; jx0 < nx0; ++jx0) {
+                      double acc = 0.0;
+                      for (size_t ja = 0; ja < na; ++ja) {
+                        const size_t soff = nc_b * (ja + na * (jx0 + nx0 * jx1));
+                        for (size_t jc = 0; jc < nc_b; ++jc) {
+                          const double lv_val = (pa ? pa[soff + jc] : 0.0) + (pb ? alp * pb[soff + jc] : 0.0);
+                          acc += 4.0 * FT[(co + jc) + C * (ao + ja)] * lv_val;
+                        }
+                      }
+                      I471_caca[(ox1 + jx1) + A * (ox0 + jx0)] += acc;
+                    }
+                }
+                // Task399+401: T(x1, a, c, x0) * (-2 * FL(c, a)) -> I471(x1, x0)
+                if (tv.get_ptrs_4d(bx1, ba, bc, bx0, pa, pb, sz4) && pa) {
+                  for (size_t jx0 = 0; jx0 < nx0; ++jx0)
+                    for (size_t jc = 0; jc < nc_b; ++jc)
+                      for (size_t ja = 0; ja < na; ++ja) {
+                        const double wfl = -2.0 * FL[(co + jc) + C * (ao + ja)];
+                        const size_t soff = nx1 * (ja + na * (jc + nc_b * jx0));
+                        for (size_t jx1 = 0; jx1 < nx1; ++jx1)
+                          I471_caca[(ox1 + jx1) + A * (ox0 + jx0)] += wfl * pa[soff + jx1];
+                      }
+                }
+                // Task403+405: T(c, a, x1, x0) * (+4 * FL(c, a)) -> I471(x1, x0)
+                if (tv.get_ptrs_4d(bc, ba, bx1, bx0, pa, pb, sz4) && pa) {
+                  for (size_t jx0 = 0; jx0 < nx0; ++jx0)
+                    for (size_t jx1 = 0; jx1 < nx1; ++jx1) {
+                      double acc = 0.0;
+                      for (size_t ja = 0; ja < na; ++ja) {
+                        const size_t soff = nc_b * (ja + na * (jx1 + nx1 * jx0));
+                        for (size_t jc = 0; jc < nc_b; ++jc)
+                          acc += 4.0 * FL[(co + jc) + C * (ao + ja)] * pa[soff + jc];
+                      }
+                      I471_caca[(ox1 + jx1) + A * (ox0 + jx0)] += acc;
+                    }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      double tr385 = 0.0;
+      for (size_t x = 0; x < A; ++x) tr385 += I385_caca[x + A * x];
+      const double z0_caca = d0_d3_L_st[s] + d0_d2_st[s] + d0_dq_fock_st[s] + 2.0 * tr385;
+      std::vector<double> z1_caca(A2, 0.0);
+      for (size_t x1 = 0; x1 < A; ++x1)
+        for (size_t x0 = 0; x0 < A; ++x0)
+          z1_caca[x0 + A * x1] = s208_st[s] * f1_act[x0 + A * x1]
+                               - I385_caca[x1 + A * x0]
+                               + I471_caca[x0 + A * x1];
+
+      // Exact Hermitian-adjoint symmetrization Z + A(Z)
+      res.deci_delta_d0[s] = 2.0 * z0_caca;
+      for (size_t x1 = 0; x1 < A; ++x1)
+        for (size_t x0 = 0; x0 < A; ++x0)
+          res.deci_delta_d1[s][x0 + A * x1] = z1_caca[x0 + A * x1] + z1_caca[x1 + A * x0];
+    }
+  }
+
+  return res;
+}
 }
 
 
@@ -814,13 +2059,21 @@ MSCASPT2::MSCASPT2::MSCASPT2(const CASPT2::CASPT2& cas, const bool alloc_den2) {
   rall_  = cas.rall_;
   t_orthogonal_ = cas.t_orthogonal_;
   l_orthogonal_ = cas.l_orthogonal_;
+  denom_ = cas.denom_;
+  eig_   = cas.eig_;
   h1_ = cas.h1_;
   f1_ = cas.f1_;
   v2_ = cas.v2_;
   den1 = cas.h1_->clone();
   den2 = cas.h1_->clone();
-  if (alloc_den2)
-    Den1 = cas.init_residual();
+  if (alloc_den2) {
+    if (::bagel::SMITH::CASPT2::is_aibj_stream_v2(v2_.get()) &&
+        !closed_.range().empty() && !active_.range().empty() && !virt_.range().empty()) {
+      Den1 = make_den1_stream_no_aibj(*v2_, closed_, active_, virt_);
+    } else {
+      Den1 = cas.init_residual();
+    }
+  }
 
   rdm0all_ = cas.rdm0all_;
   rdm1all_ = cas.rdm1all_;
@@ -881,6 +2134,8 @@ MSCASPT2::MSCASPT2::MSCASPT2(const MSCASPT2& parent, StateWorkerTag) {
   rall_  = parent.rall_;
   t_orthogonal_ = parent.t_orthogonal_;
   l_orthogonal_ = parent.l_orthogonal_;
+  denom_ = parent.denom_;
+  eig_   = parent.eig_;
   h1_ = parent.h1_;
   f1_ = parent.f1_;
   v2_ = parent.v2_;
@@ -1018,6 +2273,12 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
   const int nstates = info_->nact() ? info_->ciwfn()->nstates() : 1;
 
   const auto& opt_cfg = ::bagel::smith_opt::active_config();
+  const auto bcv_store = ::bagel::SMITH::CASPT2::get_aibj_bcv_store(v2_.get());
+  const bool zero_aibj =
+      (bcv_store != nullptr) && bcv_store->valid() &&
+      (mpi__->size() == 1) && info_->sssr() && info_->orthogonal_basis() &&
+      info_->shift_imag() && (info_->shift() != 0.0) &&
+      t_orthogonal_ && l_orthogonal_;
   const bool batch_queues = mscaspt2_batch_queues_enabled() && info_->sssr() && info_->nact();
   const bool batch_density12 = batch_queues;
   const bool prune_nocider = nocider && opt_cfg.nocider_prune;
@@ -1050,7 +2311,6 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         ::bagel::smith_opt::tensor_window_is_local(den2) &&
         (!need_den2 || ::bagel::smith_opt::tensor_window_is_local(Den1)) &&
         ::bagel::smith_opt::tensor_window_is_local(f1_) &&
-        ::bagel::smith_opt::tensor_window_is_local(v2_) &&
         ::bagel::smith_opt::multitensor_vec_windows_are_local(t2all_) &&
         ::bagel::smith_opt::multitensor_vec_windows_are_local(lall_) &&
         ::bagel::smith_opt::tensor_map_windows_are_local(rdm0all_) &&
@@ -1372,7 +2632,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
               *obj.den2, /*reset=*/true, four_weights[istate].get(),
               obj.rdm0_.get(), obj.rdm1_.get(), obj.rdm2_.get(), obj.rdm3_.get(),
               *t_diag, *l_diag, alpha_p2, t_diag.get(),
-              obj.closed_, obj.active_, obj.virt_);
+              obj.closed_, obj.active_, obj.virt_, /*include_caca=*/!zero_aibj);
         } else {
           if (obj.info_->orthogonal_basis() && w_s != 0.0) {
             l2_work = make_linear_comb_local(l_diag, w_s, t_diag);
@@ -1425,7 +2685,8 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
           if (den1_p3_fast) obj.den1->ax_plus_y(1.0, den1_p3_fast);
           if (need_den2) {
             ::bagel::SMITH::MSCASPT2::fast_dd::eval_density2_fast(
-                Den1_p3_fast ? *Den1_p3_fast : *obj.Den1, /*reset=*/false, /*include_caca=*/!use_direct_aibj,
+                Den1_p3_fast ? *Den1_p3_fast : *obj.Den1, /*reset=*/false,
+                /*include_caca=*/(!use_direct_aibj && !zero_aibj),
                 /*shared_den1_output=*/(!Den1_p3_fast && density_sched.outer_teams > 1),
                 obj.rdm0_.get(), obj.rdm1_.get(), obj.rdm2_.get(), obj.rdm3_.get(),
                 *l_diag, alpha_p3, t_diag.get(), obj.closed_, obj.active_, obj.virt_);
@@ -1681,6 +2942,40 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
     scale_local(*Den1_, 0.5);
   timer.tick_print("Correlated density matrix evaluation");
 
+  // Wave 2 Zero-aibj Pass 3: single RI-streamed sweep for all aibj density,
+  // dshift, deci, tl_norm, and Fused-Y fullks_aibj contributions.
+  AibjPass3Result pass3_res;
+  if (zero_aibj) {
+    pass3_res = eval_aibj_pass3_target(
+        *bcv_store, info_, heff_, e0all_, *f1_, denom_,
+        t_orthogonal_, l_orthogonal_, t2all_, lall_,
+        rdm0all_, rdm1all_, rdm2all_, rdm3all_,
+        closed_, active_, virt_, nstates, targetJ, targetI,
+        need_den2, /*need_deci=*/(!nocider && info_->nact() > 0));
+    tl_norm_aibj_ = std::move(pass3_res.tl_norm_aibj);
+    const size_t nmo_p3 = static_cast<size_t>(den2_->ndim());
+    if (pass3_res.den2_add.size() == nmo_p3 * nmo_p3) {
+      blas::ax_plus_y_n(1.0, pass3_res.den2_add.data(), nmo_p3 * nmo_p3, den2_->data());
+      std::vector<double>().swap(pass3_res.den2_add);
+    }
+    if (pass3_res.dshift_diag.size() == nmo_p3) {
+      for (size_t p = 0; p < nmo_p3; ++p)
+        den2_->element(p, p) += pass3_res.dshift_diag[p];
+      std::vector<double>().swap(pass3_res.dshift_diag);
+    }
+    if (need_den2 && Den1_ && pass3_res.fullks_aibj) {
+      if (auto* sden1 = dynamic_cast<AibjStreamDen1Tensor*>(Den1_.get())) {
+        std::vector<size_t> voffs(bcv_store->nvirt_blocks(), 0);
+        for (size_t vb = 0; vb < bcv_store->nvirt_blocks(); ++vb)
+          voffs[vb] = bcv_store->vblock_offset(vb);
+        sden1->set_fullks_aibj(
+            bcv_store->naux(), bcv_store->closed_blocks(), bcv_store->virt_blocks(),
+            std::move(voffs), std::move(pass3_res.fullks_aibj));
+      }
+    }
+    timer.tick_print("Zero-aibj Pass 3 (fused den2/deci/dshift/Y)");
+  }
+
   ScopedFactoredDeci factored_deci_guard;
   if (!nocider && info_->nact()) {
     struct CachedDeci {
@@ -1703,10 +2998,10 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
       }
     };
 
+    const bool v2_window_local = ::bagel::smith_opt::tensor_window_is_local(v2_);
     const bool deci_windows_local =
         ::bagel::smith_opt::tensor_window_is_local(h1_) &&
         ::bagel::smith_opt::tensor_window_is_local(f1_) &&
-        ::bagel::smith_opt::tensor_window_is_local(v2_) &&
         ::bagel::smith_opt::tensor_window_is_local(den0ci) &&
         ::bagel::smith_opt::tensor_window_is_local(den1ci) &&
         ::bagel::smith_opt::tensor_window_is_local(den2ci) &&
@@ -1723,6 +3018,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
     const size_t nact = info_->nact();
     const size_t n2 = nact * nact, n4 = n2 * n2, n6 = n4 * n2;
     const size_t one_d3_bytes = (1 + n2 + n4 + n6) * sizeof(double);
+    const size_t one_dq_bytes = (1 + n2 + n4 + 2 * n6) * sizeof(double);
     constexpr size_t max_cache_bytes = 512ull * 1024ull * 1024ull;
 
     // Exact Hermitian-adjoint reduction for SS-SR:
@@ -1732,17 +3028,25 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
     // off-diagonal den0..4ciall RMA tensors and cuts CI_contr FLOPs by 2.7x-4.0x.
     const bool use_deci_adjoint =
         batch_queues && info_->sssr() && (mpi__->size() == 1) && deci_windows_local;
-    const bool use_factored_sssr =
-        use_deci_adjoint && (nstates >= 2) &&
-        (static_cast<size_t>(nstates) * (2ull * one_d3_bytes + n6 * sizeof(double)) <= max_cache_bytes * 2ull);
+    // The cache ceiling controls reuse across targets. Crossing it must not
+    // replace the O(N) handoff with N^2 dense derivative tensors.
+    const bool use_factored_sssr = use_deci_adjoint && (nstates >= 2);
 
     const bool can_deci_par =
         ::bagel::smith_opt::can_parallel_smith_states(opt_cfg, deci_windows_local, nstates) &&
         info_->sssr();
     const size_t t2_bytes = (t2all_.empty() || !t2all_[0]->at(0)) ? 0 : t2all_[0]->at(0)->size_alloc() * sizeof(double);
     const size_t den4_bytes = den4ci ? den4ci->size_alloc() * sizeof(double) : 0;
+    // For large amplitude tensors (> 64 MiB total across states), evaluate make_deciq(L_m + a*T_m, T_m)
+    // via its exact bilinear split make_deciq(L_m, T_m) + a * make_deciq(T_m, T_m) (caching Q(T_m, T_m)
+    // across targets) instead of materializing full-size l_half copies per state worker.
+    const bool avoid_l_half_copy =
+        use_deci_adjoint && info_->orthogonal_basis() &&
+        (static_cast<size_t>(nstates) * t2_bytes > 64ull * 1024ull * 1024ull);
     const size_t deci_worker_bytes = use_deci_adjoint
-        ? std::max<size_t>(64ull * 1024 * 1024, 2 * t2_bytes + 8 * den4_bytes)
+        ? (avoid_l_half_copy
+            ? std::max<size_t>(64ull * 1024 * 1024, 8 * den4_bytes)
+            : std::max<size_t>(64ull * 1024 * 1024, 2 * t2_bytes + 8 * den4_bytes))
         : std::max<size_t>(64ull * 1024 * 1024, 3 * t2_bytes + 12 * den4_bytes);
     const size_t deci_extra_reserved = use_factored_sssr
         ? (static_cast<size_t>(nstates) * 3 * den4_bytes)
@@ -1757,24 +3061,39 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         : ::bagel::thread_budget::StateSchedule{1, ::bagel::thread_budget::total_threads()};
     if (deci_sched.outer_teams > 1 && opt_cfg.state_check) {
       if ((f1_ && !f1_->storage_window().is_local_storage()) ||
-          (v2_ && !v2_->storage_window().is_local_storage()))
+          (v2_window_local && v2_ && !v2_->storage_window().is_local_storage()))
         throw std::runtime_error("state_check failed: f1_/v2_ not local_rma before deci state-parallel");
     }
 
     if (use_deci_adjoint) {
       const bool use_fast_deci = opt_cfg.fast_density_deci && (mpi__->size() == 1) && deci_windows_local;
+      const bool use_fast_deci3 = use_fast_deci && v2_window_local;
       const bool can_cross_target_cache = (static_cast<size_t>(nstates) * one_d3_bytes <= max_cache_bytes);
+      const bool can_cache_tt = (static_cast<size_t>(nstates) * one_dq_bytes <= max_cache_bytes);
       shared_ptr<const DeciTCachePayload> cached_t;
       if (can_cross_target_cache)
         cached_t = DeciTCache::instance().lookup(info_, v2_, h1_, f1_, t2all_, nstates, nact);
+      shared_ptr<const DeciTTCachePayload> cached_tt;
+      if (can_cache_tt)
+        cached_tt = DeciTTCache::instance().lookup(info_, f1_, t2all_, nstates, nact);
 
       shared_ptr<vector<FlatDeci3>> built_d3;
       const vector<FlatDeci3>* cached_d3_ptr = nullptr;
       if (cached_t) {
-        cached_d3_ptr = cached_t->deci3_rdm.get();
+        if (zero_aibj && !cached_t->has_caca_d0 && cached_t->deci3_rdm) {
+          built_d3 = make_shared<vector<FlatDeci3>>(*cached_t->deci3_rdm);
+          for (int m = 0; m < nstates && static_cast<size_t>(m) < pass3_res.deci3_d0_T.size(); ++m)
+            (*built_d3)[m].d0 += pass3_res.deci3_d0_T[static_cast<size_t>(m)];
+          cached_t.reset();
+          cached_d3_ptr = built_d3.get();
+        } else {
+          cached_d3_ptr = cached_t->deci3_rdm.get();
+        }
       } else {
         built_d3 = make_shared<vector<FlatDeci3>>(nstates);
       }
+      vector<FlatDeciQ> built_tt(static_cast<size_t>(nstates));
+      const vector<FlatDeciQ>* cached_tt_ptr = cached_tt ? &cached_tt->entries : nullptr;
 
       auto factored = make_shared<FactoredSSSRDeci>();
       factored->nstates = nstates;
@@ -1815,10 +3134,12 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         if (cached_d3_ptr) {
           d3_m_ptr = &(*cached_d3_ptr)[m];
         } else {
-          if (use_fast_deci) {
+          if (use_fast_deci3) {
             ::bagel::SMITH::MSCASPT2::fast_dd::eval_deci3_fast(
                 *obj.v2_, *obj.h1_, *t_diag, 0.0, nullptr,
-                obj.closed_, obj.active_, obj.virt_, /*include_caca=*/true, (*built_d3)[m]);
+                obj.closed_, obj.active_, obj.virt_, /*include_caca=*/!zero_aibj, (*built_d3)[m]);
+            if (zero_aibj && static_cast<size_t>(m) < pass3_res.deci3_d0_T.size())
+              (*built_d3)[m].d0 += pass3_res.deci3_d0_T[static_cast<size_t>(m)];
           } else {
             obj.l2 = t_diag;
             auto dec3 = obj.make_deci3q(/*zero=*/true);
@@ -1868,16 +3189,43 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
           }
         }
 
+        auto get_deciq_tt = [&](MSCASPT2& wobj, const int st_m, const shared_ptr<Tensor>& td) -> const FlatDeciQ& {
+          const size_t idx_m = static_cast<size_t>(st_m);
+          if (cached_tt_ptr && idx_m < cached_tt_ptr->size() && (*cached_tt_ptr)[idx_m].valid)
+            return (*cached_tt_ptr)[idx_m];
+          FlatDeciQ& slot = built_tt[idx_m];
+          if (!slot.valid) {
+            wobj.l2 = td;
+            wobj.t2 = td;
+            auto dec_tt = wobj.make_deciq(/*zero=*/true);
+            while (!dec_tt->done())
+              dec_tt->next_compute();
+            wobj.l2.reset();
+            wobj.t2.reset();
+            slot.d0 = unpack_rank0_local(*wobj.den0ci);
+            unpack_rank2_local(*wobj.den1ci, nact, slot.d1);
+            unpack_rank4_local(*wobj.den2ci, nact, slot.d2);
+            unpack_rank6_local(*wobj.den3ci, nact, slot.d3);
+            unpack_rank6_local(*wobj.den4ci, nact, slot.d4);
+            slot.valid = true;
+          }
+          return slot;
+        };
+
         const bool l_is_zero = (l_diag->norm() == 0.0);
         obj.e0_ = obj.info_->shift_imag() ? obj.e0all_[m] : (obj.e0all_[m] - obj.info_->shift());
         if (!l_is_zero) {
           // Single-pass Hermitian-adjoint accumulation:
           //   Z = deci3q(L_m) + deciq(L_m + a*T_m, T_m) + deci2q(L_m + a*T_m, T_m)
           //   Z + A(Z) == [deci3q(L_m) + deci4q(L_m)] + [Q(L_m + 2*a*T_m, T_m) + Q(T_m, L_m)]
+          const bool have_shared_l_half =
+              (static_cast<size_t>(m) < l_half_shared.size() && l_half_shared[static_cast<size_t>(m)]);
+          const bool split_l_half =
+              avoid_l_half_copy && !have_shared_l_half && obj.info_->orthogonal_basis() && (mmhJI != 0.0);
           shared_ptr<Tensor> l_half;
-          if (static_cast<size_t>(m) < l_half_shared.size() && l_half_shared[static_cast<size_t>(m)]) {
+          if (have_shared_l_half) {
             l_half = l_half_shared[static_cast<size_t>(m)];
-          } else if (obj.info_->orthogonal_basis() && mmhJI != 0.0) {
+          } else if (!split_l_half && obj.info_->orthogonal_basis() && mmhJI != 0.0) {
             l_half = make_linear_comb_local(l_diag, mmhJI, t_diag);
           } else {
             l_half = l_diag;
@@ -1901,10 +3249,28 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
             unpack_rank6_local(*obj.den3ci, nact, z3);
             unpack_rank6_local(*obj.den4ci, nact, z4);
 
+            if (split_l_half) {
+              const FlatDeciQ& qtt = get_deciq_tt(obj, m, t_diag);
+              z0 += mmhJI * qtt.d0;
+              add_scaled_flat_vec(z1, mmhJI, qtt.d1);
+              add_scaled_flat_vec(z2, mmhJI, qtt.d2);
+              add_scaled_flat_vec(z3, mmhJI, qtt.d3);
+              add_scaled_flat_vec(z4, mmhJI, qtt.d4);
+            }
+
             FlatDeci3 z_d3;
-            ::bagel::SMITH::MSCASPT2::fast_dd::eval_deci3_fast(
-                *obj.v2_, *obj.h1_, *l_diag, 0.0, nullptr,
-                obj.closed_, obj.active_, obj.virt_, /*include_caca=*/true, z_d3);
+            if (use_fast_deci3) {
+              ::bagel::SMITH::MSCASPT2::fast_dd::eval_deci3_fast(
+                  *obj.v2_, *obj.h1_, *l_diag, 0.0, nullptr,
+                  obj.closed_, obj.active_, obj.virt_, /*include_caca=*/!zero_aibj, z_d3);
+            } else {
+              obj.l2 = l_diag;
+              auto dec3 = obj.make_deci3q(/*zero=*/true);
+              while (!dec3->done())
+                dec3->next_compute();
+              obj.l2.reset();
+              z_d3 = capture_flat_deci3_local(*obj.den0ci, *obj.den1ci, *obj.den2ci, *obj.den3ci, nact);
+            }
             z0 += z_d3.d0;
             add_scaled_flat_vec(z1, 1.0, z_d3.d1);
             add_scaled_flat_vec(z2, 1.0, z_d3.d2);
@@ -1914,7 +3280,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
             const double alpha_d2 = obj.info_->orthogonal_basis() ? mmhJI : 0.0;
             ::bagel::SMITH::MSCASPT2::fast_dd::eval_deci2_fast(
                 *t_diag, *l_diag, alpha_d2, t_diag.get(), obj.e0_,
-                obj.closed_, obj.active_, obj.virt_, /*include_caca=*/true, z_d2);
+                obj.closed_, obj.active_, obj.virt_, /*include_caca=*/!zero_aibj, z_d2);
             z0 += z_d2.d0;
             add_scaled_flat_vec(z1, 1.0, z_d2.d1);
             add_scaled_flat_vec(z2, 1.0, z_d2.d2);
@@ -1941,6 +3307,33 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
             unpack_rank4_local(*obj.den2ci, nact, z2);
             unpack_rank6_local(*obj.den3ci, nact, z3);
             unpack_rank6_local(*obj.den4ci, nact, z4);
+
+            if (split_l_half) {
+              const FlatDeciQ& qtt = get_deciq_tt(obj, m, t_diag);
+              z0 += mmhJI * qtt.d0;
+              add_scaled_flat_vec(z1, mmhJI, qtt.d1);
+              add_scaled_flat_vec(z2, mmhJI, qtt.d2);
+              add_scaled_flat_vec(z3, mmhJI, qtt.d3);
+              add_scaled_flat_vec(z4, mmhJI, qtt.d4);
+
+              obj.l2 = t_diag;
+              obj.t2 = t_diag;
+              auto dec2_tt = obj.make_deci2q(/*zero=*/true);
+              while (!dec2_tt->done())
+                dec2_tt->next_compute();
+              obj.l2.reset();
+              obj.t2.reset();
+              z0 += mmhJI * unpack_rank0_local(*obj.den0ci);
+              vector<double> r1, r2, r3, r4;
+              unpack_rank2_local(*obj.den1ci, nact, r1);
+              unpack_rank4_local(*obj.den2ci, nact, r2);
+              unpack_rank6_local(*obj.den3ci, nact, r3);
+              unpack_rank6_local(*obj.den4ci, nact, r4);
+              add_scaled_flat_vec(z1, mmhJI, r1);
+              add_scaled_flat_vec(z2, mmhJI, r2);
+              add_scaled_flat_vec(z3, mmhJI, r3);
+              add_scaled_flat_vec(z4, mmhJI, r4);
+            }
           }
           symmetrize_adjoint_flat_inplace(z0, z1, z2, z3, z4, nact);
           d0 += z0;
@@ -1950,34 +3343,39 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
           add_scaled_flat_vec(d4, den4factor, z4);
         } else if (obj.info_->orthogonal_basis() && mmhJI != 0.0) {
           // Zero-copy scaling for Q(2*mmhJI*T_m, T_m) == (2*mmhJI) * Q(T_m, T_m)
-          obj.l2 = t_diag;
-          obj.t2 = t_diag;
-          auto dec = obj.make_deciq(/*zero=*/true);
-          while (!dec->done())
-            dec->next_compute();
-          if (!use_fast_deci) {
-            dec = obj.make_deci2q(/*zero=*/false);
-            while (!dec->done())
-              dec->next_compute();
-          }
-          obj.l2.reset();
-          obj.t2.reset();
-
-          double z0 = unpack_rank0_local(*obj.den0ci);
-          vector<double> z1, z2, z3, z4;
-          unpack_rank2_local(*obj.den1ci, nact, z1);
-          unpack_rank4_local(*obj.den2ci, nact, z2);
-          unpack_rank6_local(*obj.den3ci, nact, z3);
-          unpack_rank6_local(*obj.den4ci, nact, z4);
+          const FlatDeciQ& qtt = get_deciq_tt(obj, m, t_diag);
+          double z0 = qtt.d0;
+          vector<double> z1 = qtt.d1;
+          vector<double> z2 = qtt.d2;
+          vector<double> z3 = qtt.d3;
+          vector<double> z4 = qtt.d4;
           if (use_fast_deci) {
             FlatDeci3 z_d2;
             ::bagel::SMITH::MSCASPT2::fast_dd::eval_deci2_fast(
                 *t_diag, *t_diag, 0.0, nullptr, obj.e0_,
-                obj.closed_, obj.active_, obj.virt_, /*include_caca=*/true, z_d2);
+                obj.closed_, obj.active_, obj.virt_, /*include_caca=*/!zero_aibj, z_d2);
             z0 += z_d2.d0;
             add_scaled_flat_vec(z1, 1.0, z_d2.d1);
             add_scaled_flat_vec(z2, 1.0, z_d2.d2);
             add_scaled_flat_vec(z3, 1.0, z_d2.d3);
+          } else {
+            obj.l2 = t_diag;
+            obj.t2 = t_diag;
+            auto dec = obj.make_deci2q(/*zero=*/true);
+            while (!dec->done())
+              dec->next_compute();
+            obj.l2.reset();
+            obj.t2.reset();
+            z0 += unpack_rank0_local(*obj.den0ci);
+            vector<double> r1, r2, r3, r4;
+            unpack_rank2_local(*obj.den1ci, nact, r1);
+            unpack_rank4_local(*obj.den2ci, nact, r2);
+            unpack_rank6_local(*obj.den3ci, nact, r3);
+            unpack_rank6_local(*obj.den4ci, nact, r4);
+            add_scaled_flat_vec(z1, 1.0, r1);
+            add_scaled_flat_vec(z2, 1.0, r2);
+            add_scaled_flat_vec(z3, 1.0, r3);
+            add_scaled_flat_vec(z4, 1.0, r4);
           }
 
           const double sc = 2.0 * mmhJI;
@@ -1990,6 +3388,11 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
 
         if (static_cast<size_t>(m) < l_half_shared.size())
           l_half_shared[static_cast<size_t>(m)].reset();
+
+        if (zero_aibj && static_cast<size_t>(m) < pass3_res.deci_delta_d0.size()) {
+          d0 += pass3_res.deci_delta_d0[static_cast<size_t>(m)];
+          add_scaled_flat_vec(d1, 1.0, pass3_res.deci_delta_d1[static_cast<size_t>(m)]);
+        }
 
         factored->delta_d0[m] = d0;
         factored->delta_d1[m] = std::move(d1);
@@ -2031,15 +3434,27 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
         if (can_cross_target_cache) {
           auto built_payload = make_shared<DeciTCachePayload>();
           built_payload->deci3_rdm = built_d3;
+          built_payload->has_caca_d0 = true;
           DeciTCache::instance().store(info_, v2_, h1_, f1_, t2all_, nstates, nact, built_payload);
         }
         factored->deci3_rdm = built_d3;
+      }
+      if (can_cache_tt) {
+        bool any_built_tt = false;
+        for (const auto& entry : built_tt) {
+          if (entry.valid) {
+            any_built_tt = true;
+            break;
+          }
+        }
+        if (any_built_tt)
+          DeciTTCache::instance().merge_store(info_, f1_, t2all_, nstates, nact, built_tt);
       }
 
       if (use_factored_sssr) {
         factored_deci_guard.attach(this, factored);
       } else {
-        // Pack full (nst, mst) den0..4ciall directly (e.g., nstates == 1 or huge nact bypass).
+        // Pack full (nst, mst) den0..4ciall directly for a single state.
         const auto& d3_all = *factored->deci3_rdm;
         const size_t p = n2;
         vector<size_t> swap1(p);

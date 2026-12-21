@@ -35,6 +35,8 @@
 #include <src/smith/relcaspt2/RelCASPT2.h>
 #include <src/smith/casa/CASA.h>
 #include <src/smith/relcasa/RelCASA.h>
+#include <src/util/parallel/xms_memory_trace.h>
+#include <src/smith/direct_config.h>
 using namespace bagel::SMITH;
 #endif
 using namespace std;
@@ -42,6 +44,10 @@ using namespace bagel;
 
 Smith::Smith(const shared_ptr<const PTree> idata, shared_ptr<const Geometry> g, shared_ptr<const Reference> r)
   : Method(idata, g, r), opt_cfg_(smith_opt::parse_config(idata)) {
+#ifdef COMPILE_SMITH
+  smith_opt::select_direct_queues(opt_cfg_);
+  smith_opt::ScopedAibjStreamGuard aibj_guard(smith_opt::parse_aibj_stream_mode(idata_));
+#endif
   smith_opt::ScopedSmithOptGuard opt_guard(opt_cfg_);
   const string method = to_lower(idata_->get<string>("method", "caspt2"));
 
@@ -60,9 +66,11 @@ Smith::Smith(const shared_ptr<const PTree> idata, shared_ptr<const Geometry> g, 
     context.table_path=idata_->get<string>("csf_table");
   }
   native_csf::TargetScope scope(native ? &context : native_csf::current());
+  size_t csf_rows = 0;
   if (native) {
     const auto det=ref_->ciwfn()->det();
     auto table=csf_rdm4::load(context.table_path.c_str(),det->norb(),det->nelea(),det->neleb(),det->size());
+    csf_rows = table->ncsf();
     vector<double> compact;
     const auto roots=ref_->ciwfn()->civectors();
     for (int s=0;s<roots->ij();++s)
@@ -70,6 +78,15 @@ Smith::Smith(const shared_ptr<const PTree> idata, shared_ptr<const Geometry> g, 
         throw invalid_argument("the CI reference contains a state outside the singlet CSF space");
   }
   auto info = make_shared<const SMITH_Info<double>>(r, idata);
+  if (xms_memory::enabled() && method == "caspt2" && info->do_xms() && info->sssr()) {
+    // The reference has already discarded linearly dependent MOs. Use the
+    // SMITH space after frozen virtuals and any state selection have been applied.
+    const auto ci = info->ciwfn();
+    const size_t rows = native ? csf_rows : (ci && ci->det() ? ci->det()->size() : 0);
+    xms_memory::replan(native ? "csf_table" : "mo_reference",
+                       info->nocc() + info->nvirt(), info->nclosed(), info->ncore(),
+                       info->nact(), ci ? ci->nstates() : 1, -1, rows, native);
+  }
 
   if (idata->get<bool>("_grad", false) && !info->do_ms() && r->nstate() > 1)
     throw runtime_error("CASPT2 nuclear gradients are not implemented for SS-CASPT2 with multiple reference states");
@@ -122,6 +139,7 @@ Smith::Smith(const shared_ptr<const PTree> idata, shared_ptr<const Geometry> g, 
 void Smith::compute() {
 #ifdef COMPILE_SMITH
   smith_opt::ScopedSmithOptGuard opt_guard(opt_cfg_);
+  smith_opt::ScopedAibjStreamGuard aibj_guard(smith_opt::parse_aibj_stream_mode(idata_));
   native_csf::Context context;
   const bool native=native_csf::requested(idata_);
   if (native) {
@@ -141,6 +159,7 @@ void Smith::compute() {
 void Smith::compute_gradient(const int istate, const int jstate, shared_ptr<const NacmType> nacmtype, const bool nocider) {
 #ifdef COMPILE_SMITH
   smith_opt::ScopedSmithOptGuard opt_guard(opt_cfg_);
+  smith_opt::ScopedAibjStreamGuard aibj_guard(smith_opt::parse_aibj_stream_mode(idata_));
   if (!(algo_->info()->grad())) {
     auto algop = dynamic_pointer_cast<CASPT2::CASPT2>(algo_);
     algop->solve_dm(istate, jstate);
@@ -183,6 +202,7 @@ void Smith::compute_gradient(const int istate, const int jstate, shared_ptr<cons
 void Smith::precompute_lambda_batch(const std::vector<std::pair<int, int>>& targets) {
 #ifdef COMPILE_SMITH
   smith_opt::ScopedSmithOptGuard opt_guard(opt_cfg_);
+  smith_opt::ScopedAibjStreamGuard aibj_guard(smith_opt::parse_aibj_stream_mode(idata_));
   if (auto algop = dynamic_pointer_cast<CASPT2::CASPT2>(algo_))
     algop->precompute_lambda_batch(targets);
 #else
@@ -194,6 +214,7 @@ void Smith::precompute_lambda_batch(const std::vector<std::pair<int, int>>& targ
 void Smith::clear_lambda_batch_cache() {
 #ifdef COMPILE_SMITH
   smith_opt::ScopedSmithOptGuard opt_guard(opt_cfg_);
+  smith_opt::ScopedAibjStreamGuard aibj_guard(smith_opt::parse_aibj_stream_mode(idata_));
   if (auto algop = dynamic_pointer_cast<CASPT2::CASPT2>(algo_))
     algop->clear_lambda_batch_cache();
 #endif

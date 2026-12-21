@@ -118,6 +118,72 @@ public:
 private:
   mutable std::once_flag diag_plan_once_;
   mutable DiagonalPlan diag_plan_;
+  mutable std::once_flag adjoint_sym_once_;
+  mutable bool adjoint_sym_ = false;
+
+  // Verify once that E_{p,q}^T == E_{q,p} bit-exactly (sign +1) with strictly sorted
+  // column indices per row, so row-panel CI contractions can use O(nnz) transpose-push
+  // scatter without storing a second transposed table.
+  void check_adjoint_symmetric_() const {
+    const size_t n = norb();
+    const size_t rows = ncsf();
+    const size_t p = n * n;
+    if (!n || !rows) {
+      adjoint_sym_ = true;
+      return;
+    }
+    for (size_t b = 0; b < n; ++b) {
+      for (size_t a = b + 1; a < n; ++a) {
+        const size_t j1 = a + n * b;
+        const size_t j2 = b + n * a;
+        const auto nnz1 = excitations_.offsets[(j1 + 1) * rows] - excitations_.offsets[j1 * rows];
+        const auto nnz2 = excitations_.offsets[(j2 + 1) * rows] - excitations_.offsets[j2 * rows];
+        if (nnz1 != nnz2) {
+          adjoint_sym_ = false;
+          return;
+        }
+      }
+    }
+    int ok = 1;
+    const int wt = ::bagel::thread_budget::worker_threads();
+    const size_t total_rows = p * rows;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) reduction(&:ok) num_threads(wt) if (wt > 1 && !omp_in_parallel() && total_rows >= 4096)
+#endif
+    for (size_t q = 0; q < total_rows; ++q) {
+      if (!ok) continue;
+      const size_t j = q / rows;
+      const size_t r = q % rows;
+      const size_t a = j % n, b = j / n;
+      const size_t j_adj = b + n * a;
+      const auto k0 = excitations_.offsets[q];
+      const auto k1 = excitations_.offsets[q + 1];
+      if (k0 == k1) continue;
+      uint32_t prev_col = 0;
+      for (auto k = k0; k < k1; ++k) {
+        const uint32_t col = excitations_.columns[k];
+        if (k > k0 && col <= prev_col) {
+          ok = 0;
+          break;
+        }
+        prev_col = col;
+        if (a < b) continue;
+        if (a == b && col == r) continue;
+        const size_t q_adj = j_adj * rows + static_cast<size_t>(col);
+        const auto m0 = excitations_.offsets[q_adj];
+        const auto m1 = excitations_.offsets[q_adj + 1];
+        const uint32_t* const c_beg = excitations_.columns.data() + m0;
+        const uint32_t* const c_end = excitations_.columns.data() + m1;
+        const uint32_t* const it = std::lower_bound(c_beg, c_end, static_cast<uint32_t>(r));
+        if (it == c_end || *it != static_cast<uint32_t>(r) ||
+            excitations_.values[m0 + static_cast<size_t>(it - c_beg)] != excitations_.values[k]) {
+          ok = 0;
+          break;
+        }
+      }
+    }
+    adjoint_sym_ = (ok != 0);
+  }
 
   void build_diagonal_plan_() const {
     const size_t n = norb();
@@ -230,6 +296,10 @@ public:
   const DiagonalPlan& diagonal_plan() const {
     std::call_once(diag_plan_once_, [this]() { build_diagonal_plan_(); });
     return diag_plan_;
+  }
+  bool is_adjoint_symmetric() const {
+    std::call_once(adjoint_sym_once_, [this]() { check_adjoint_symmetric_(); });
+    return adjoint_sym_;
   }
 
   void compress(const double* det, double* csf) const {

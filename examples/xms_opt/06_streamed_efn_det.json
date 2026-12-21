@@ -1,0 +1,97 @@
+{
+  "xms_memory": {
+    "memory_mib": 4096,
+    "ao_storage": "file",
+    "ao_tile": 13,
+    "scratch_dir": ".",
+    "scratch_mib": 100,
+    "direct_df": true,
+    "factor_cache_mib": 16
+  },
+  "bagel": [
+    {
+      "title": "molecule",
+      "basis": "cc-pvdz",
+      "df_basis": "cc-pvdz-jkfit",
+      "angstrom": true,
+      "geometry": [
+        { "atom": "C", "xyz": [-2.91561059, 3.70487252, -0.0432573026] },
+        { "atom": "C", "xyz": [-3.84577041, 2.52779706, 0.0251198164] },
+        { "atom": "C", "xyz": [-3.02709190, 1.40925050, 0.1250643730] },
+        { "atom": "C", "xyz": [-1.61019689, 1.82944572, 0.1532929270] },
+        { "atom": "C", "xyz": [-1.55456568, 3.19028858, 0.0546809009] },
+        { "atom": "C", "xyz": [-3.30559697, 4.99628236, -0.2181947330] },
+        { "atom": "H", "xyz": [-4.32666108, 5.39065839, -0.2635787380] },
+        { "atom": "H", "xyz": [-2.55231256, 5.77152242, -0.3416960500] },
+        { "atom": "H", "xyz": [-5.00368678, 2.63335379, 0.1345381270] },
+        { "atom": "H", "xyz": [-3.38988153, 0.374529972, 0.1207214750] },
+        { "atom": "H", "xyz": [-0.650191714, 1.30897083, 0.4152754870] },
+        { "atom": "H", "xyz": [-0.587472848, 3.67743633, -0.00186887043] }
+      ]
+    },
+    {
+      "title": "forces",
+      "export": true,
+      "grads": [
+        {
+          "title": "force",
+          "target": 1,
+          "ciderivative": true,
+          "maxziter": 400
+        },
+        {
+          "title": "nacme",
+          "target": 0,
+          "target2": 1,
+          "nacmtype": "full",
+          "ciderivative": true,
+          "maxziter": 400
+        }
+      ],
+      "method": [
+        {
+          "title": "caspt2",
+          "nstate": 3,
+          "nact": 6,
+          "nclosed": 18,
+          "nspin": 0,
+          "charge": 0,
+          "thresh": 1e-10,
+          "thresh_micro": 1e-7,
+          "zthresh": 1e-11,
+          "maxiter": 300,
+          "casscf_opt": {
+            "enabled": true,
+            "z_verify_residual": true,
+            "z_memory_mib": 128,
+            "z_target_tile": 1,
+            "z_block_max_columns": 16
+          },
+          "smith_opt": {
+            "enabled": true,
+            "lambda_rhs_tile": 1,
+            "fock_factor_reuse": true
+          },
+          "grad_opt": {
+            "effective_density_storage": "streamed",
+            "target_tile": 1,
+            "aux_tile": 1,
+            "df_tile_memory_mib": 1,
+            "audit_triples": true
+          },
+          "smith": {
+            "method": "caspt2",
+            "ms": true,
+            "xms": true,
+            "sssr": true,
+            "frozen": true,
+            "shift": 0.2,
+            "shift_imag": true,
+            "maxtile": 24,
+            "maxiter": 2000
+          }
+        }
+      ]
+    }
+  ]
+}

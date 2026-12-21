@@ -594,12 +594,33 @@ inline size_t hash_key_n(const Index* idx, int rank) {
   }
 }
 
+inline bool block_exists_n(const Tensor* t, int rank, const Index* idx) {
+#ifdef SMITH_V2_MOCK_TENSOR
+  (void)t; (void)rank; (void)idx;
+  return true;
+#else
+  if (!t || rank == 0) return true;
+  switch (rank) {
+    case 1: return t->exists(idx[0]);
+    case 2: return t->exists(idx[0], idx[1]);
+    case 3: return t->exists(idx[0], idx[1], idx[2]);
+    case 4: return t->exists(idx[0], idx[1], idx[2], idx[3]);
+    case 5: return t->exists(idx[0], idx[1], idx[2], idx[3], idx[4]);
+    case 6: return t->exists(idx[0], idx[1], idx[2], idx[3], idx[4], idx[5]);
+    case 7: return t->exists(idx[0], idx[1], idx[2], idx[3], idx[4], idx[5], idx[6]);
+    case 8: return t->exists(idx[0], idx[1], idx[2], idx[3], idx[4], idx[5], idx[6], idx[7]);
+    default: return true;
+  }
+#endif
+}
+
 inline const double* locate_block_const(
     const Tensor* t, const double* base, int rank, const Index* idx) {
   if (rank == 0) return base;
   if (!t || !base) {
     throw std::runtime_error("locate_block_const: null tensor or base pointer");
   }
+  if (!block_exists_n(t, rank, idx)) return nullptr;
   size_t rnk = 0, off = 0, bsz = 0;
   std::tie(rnk, off, bsz) = t->storage_window().locate(hash_key_n(idx, rank));
   (void)rnk;
@@ -886,6 +907,7 @@ inline const double* pack_operand_view(
     const double* src = (slab && slot == slab->temp_slot)
         ? slab->locate(src_idx)
         : locate_block_const(st.slots[slot].get(), st.slot_bases[slot], n_op, src_idx);
+    if (!src) return nullptr;
 
     size_t src_ext[8], src_stride[8];
     for (int p = 0; p < n_op; ++p) src_ext[p] = src_idx[p].size();
@@ -1018,6 +1040,7 @@ inline const double* pack_operand_view(
       const double* src = (slab && slot == slab->temp_slot)
           ? slab->locate(src_idx)
           : locate_block_const(st.slots[slot].get(), st.slot_bases[slot], n_op, src_idx);
+      if (!src) continue;
       size_t src_ext[8], src_stride[8];
       for (int p = 0; p < n_op; ++p) src_ext[p] = src_idx[p].size();
       compute_strides(n_op, src_ext, src_stride);
@@ -1029,8 +1052,7 @@ inline const double* pack_operand_view(
       ++nf;
     }
     if (ok_fast && nf == 0) {
-      std::fill_n(dst, total, 0.0);
-      return dst;
+      return nullptr;
     }
     if (ok_fast && nf == 1) {
       const double* s0 = fterms[0].src;
@@ -1087,6 +1109,7 @@ inline const double* pack_operand_view(
 
   // General LinearCombView pack (zero fill, then accumulate each active term)
   std::fill_n(dst, total, 0.0);
+  bool any_term = false;
 
   for (int lti = 0; lti < ov.n_terms; ++lti) {
     const LinearTermSpec& lt = ov.terms[lti];
@@ -1099,6 +1122,8 @@ inline const double* pack_operand_view(
     const double* src = (slab && slot == slab->temp_slot)
         ? slab->locate(src_idx)
         : locate_block_const(st.slots[slot].get(), st.slot_bases[slot], n_op, src_idx);
+    if (!src) continue;
+    any_term = true;
 
     size_t src_ext[8], src_stride[8];
     for (int p = 0; p < n_op; ++p) src_ext[p] = src_idx[p].size();
@@ -1173,7 +1198,7 @@ inline const double* pack_operand_view(
       }
     }
   }
-  return dst;
+  return any_term ? dst : nullptr;
 }
 
 // Helper to scatter [M, N] DGEMM buffer into dst_block through c_unpack_perm and outer_weight.
@@ -1429,12 +1454,14 @@ inline void execute_gemm_out_tile(
           true, g.n_keigs, g.k_eigs, g.k_order, ws.b0,
           false, 1.0, slab);
     }
+    if (!ptrA) continue;
     const double* ptrB = pack_operand_view(
         st, g.opB, g.nB, g.opB_axes,
         n_tgtB, tgtB_tags, tgtB_ext, tgtB_off,
         out_idx, k_idx_by_tag,
         false, 0, nullptr, g.k_order, ws.b1,
         false, 1.0, slab);
+    if (!ptrB) continue;
 
     const int ldA = std::max(1, g.transA ? K : M);
     const int ldB = std::max(1, g.transB ? N : K);
@@ -1880,7 +1907,8 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
                 n_tgtA, tgtA_tags, tgtA_ext, tgtA_off,
                 fake_out, fake_k,
                 false, 0, nullptr, g.k_order, tmp_vec, true, 1.0);
-            std::copy_n(packed, static_cast<size_t>(M) * static_cast<size_t>(K), out_buf);
+            if (packed) std::copy_n(packed, static_cast<size_t>(M) * static_cast<size_t>(K), out_buf);
+            else std::fill_n(out_buf, static_cast<size_t>(M) * static_cast<size_t>(K), 0.0);
           });
     }
 #endif
@@ -1971,7 +1999,14 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
               nB_b, tB, eB, oB, fake_out, fake_k,
               false, 0, nullptr, g.k_order, ws.b1);
           const size_t ne = ext_blocks[bi].size();
-          if (!g.transB) {
+          if (!ptrB) {
+            if (!g.transB) {
+              std::fill_n(b_all.data() + col_offs[bi] * k_dim, k_dim * ne, 0.0);
+            } else {
+              for (size_t ik = 0; ik < k_dim; ++ik)
+                std::fill_n(b_all.data() + col_offs[bi] + ik * total_ext, ne, 0.0);
+            }
+          } else if (!g.transB) {
             std::copy_n(ptrB, k_dim * ne, b_all.data() + col_offs[bi] * k_dim);
           } else {
             // ptrB is [ne, k_dim] -> store slices at [ie + total_ext * ik]
@@ -2102,15 +2137,17 @@ inline void run_gemm_step(ExecState& st, const GemmSpec& g) {
                   out_idx, k_idx_by_tag,
                   true, g.n_keigs, g.k_eigs, g.k_order, ws.b0);
             }
-            const double* ptrB = pack_operand_view(
+            const double* ptrB = ptrA ? pack_operand_view(
                 st, g.opB, g.nB, g.opB_axes,
                 n_tgtB, tgtB_tags, tgtB_ext, tgtB_off,
                 out_idx, k_idx_by_tag,
-                false, 0, nullptr, g.k_order, ws.b1);
-            const int ldA = std::max(1, g.transA ? K : M);
-            const int ldB = std::max(1, g.transB ? N : K);
-            dgemm_(g.transA ? "T" : "N", g.transB ? "T" : "N",
-                   M, N, K, 1.0, ptrA, ldA, ptrB, ldB, 1.0, tbuf, std::max(1, M));
+                false, 0, nullptr, g.k_order, ws.b1) : nullptr;
+            if (ptrA && ptrB) {
+              const int ldA = std::max(1, g.transA ? K : M);
+              const int ldB = std::max(1, g.transB ? N : K);
+              dgemm_(g.transA ? "T" : "N", g.transB ? "T" : "N",
+                     M, N, K, 1.0, ptrA, ldA, ptrB, ldB, 1.0, tbuf, std::max(1, M));
+            }
 #ifndef SMITH_V2_MOCK_TENSOR
             });
 #endif
@@ -2198,6 +2235,7 @@ inline void run_linear_tile_into_buf(
     const double* src = (slab && sslot == slab->temp_slot)
         ? slab->locate(src_idx)
         : locate_block_const(st.slots[sslot].get(), st.slot_bases[sslot], R, src_idx);
+    if (!src) continue;
 
     size_t src_ext[8], src_stride[8];
     for (int i = 0; i < R; ++i) src_ext[i] = src_idx[i].size();
@@ -2534,14 +2572,16 @@ inline void run_ddot_step(ExecState& st, const DdotSpec& d) {
             K, k_tags, k_ext, k_off,
             nullptr, k_idx,
             true, d.n_keigs, d.k_eigs, k_id_list, ws.b0);
-        const double* ptrB = pack_operand_view(
+        const double* ptrB = ptrA ? pack_operand_view(
             st, d.opB, d.opB.rank, opB_axes,
             K, k_tags, k_ext, k_off,
             nullptr, k_idx,
-            false, 0, nullptr, k_id_list, ws.b1);
-        double loc = 0.0;
-        for (size_t i = 0; i < n_el; ++i) loc += ptrA[i] * ptrB[i];
-        thread_total += loc;
+            false, 0, nullptr, k_id_list, ws.b1) : nullptr;
+        if (ptrA && ptrB) {
+          double loc = 0.0;
+          for (size_t i = 0; i < n_el; ++i) loc += ptrA[i] * ptrB[i];
+          thread_total += loc;
+        }
       } else {
         // Unary trace: sum elements matching diagonal coordinates of k_idx
         const bool need_keig = (d.n_keigs > 0);
@@ -2560,6 +2600,7 @@ inline void run_ddot_step(ExecState& st, const DdotSpec& d) {
         if (!d.opA.is_linear_comb) {
           const double* src = locate_block_const(
               st.slots[d.opA.direct_slot].get(), st.slot_bases[d.opA.direct_slot], d.opA.rank, src_idx);
+          if (src) {
           size_t kc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
           double loc = 0.0;
           for (kc[7] = 0; kc[7] < d_k[7]; ++kc[7]) {
@@ -2590,6 +2631,7 @@ inline void run_ddot_step(ExecState& st, const DdotSpec& d) {
             }
           }
           thread_total += loc;
+          }
         } else {
           for (int lti = 0; lti < d.opA.n_terms; ++lti) {
             const LinearTermSpec& lt = d.opA.terms[lti];
@@ -2606,6 +2648,7 @@ inline void run_ddot_step(ExecState& st, const DdotSpec& d) {
             for (int p = 0; p < d.opA.rank; ++p) pstep_by_k[d.opA_perm_to_k[p]] += psrc_stride[lt.perm[p]];
             const double* src = locate_block_const(
                 st.slots[lt.tensor_slot].get(), st.slot_bases[lt.tensor_slot], d.opA.rank, psrc_idx);
+            if (!src) continue;
             size_t kc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             size_t ovc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             double loc = 0.0;
@@ -4093,7 +4136,8 @@ inline void run_gemm_step_in_team(
                       n_tgtA, tgtA_tags, tgtA_ext, tgtA_off,
                       fake_out, fake_k,
                       false, 0, nullptr, g.k_order, tmp_vec, true, 1.0);
-                  std::copy_n(packed, static_cast<size_t>(M) * static_cast<size_t>(K), out_buf);
+                  if (packed) std::copy_n(packed, static_cast<size_t>(M) * static_cast<size_t>(K), out_buf);
+                  else std::fill_n(out_buf, static_cast<size_t>(M) * static_cast<size_t>(K), 0.0);
                 });
           }
         }
@@ -4208,7 +4252,14 @@ inline void run_gemm_step_in_team(
             nB_b, tB, eB, oB, fake_out, fake_k,
             false, 0, nullptr, g.k_order, ws.b1);
         const size_t ne = ext_blocks[bi].size();
-        if (!g.transB) {
+        if (!ptrB) {
+          if (!g.transB) {
+            std::fill_n(sh.g6_b_all.data() + sh.g6_col_offs[bi] * k_dim, k_dim * ne, 0.0);
+          } else {
+            for (size_t ik = 0; ik < k_dim; ++ik)
+              std::fill_n(sh.g6_b_all.data() + sh.g6_col_offs[bi] + ik * total_ext, ne, 0.0);
+          }
+        } else if (!g.transB) {
           std::copy_n(ptrB, k_dim * ne, sh.g6_b_all.data() + sh.g6_col_offs[bi] * k_dim);
         } else {
           for (size_t ik = 0; ik < k_dim; ++ik) {
@@ -4308,15 +4359,17 @@ inline void run_gemm_step_in_team(
                 out_idx, k_idx_by_tag,
                 true, g.n_keigs, g.k_eigs, g.k_order, ws.b0);
           }
-          const double* ptrB = pack_operand_view(
+          const double* ptrB = ptrA ? pack_operand_view(
               st, g.opB, g.nB, g.opB_axes,
               n_tgtB, tgtB_tags, tgtB_ext, tgtB_off,
               out_idx, k_idx_by_tag,
-              false, 0, nullptr, g.k_order, ws.b1);
-          const int ldA = std::max<int>(1, g.transA ? K : M);
-          const int ldB = std::max<int>(1, g.transB ? N : K);
-          dgemm_(g.transA ? "T" : "N", g.transB ? "T" : "N",
-                 M, N, K, 1.0, ptrA, ldA, ptrB, ldB, 1.0, tbuf, std::max<int>(1, M));
+              false, 0, nullptr, g.k_order, ws.b1) : nullptr;
+          if (ptrA && ptrB) {
+            const int ldA = std::max<int>(1, g.transA ? K : M);
+            const int ldB = std::max<int>(1, g.transB ? N : K);
+            dgemm_(g.transA ? "T" : "N", g.transB ? "T" : "N",
+                   M, N, K, 1.0, ptrA, ldA, ptrB, ldB, 1.0, tbuf, std::max<int>(1, M));
+          }
         });
       }
 
@@ -4446,14 +4499,16 @@ inline void run_ddot_step_in_team(
               K, k_tags, k_ext, k_off,
               nullptr, k_idx,
               true, d.n_keigs, d.k_eigs, k_id_list, ws.b0);
-          const double* ptrB = pack_operand_view(
+          const double* ptrB = ptrA ? pack_operand_view(
               st, d.opB, d.opB.rank, cd.opB_axes,
               K, k_tags, k_ext, k_off,
               nullptr, k_idx,
-              false, 0, nullptr, k_id_list, ws.b1);
-          double loc = 0.0;
-          for (size_t i = 0; i < n_el; ++i) loc += ptrA[i] * ptrB[i];
-          thread_total += loc;
+              false, 0, nullptr, k_id_list, ws.b1) : nullptr;
+          if (ptrA && ptrB) {
+            double loc = 0.0;
+            for (size_t i = 0; i < n_el; ++i) loc += ptrA[i] * ptrB[i];
+            thread_total += loc;
+          }
         } else {
           const bool need_keig = (d.n_keigs > 0);
           const double* eig_ptr = st.eig ? st.eig->data() : nullptr;
@@ -4471,6 +4526,7 @@ inline void run_ddot_step_in_team(
           if (!d.opA.is_linear_comb) {
             const double* src = locate_block_const(
                 st.slots[d.opA.direct_slot].get(), st.slot_bases[d.opA.direct_slot], d.opA.rank, src_idx);
+            if (src) {
             size_t kc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             double loc = 0.0;
             for (kc[7] = 0; kc[7] < d_k[7]; ++kc[7])
@@ -4494,6 +4550,7 @@ inline void run_ddot_step_in_team(
                           }
                         }
             thread_total += loc;
+            }
           } else {
             for (int lti = 0; lti < d.opA.n_terms; ++lti) {
               const LinearTermSpec& lt = d.opA.terms[lti];
@@ -4510,6 +4567,7 @@ inline void run_ddot_step_in_team(
               for (int p = 0; p < d.opA.rank; ++p) pstep_by_k[d.opA_perm_to_k[p]] += psrc_stride[lt.perm[p]];
               const double* src = locate_block_const(
                   st.slots[lt.tensor_slot].get(), st.slot_bases[lt.tensor_slot], d.opA.rank, psrc_idx);
+              if (!src) continue;
               size_t kc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
               size_t ovc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
               double loc = 0.0;

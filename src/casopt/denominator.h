@@ -3,6 +3,7 @@
 
 #include <src/casopt/config.h>
 #include <src/casopt/profile.h>
+#include <src/df/ao_panels.h>
 #include <src/df/df.h>
 #include <src/multi/casscf/rotfile.h>
 #include <src/util/f77.h>
@@ -169,8 +170,9 @@ inline std::shared_ptr<RotFile> compute_denom_exact_batched(
   const double* V_ptr = coeff->element_ptr(0, nocc);
 
   const auto df = geom->df();
-  const int q = static_cast<int>(df->block(0)->asize());
-  const double* B_raw = df->block(0)->data();
+  const auto* panel_df = dynamic_cast<const xms_memory::PanelDF*>(df.get());
+  const int q = static_cast<int>(df->naux());
+  const double* B_raw = panel_df ? nullptr : df->block(0)->data();
   const double* M_ptr = df->data2()->data();
 
   Matrix rdm1(nact, nact);
@@ -441,6 +443,8 @@ inline std::shared_ptr<RotFile> compute_denom_exact_batched(
         }
       }
       flush_p();
+    } else if (panel_df) {
+      panel_df->coulomb_batch(W_raw.data() + static_cast<size_t>(w0) * q, static_cast<size_t>(cur), S_chunk.data());
     } else {
       contract_raw_df_sources_batched(B_raw, q, nao, W_raw.data() + static_cast<size_t>(w0) * q, cur, cfg.df_pair_tile, S_chunk.data());
     }
