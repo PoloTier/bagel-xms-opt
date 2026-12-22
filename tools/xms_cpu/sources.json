@@ -1,0 +1,52 @@
+{
+  "CASPT2.cc": {
+    "source": "src/smith/caspt2/CASPT2.cc",
+    "base_sha256": "b6604817469382c2543e0ef8942f09af07c41a3b15b3ed9312dc6e15612c04aa",
+    "result_sha256": "12740b869c319172ae3f912ce51b70bcf887deffb4c24b9be8286c8feeb011c0"
+  },
+  "MSCASPT2.cc": {
+    "source": "src/smith/caspt2/MSCASPT2.cc",
+    "base_sha256": "b7381dae0de94129d45b761ce84c7aa90636681a88e58294710fe14df706d236",
+    "result_sha256": "35b1c9771b3faadbaeb445069507f7c34a4526962180705c78c2904fb7a0e5c5"
+  },
+  "cpu_residual.h": {
+    "source": "src/smith/caspt2/orthogonal_residual.h",
+    "base_sha256": "ad31325ffb6d395aa738c666c59a2f9f321263b55813b5d4eabd51e592c1fdb5",
+    "result_sha256": "9c2c96415c3a81079a484a196cb944f65c2d49f92768e3456fa7ccf98a798a25"
+  },
+  "cpu_pass3.h": {
+    "source": "src/smith/caspt2/orthogonal_residual.h",
+    "base_sha256": "ad31325ffb6d395aa738c666c59a2f9f321263b55813b5d4eabd51e592c1fdb5",
+    "result_sha256": "3f8349cd576018f89cfb04ea7bcff5adcfa604b7050b3ad0d3e086c0a524dfc7"
+  },
+  "cpu_subspace.h": {
+    "source": "src/smith/caspt2/subspace_products.h",
+    "base_sha256": "aa30ce069fb08451a03e621b1e352be600f853411b32bd2f756da58ef1dc89a1",
+    "result_sha256": "1530c6cf67714075929ab82777e46e211c14206c84aa45ccc73fbce1df07681b"
+  },
+  "ao_panels.cc": {
+    "source": "src/df/ao_panels.cc",
+    "base_sha256": "f3dab2c3550bce3fda61ac8abe3bf3bbf8c04a82cffe0e54e57f793b4780cbd0",
+    "result_sha256": "39400c7001838d768e5fae8ddd0ee48121400e3e3e1bf552e35f1b187cdfe54c"
+  },
+  "cpcasscf.cc": {
+    "source": "src/grad/cpcasscf.cc",
+    "base_sha256": "b23ecec18d42accdfbda97c1aec76b0a7ada5822614bd23672db5eb2b20ca1a0",
+    "result_sha256": "f17e40a4d389e850124a19f8a9fc66a8776048ff0ced8f3d26e8193dd1c1e759"
+  },
+  "gradeval_base.cc": {
+    "source": "src/grad/gradeval_base.cc",
+    "base_sha256": "84a27c76ef1cf5847d64ad4dc7ea3e479a711e8e45fe7de2285a87a0b4111b75",
+    "result_sha256": "a95a49fbf80db70342f211ae7b87476a3718c9d216b1ff473e5d5cc0dad1b1d9"
+  },
+  "caspt2grad_eval.cc": {
+    "source": "src/smith/caspt2grad.cc",
+    "base_sha256": "5744d7ec053aefb8a691475a0b311806e3d665896e4f1d1adc3d2c6a2778adba",
+    "result_sha256": "fe8128890fb7045b4f517de8d76bd1d479a14e342a5bbc69ca515bd9805cb231"
+  },
+  "gcompute.cc": {
+    "source": "src/integral/rys/gcompute.cc",
+    "base_sha256": "ff5a0595171d3bfeee9cd747bdfef1788de2c4a30af4b43bd50b2b09b836f554",
+    "result_sha256": "fcb7280a237508a1a816551c9b86dbea159043a4f46077956698bef1dd40c1b1"
+  }
+}

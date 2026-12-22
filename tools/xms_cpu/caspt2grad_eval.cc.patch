@@ -1,0 +1,345 @@
+--- a/caspt2grad_eval.cc
++++ b/caspt2grad_eval.cc
+@@ -22,6 +22,7 @@
+ // along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ //
+
++#include "cpu_mode.h"
+ #include <bagel_config.h>
+ #include <algorithm>
+ #include <atomic>
+@@ -310,7 +311,7 @@ void apply_separable_sepd_slabbed(const shared_ptr<DFHalfDist>& qri,
+                                   const shared_ptr<const Matrix>& d1ao,
+                                   const shared_ptr<const Matrix>& d0occ) {
+   const size_t imax = static_cast<size_t>(numeric_limits<int>::max());
+-  if (mpi__->size() == 1 && qri && qq && halfjj && d1ao && d0occ &&
++  if (mpi__->size() == 1 && qri && halfjj && d1ao && d0occ &&
+       qri->block().size() == 1 && halfjj->block().size() == 1) {
+     const auto hblk = halfjj->block(0);
+     auto qblk = qri->block(0);
+@@ -321,7 +322,7 @@ void apply_separable_sepd_slabbed(const shared_ptr<DFHalfDist>& qri,
+         nocc == qblk->b1size() && nbas == qblk->b2size() &&
+         d1ao->ndim() == nbas && d1ao->mdim() == nbas &&
+         d0occ->ndim() == nocc && d0occ->mdim() == nocc &&
+-        qq->ndim() == q && qq->mdim() == q &&
++        (!qq || (qq->ndim() == q && qq->mdim() == q)) &&
+         q <= imax && nbas <= imax && nocc <= imax &&
+         (nocc == 0 || q <= imax / nocc)) {
+       if (q == 0 || nocc == 0 || nbas == 0) return;
+@@ -336,7 +337,7 @@ void apply_separable_sepd_slabbed(const shared_ptr<DFHalfDist>& qri,
+       double* qri_ptr = qblk->data();
+       const double* d1_ptr = d1ao->data();
+       const double* d0_ptr = d0occ->data();
+-      double* qq_ptr = qq->data();
++      double* qq_ptr = qq ? qq->data() : nullptr;
+       for (size_t nu0 = 0; nu0 < nbas; nu0 += bs_cap) {
+         const size_t bs = std::min<size_t>(bs_cap, nbas - nu0);
+         // 1. tmp_slab(Q*nocc, bs) = halfjj(Q*nocc, nbas) * d1ao(nbas, nu0:nu0+bs)
+@@ -353,6 +354,7 @@ void apply_separable_sepd_slabbed(const shared_ptr<DFHalfDist>& qri,
+         }
+         // 3. qri(:, :, nu0:nu0+bs) -= sepd_slab
+         blas::ax_plus_y_n(-1.0, sepd_slab.data(), m_dim * bs, qri_ptr + nu0 * m_dim);
++        if (!qq_ptr) continue;
+         // 4. qq(Q0, Q1) -= sum_{j, nu in slab} halfjj(Q0, j, nu) * sepd_slab(Q1, j, nu)
+         dgemm_("N", "T", static_cast<int>(q), static_cast<int>(q), static_cast<int>(nocc * bs),
+                -1.0, h_ptr + nu0 * m_dim, static_cast<int>(q),
+@@ -362,6 +364,7 @@ void apply_separable_sepd_slabbed(const shared_ptr<DFHalfDist>& qri,
+       return;
+     }
+   }
++  if (!qq) throw std::runtime_error("XR_QQ unsupported slab layout");
+   shared_ptr<DFHalfDist> sepd = halfjj->apply_density(d1ao);
+   sepd = sepd->transform_occ(d0occ);
+   qri->ax_plus_y(-1.0, sepd);
+@@ -371,10 +374,46 @@ void apply_separable_sepd_slabbed(const shared_ptr<DFHalfDist>& qri,
+ #ifdef COMPILE_SMITH
+ // Multi-target direct-tiled D1 contraction: packs each (a_tile, k, l) slice of `full` ONCE
+ // across all K targets and shares the closed-shell 1-body vector w(a).
++namespace xr_yrs_stream {
++struct D11Block {
++  const double* d;
++  int ld, l0, nl, t0, nt;
++
++  D11Block(const double* data, int leading, int rows, int first, int end)
++    : d(data), ld(leading), l0(rows), nl(0), t0(end), nt(0) {
++    // Skip exactly zero frozen rows and empty blocks without assuming
++    // any symmetry or thresholding small density elements.
++    int l_end = 0, t_end = 0;
++    for (int t = first; t < end; ++t) {
++      const double* col = data + std::size_t(ld) * t;
++      for (int l = 0; l < rows; ++l) {
++        if (col[l] == 0.) continue;
++        l0 = std::min(l0, l);
++        l_end = std::max(l_end, l+1);
++        t0 = std::min(t0, t);
++        t_end = t+1;
++      }
++    }
++    if (t_end) {
++      nl = l_end-l0;
++      nt = t_end-t0;
++      d += std::size_t(ld)*t0+l0;
++    }
++  }
++
++  void add(int s, int q, int qo, const double* full, double* fullks) const {
++    if (!nt) return;
++    const auto ls = std::size_t(qo)*s + std::size_t(q)*l0;
++    const auto st = std::size_t(qo)*t0 + std::size_t(q)*s;
++    dgemm_("N", "N", q, nt, nl, -1., full+ls, q, d, ld, 1., fullks+st, qo);
++    dgemm_("N", "T", q, nl, nt, -1., full+st, qo, d, ld, 1., fullks+ls, q);
++  }
++};
++}
+ vector<shared_ptr<DFFullDist>> contract_D1_batch_direct(
+     const shared_ptr<const DFFullDist>& full,
+     const int nclosed, const int nocc, const int nall,
+-    const vector<CASPT2Grad::YBatchInput>& targets) {
++    const vector<CASPT2Grad::YBatchInput>& targets, const bool profile) {
+   const size_t K = targets.size();
+   vector<shared_ptr<DFFullDist>> outs(K);
+   vector<double*> optrs(K, nullptr);
+@@ -385,6 +424,16 @@ vector<shared_ptr<DFFullDist>> contract_D1_batch_direct(
+   const double* iptr = full->block(0)->data();
+   const size_t asize = full->block(0)->asize();
+   const size_t nocc1 = static_cast<size_t>(full->nocc1());
++  const size_t xr_request = ::bagel::xms_cpu::accelerated() ? 240 : 0;
++  size_t xr_old=0, xr_used=0, xr_bytes=0;
++  const bool stream = xr_request && mpi__->size() == 1 && nclosed > 0 && nclosed <= nocc &&
++      nocc <= nall && nocc1 == size_t(nocc) && asize > 0 &&
++      asize <= size_t(numeric_limits<int>::max()) / nocc1 &&
++      all_of(targets.begin(), targets.end(), [=](const CASPT2Grad::YBatchInput& target) {
++        return target.d11 && target.d11->ndim() >= nocc1 && target.d11->mdim() >= size_t(nall) &&
++               target.d11->ndim() <= size_t(numeric_limits<int>::max());
++      });
++  const double t_start = profile ? grad_now() : 0.;
+
+   vector<SMITH::IndexRange> ind = targets[0].d2->indexrange();
+   vector<const double*> d2_bases(K, nullptr);
+@@ -489,6 +538,23 @@ vector<shared_ptr<DFFullDist>> contract_D1_batch_direct(
+     da = ((da + 7) / 8) * 8;
+     da = std::max<size_t>(16, std::min<size_t>(da, asize));
+
++    xr_old=da;
++    std::unique_ptr<xms_memory::Workspace> xr_budget;
++    if (xr_request && mpi__->size()==1 && K==1 && xms_memory::ledger()) {
++      const size_t trial=std::min(xr_request,asize);
++      // Charge the complete worker buffers, including the original width.
++      // Keep the ticket pending until the workers and their scratch are gone.
++      constexpr size_t cap=512ULL<<20;
++      if (trial>da && eff_area<=cap/sizeof(double)/trial/size_t(nth)) {
++        const size_t bytes=sizeof(double)*eff_area*trial*size_t(nth);
++        try {
++          xr_budget.reset(new xms_memory::Workspace(bytes));
++          da=trial;
++          xr_bytes=bytes;
++        } catch(const xms_memory::Refused&) {}
++      }
++    }
++    xr_used=da;
+     const size_t natiles = (asize + da - 1) / da;
+     const size_t ntasks = tasks.size();
+     const size_t nwork = natiles * ntasks;
+@@ -581,6 +647,13 @@ vector<shared_ptr<DFFullDist>> contract_D1_batch_direct(
+     exc.rethrow_if_any();
+   }
+
++  int nth1 = std::max<int>(1, static_cast<int>(resources__->max_num_threads()));
++#ifdef _OPENMP
++  if (omp_in_parallel()) nth1 = 1;
++#else
++  nth1 = 1;
++#endif
++  const double t_scatter = profile ? grad_now() : 0.;
+   // Zero-aibj Fused-Y: scatter pre-contracted (Q, c, v) aibj contribution into fullks[k]
+   for (size_t k = 0; k < K; ++k) {
+     if (const auto* sden1 = dynamic_cast<const SMITH::MSCASPT2::AibjStreamDen1Tensor*>(targets[k].d2.get())) {
+@@ -589,6 +662,7 @@ vector<shared_ptr<DFFullDist>> contract_D1_batch_direct(
+     }
+   }
+
++  const double t_d11 = profile ? grad_now() : 0.;
+   // Exact factored & parallel one-body part sharing w(a) and full reads across all K targets
+   if (nclosed > 0 && asize > 0) {
+     auto is_cc = [&](const int i) { return i < nclosed; };
+@@ -616,13 +690,6 @@ vector<shared_ptr<DFFullDist>> contract_D1_batch_direct(
+       for (int s = 0; s < nclosed; ++s)
+         blas::ax_plus_y_n(1.0, vs[k].data(), asize, optrs[k] + asize * (static_cast<size_t>(s) + nocc1 * static_cast<size_t>(s)));
+
+-    int nth1 = std::max<int>(1, static_cast<int>(resources__->max_num_threads()));
+-#ifdef _OPENMP
+-    if (omp_in_parallel()) nth1 = 1;
+-#else
+-    nth1 = 1;
+-#endif
+-
+     const bool par_t = (nth1 > 1 && nall >= 8);
+ #ifdef _OPENMP
+     #pragma omp parallel num_threads(nth1) if (par_t)
+@@ -642,6 +709,7 @@ vector<shared_ptr<DFFullDist>> contract_D1_batch_direct(
+               blas::ax_plus_y_n(2.0 * dlt, w.data(), asize, optrs[k] + col_lt);
+           }
+         }
++        if (stream) continue; // both exchange terms are evaluated together below
+         for (int s = 0; s < nclosed; ++s) {
+           const size_t col_st = asize * (static_cast<size_t>(s) + nocc1 * static_cast<size_t>(t));
+           for (int l = 0; l < nocc; ++l) {
+@@ -657,32 +725,65 @@ vector<shared_ptr<DFFullDist>> contract_D1_batch_direct(
+       }
+     }
+
+-    const int nsl = nclosed * nocc;
+-    const bool par_sl = (nth1 > 1 && nsl >= 8);
++    if (stream) {
++      const int q = static_cast<int>(asize);
++      const int qo = static_cast<int>(asize * nocc1);
++      const int workers = std::min(nth1, nclosed);
++      for (size_t k = 0; k < K; ++k) {
++        const auto& d = *targets[k].d11;
++        // For an active t only closed l contribute. For virtual t all occupied l contribute.
++        const xr_yrs_stream::D11Block active(d.data(), d.ndim(), nclosed, nclosed, nocc);
++        const xr_yrs_stream::D11Block virt(d.data(), d.ndim(), nocc, nocc, nall);
++        if (!active.nt && !virt.nt) continue;
+ #ifdef _OPENMP
+-    #pragma omp parallel num_threads(nth1) if (par_sl)
++        #pragma omp parallel num_threads(workers) if (workers > 1)
+ #endif
+-    {
+-      LocalMKLGuardGrad mkl_guard(par_sl);
++        {
++          LocalMKLGuardGrad mkl_guard(workers > 1);
+ #ifdef _OPENMP
+-      #pragma omp for schedule(static)
++          #pragma omp for schedule(static)
+ #endif
+-      for (int sl = 0; sl < nsl; ++sl) {
+-        const int s = sl / nocc;
+-        const int l = sl % nocc;
+-        const size_t col_ls = asize * (static_cast<size_t>(l) + nocc1 * static_cast<size_t>(s));
+-        for (int t = 0; t < nall; ++t) {
+-          if (!is_exc(t, l)) continue;
+-          const double* f_st = iptr + asize * (static_cast<size_t>(s) + nocc1 * static_cast<size_t>(t));
+-          for (size_t k = 0; k < K; ++k) {
+-            const double dlt = targets[k].d11->element(l, t);
+-            if (dlt != 0.0)
+-              blas::ax_plus_y_n(-dlt, f_st, asize, optrs[k] + col_ls);
++          for (int s = 0; s < nclosed; ++s) {
++            active.add(s, q, qo, iptr, optrs[k]);
++            virt.add(s, q, qo, iptr, optrs[k]);
++          }
++        }
++      }
++    } else {
++      const int nsl = nclosed * nocc;
++      const bool par_sl = (nth1 > 1 && nsl >= 8);
++#ifdef _OPENMP
++      #pragma omp parallel num_threads(nth1) if (par_sl)
++#endif
++      {
++        LocalMKLGuardGrad mkl_guard(par_sl);
++#ifdef _OPENMP
++        #pragma omp for schedule(static)
++#endif
++        for (int sl = 0; sl < nsl; ++sl) {
++          const int s = sl / nocc;
++          const int l = sl % nocc;
++          const size_t col_ls = asize * (static_cast<size_t>(l) + nocc1 * static_cast<size_t>(s));
++          for (int t = 0; t < nall; ++t) {
++            if (!is_exc(t, l)) continue;
++            const double* f_st = iptr + asize * (static_cast<size_t>(s) + nocc1 * static_cast<size_t>(t));
++            for (size_t k = 0; k < K; ++k) {
++              const double dlt = targets[k].d11->element(l, t);
++              if (dlt != 0.0)
++                blas::ax_plus_y_n(-dlt, f_st, asize, optrs[k] + col_ls);
++            }
+           }
+         }
+       }
+     }
+   }
++  if (profile) {
++    std::printf("    * Y4 D1 profile (K=%zu, stream=%d, s): D2=%.6f fullks_aibj=%.6f D11=%.6f\n",
++                K, int(stream), t_scatter - t_start, t_d11 - t_scatter, grad_now() - t_d11);
++  }
++  if (profile || xr_request)
++    std::fprintf(stderr,"XR_Y4 request=%zu old=%zu active=%zu charged=%zu tasks=%zu d11=%d\n",
++                 xr_request,xr_old,xr_used,xr_bytes,tasks.size(),int(stream));
+   return outs;
+ }
+ #endif
+@@ -1256,7 +1357,7 @@ vector<CASPT2Grad::YBatchOutput> CASPT2Grad::compute_Y_batch(
+
+   // Batched Y4 (D1 contraction streaming `full` ONCE + 2index + D0) + Y5 Step 1 (dfback)
+   {
+-    vector<shared_ptr<DFFullDist>> fullks = contract_D1_batch_direct(full, nclosed, nocc, nall, targets);
++    vector<shared_ptr<DFFullDist>> fullks = contract_D1_batch_direct(full, nclosed, nocc, nall, targets, prof);
+     // D2 is never read again after contract_D1_batch_direct; release it immediately
+     // (unless check_parity needs targets[k].d2 for sequential verification) before allocating dfback/halfjj.
+     if (!check_parity) {
+@@ -2774,8 +2875,21 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
+         y_outs[k].fulld1.reset();
+       }
+
+-      shared_ptr<Matrix> qq = form_aux_2index_fast_grad(qri, halfjj, 1.0);
+-      xms_memory::event("effective", "qq", "allocated", {qq->ndim(), qq->mdim()});
++      const bool xr_qq_trace = ::bagel::xms_cpu::accelerated();
++      const bool xr_qq_check = ::bagel::xms_cpu::audit();
++      const bool xr_qq_use = xr_qq_trace && !xr_qq_check;
++      if (xr_qq_trace &&
++          (mpi__->size()!=1 || K!=1 || !plan.streamed || st.jobtitle!="force" ||
++           !qri || !halfjj || qri->block().size()!=1 || halfjj->block().size()!=1 ||
++           qri->block(0)->asize()!=geom_->naux() || halfjj->block(0)->asize()!=geom_->naux()))
++        throw std::runtime_error("XR_QQ requires one streamed local force and complete auxiliary blocks");
++      const double xr_qq_clock=xr_qq_check?grad_now():0.;
++      shared_ptr<Matrix> qq;
++      if (!xr_qq_use) {
++        qq=form_aux_2index_fast_grad(qri,halfjj,1.);
++        xms_memory::event("effective", "qq", "allocated", {qq->ndim(), qq->mdim()});
++      }
++      const double xr_qq_prior=xr_qq_check?(grad_now()-xr_qq_clock):0.;
+       vector<shared_ptr<const Matrix>> da;
+       vector<shared_ptr<const VectorB>> ca;
+       {
+@@ -2803,7 +2917,42 @@ vector<shared_ptr<GradFile>> GradEval<CASPT2Grad>::compute_batch(const vector<pa
+         ca.push_back(cd0);
+         da.push_back(d1ao);
+
++        const double xr_sep_begin=xr_qq_trace?grad_now():0.;
+         apply_separable_sepd_slabbed(qri, qq, halfjj, d1ao, d0occ);
++        if (xr_qq_trace) {
++          // Original Q = R H^T - H T^T. Now qri = R - T. The alternate
++          // Q' = (R-T) H^T differs by a skew matrix even for nonsymmetric
++          // D1. GradEval reads Q(i,j)+Q(j,i). Keep the charge term separate.
++          const size_t xr_q=geom_->naux();
++          const double xr_sep_time=grad_now()-xr_sep_begin;
++          double xr_peak=0.,xr_sym=0.,xr_ss=0.,xr_norm=0.;
++          xms_memory::Workspace xr_qq_mem(xr_qq_check?
++              xms_memory::sizing::product({xr_q,xr_q,sizeof(double)}):0);
++          const double xr_post_begin=grad_now();
++          auto xr_qalt=form_aux_2index_fast_grad(qri,halfjj,1.);
++          const double xr_post_time=grad_now()-xr_post_begin;
++          if (xr_qq_check) {
++            xr_qq_mem.materialized();
++            for (size_t j=0;j<xr_q;++j)
++              for (size_t i=0;i<xr_q;++i) {
++                const size_t ij=i+xr_q*j,ji=j+xr_q*i;
++                const double before=qq->data()[ij]+qq->data()[ji];
++                const double after=xr_qalt->data()[ij]+xr_qalt->data()[ji];
++                const double d=after-before;
++                if (!std::isfinite(d)) throw std::runtime_error("XR_QQ nonfinite weight");
++                xr_peak=std::max(xr_peak,std::fabs(xr_qalt->data()[ij]-qq->data()[ij]));
++                xr_sym=std::max(xr_sym,std::fabs(d));
++                xr_ss+=d*d;
++                xr_norm+=before*before;
++              }
++          } else {
++            qq=std::move(xr_qalt);
++            xms_memory::event("effective", "qq", "allocated", {qq->ndim(), qq->mdim()});
++          }
++          std::fprintf(stderr,"XR_QQ use=%d q=%zu old_s=%.9g sep_s=%.9g post_s=%.9g max=%.17g sym_max=%.17g sym_norm=%.17g scale=%.17g\n",
++                       int(xr_qq_use),xr_q,xr_qq_prior,xr_sep_time,xr_post_time,
++                       xr_peak,xr_sym,std::sqrt(xr_ss),std::sqrt(xr_norm));
++        }
+         qri->add_direct_product(cd1, d0mo, 1.0);
+         *qq += (*cd0 ^ *cd1) * 2.0;
+       }

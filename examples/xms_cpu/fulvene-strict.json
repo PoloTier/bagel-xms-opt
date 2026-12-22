@@ -1,0 +1,222 @@
+{
+  "bagel": [
+    {
+      "title": "molecule",
+      "basis": "cc-pvdz",
+      "df_basis": "cc-pvdz-jkfit",
+      "angstrom": true,
+      "geometry": [
+        {
+          "atom": "C",
+          "xyz": [
+            -2.91561059,
+            3.70487252,
+            -0.0432573026
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -3.84577041,
+            2.52779706,
+            0.0251198164
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -3.0270919,
+            1.4092505,
+            0.125064373
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -1.61019689,
+            1.82944572,
+            0.153292927
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -1.55456568,
+            3.19028858,
+            0.0546809009
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -3.30559697,
+            4.99628236,
+            -0.218194733
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -4.32666108,
+            5.39065839,
+            -0.263578738
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -2.55231256,
+            5.77152242,
+            -0.34169605
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -5.00368678,
+            2.63335379,
+            0.134538127
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -3.38988153,
+            0.374529972,
+            0.120721475
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -0.650191714,
+            1.30897083,
+            0.415275487
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -0.587472848,
+            3.67743633,
+            -0.00186887043
+          ]
+        }
+      ]
+    },
+    {
+      "title": "hf",
+      "charge": 0,
+      "thresh": 1e-11,
+      "maxiter": 100
+    },
+    {
+      "title": "active_guess",
+      "nelec": 6,
+      "nact": 6,
+      "threshold": 0.2,
+      "targets": [
+        {
+          "type": "pi",
+          "atoms": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "plane": [
+            1,
+            3,
+            5
+          ]
+        },
+        {
+          "type": "pi",
+          "atoms": [
+            6
+          ],
+          "plane": [
+            6,
+            1,
+            7
+          ]
+        }
+      ],
+      "diagnostics": "guess.json"
+    },
+    {
+      "title": "forces",
+      "method": [
+        {
+          "title": "caspt2",
+          "charge": 0,
+          "nspin": 0,
+          "nstate": 3,
+          "ci_basis": "csf",
+          "csf_table": "cas6-6.bgcsf",
+          "thresh": 1e-10,
+          "maxiter": 200,
+          "thresh_fci": 1e-12,
+          "maxiter_fci": 100,
+          "thresh_micro": 1e-10,
+          "thresh_microstep": 0.0001,
+          "maxiter_micro": 100,
+          "casscf_opt": {
+            "enabled": true,
+            "profile": true,
+            "z_batch": "on",
+            "z_target_tile": 1,
+            "z_verify_residual": true
+          },
+          "nclosed": 18,
+          "nact": 6,
+          "zthresh": 1e-12,
+          "smith": {
+            "method": "caspt2",
+            "ms": true,
+            "xms": true,
+            "sssr": true,
+            "frozen": true,
+            "shift": 0.2,
+            "shift_imag": true,
+            "maxtile": 24,
+            "maxiter": 2000,
+            "thresh": 1e-10
+          },
+          "smith_opt": {
+            "enabled": true,
+            "profile": true,
+            "aibj_stream": "on",
+            "state_parallel": "auto",
+            "projected_residual": true,
+            "rma_scratch": {
+              "pool": false
+            }
+          },
+          "grad_opt": {
+            "effective_density_storage": "streamed",
+            "response_group": 1,
+            "target_tile": 1
+          }
+        }
+      ],
+      "grads": [
+        {
+          "title": "force",
+          "target": 1,
+          "ciderivative": true,
+          "maxziter": 400
+        }
+      ],
+      "export": true
+    }
+  ],
+  "xms_memory": {
+    "memory_mib": 122880,
+    "ao_storage": "computed",
+    "q_cache": "memory",
+    "dry_run": false,
+    "ao_tile": 16
+  }
+}

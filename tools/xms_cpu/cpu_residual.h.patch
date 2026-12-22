@@ -1,0 +1,1483 @@
+--- a/cpu_residual.h
++++ b/cpu_residual.h
+@@ -60,6 +60,78 @@ namespace bagel {
+ namespace SMITH {
+ namespace CASPT2 {
+
++// SPDX-License-Identifier: GPL-3.0-or-later
++// FP64, one virtual pair at a time.  Arrays are column-major in (i,a,j,b).
++namespace xr_paired {
++inline void spin(const double* values, double* out, double* reverse,
++                 const size_t c, const size_t na, const size_t nb, bool offdiag) {
++  // For an off-diagonal block, p10(i,b,j,a) = p01(j,a,i,b).
++  // For a diagonal block follow the original virtual exchange. Its two
++  // evaluations of a denominator need not be bitwise symmetric.
++  for (size_t b=0;b<nb;++b) {
++    for (size_t j=0;j<c;++j) {
++      for (size_t a=0;a<na;++a) {
++        const size_t col=c*(a+na*(j+c*b));
++        const size_t ex=offdiag ? j+c*(a+na*c*b) : c*(b+nb*(j+c*a));
++        const size_t inc=offdiag ? c*na : 1;
++#ifdef _OPENMP
++        #pragma omp simd
++#endif
++        for (size_t i=0;i<c;++i)
++          out[col+i]=8.*values[col+i]-4.*values[ex+i*inc];
++      }
++    }
++  }
++  if (offdiag) blas::transpose(out,static_cast<int>(c*na),static_cast<int>(c*nb),reverse);
++}
++
++// One b-slice is sufficient to complete all closed exchanges. Read the
++// H10 transpose once, overwrite it with dxd01 for Lambda, then recycle
++// both H slabs as spin-adapted forward/reverse outputs. The three sums
++// keep the original b,j,a,i order and the original exchange orientation.
++inline void recover(const double* v, const double* h, double* transposed,
++                    const size_t c, const size_t na, const size_t nb,
++                    const double* closed, const double* va, const double* vb,
++                    double e0, double shift2, bool corr, double* to, double* tr,
++                    double& energy, double& norm, double& cx) {
++  const size_t stride=c*na, slice=c*stride;
++  for (size_t b=0;b<nb;++b) {
++    for (size_t j=0;j<c;++j) {
++      const double ej=vb[b]-closed[j];
++      for (size_t a=0;a<na;++a) {
++        const double e=ej+va[a];
++        const size_t local=c*a+stride*j;
++        const size_t col=local+slice*b;
++#ifdef _OPENMP
++        #pragma omp simd
++#endif
++        for (size_t i=0;i<c;++i) {
++          const double d=e-closed[i];
++          const double inv=1./(d*(d+e0)+shift2);
++          const double u=h[col+i]+transposed[col+i];
++          const double t=-(.5*v[col+i]+u)*inv;
++          const double red=d*t;
++          to[local+i]=t;
++          tr[local+i]=red;
++          if (corr) transposed[col+i]=-red*inv;
++        }
++      }
++    }
++    for (size_t j=0;j<c;++j)
++      for (size_t a=0;a<na;++a) {
++        const size_t local=c*a+stride*j;
++        const size_t col=local+slice*b;
++        for (size_t i=0;i<c;++i) {
++          const double tc=8.*tr[local+i]-4.*tr[j+c*a+stride*i];
++          energy+=tc*(.5*v[col+i]);
++          cx+=tc*to[local+i];
++          norm+=tc*tr[local+i];
++        }
++      }
++  }
++}
++} // namespace xr_paired
++
+ class OrthogonalResidualContext {
+  public:
+   struct SectorAxisInfo {
+@@ -2070,6 +2142,72 @@ class OrthogonalResidualContext {
+     }
+   }
+
++  void xr_accum_spin_rhs(
++      const size_t vb1, const size_t vb3,
++      double* yarbi_base,
++      std::vector<double>& yr_airj_all,
++      std::vector<double>& s_ca_loc,
++      std::mutex* vb_locks,
++      std::vector<double>& that01, std::vector<double>& that10,
++      std::vector<double>& yrarbi01, std::vector<double>& yrarbi10,
++      std::vector<double>& tmp_airj) const {
++    const size_t nc = nc_, nv = nv_;
++    const size_t n1 = ax_v_.sz[vb1], o1 = ax_v_.off[vb1];
++    const size_t n3 = ax_v_.sz[vb3], o3 = ax_v_.off[vb3];
++    const size_t sz = nc * n1 * nc * n3;
++    const size_t rx = rdim_[DenominatorView::SEC_ARBI];
++    const size_t rh = rdim_[DenominatorView::SEC_AIRJ];
++    const size_t rxh = rdim_[DenominatorView::SEC_AIRS];
++
++    if (rx > 0 && yarbi_base) {
++      yrarbi01.resize(rx * n1 * nc * n3);
++      call_dgemm("T", "N", rx, n1 * nc * n3, nc,
++                 -0.5, M_cx_arbi_.data(), nc, that01.data(), nc,
++                 0.0, yrarbi01.data(), rx);
++      if (vb1 < vb3) {
++        yrarbi10.resize(rx * n3 * nc * n1);
++        call_dgemm("T", "N", rx, n3 * nc * n1, nc,
++                   -0.5, M_cx_arbi_.data(), nc, that10.data(), nc,
++                   0.0, yrarbi10.data(), rx);
++        scatter_y_arbi_vpair(vb1, vb3, nullptr, yarbi_base, yrarbi01.data(), yrarbi10.data(), /*add_diag=*/false);
++      } else {
++        scatter_y_arbi_vpair(vb1, vb3, nullptr, yarbi_base, yrarbi01.data(), yrarbi01.data(), /*add_diag=*/false);
++      }
++    }
++    if (rh > 0 && !yr_airj_all.empty()) {
++      tmp_airj.resize(rh * nc * n1 * nc);
++      call_dgemm("N", "N", nc * n1 * nc, rh, n3,
++                 0.5, that01.data(), nc * n1 * nc, M_xa_airj_.data() + o3, nv,
++                 0.0, tmp_airj.data(), nc * n1 * nc);
++      {
++        std::lock_guard<std::mutex> lk(vb_locks[vb1]);
++        double* dst_v = yr_airj_all.data() + rh * nc * nc * o1;
++        const size_t tot = rh * nc * n1 * nc;
++        for (size_t k = 0; k < tot; ++k) dst_v[k] += tmp_airj[k];
++      }
++      if (vb1 < vb3) {
++        tmp_airj.resize(rh * nc * n3 * nc);
++        call_dgemm("N", "N", nc * n3 * nc, rh, n1,
++                 0.5, that10.data(), nc * n3 * nc, M_xa_airj_.data() + o1, nv,
++                 0.0, tmp_airj.data(), nc * n3 * nc);
++        std::lock_guard<std::mutex> lk(vb_locks[vb3]);
++        double* dst_v = yr_airj_all.data() + rh * nc * nc * o3;
++        const size_t tot = rh * nc * n3 * nc;
++        for (size_t k = 0; k < tot; ++k) dst_v[k] += tmp_airj[k];
++      }
++    }
++    if (rxh > 0 && !s_ca_loc.empty()) {
++      call_dgemm("N", "N", nc * n1, 1, nc * n3,
++                 0.5, that01.data(), nc * n1, F_ca_.data() + nc * o3, nc * n3,
++                 1.0, s_ca_loc.data() + nc * o1, nc * n1);
++      if (vb1 < vb3) {
++        call_dgemm("N", "N", nc * n3, 1, nc * n1,
++                   0.5, that10.data(), nc * n3, F_ca_.data() + nc * o1, nc * n1,
++                   1.0, s_ca_loc.data() + nc * o3, nc * n3);
++      }
++    }
++  }
++
+   void finalize_schur_rhs_airj_airs(const std::vector<double>& yr_airj_all,
+                                     const std::vector<double>& s_ca_all,
+                                     MultiTensor_<double>& out_mt) const {
+@@ -2316,9 +2454,23 @@ class OrthogonalResidualContext {
+   void apply(MultiTensor_<double>& x_mt,
+              MultiTensor_<double>& y_mt,
+              const bool schur_mode,
+-             const double inv_norm = 1.0) const {
++             const double inv_norm = 1.0,
++             double* xr_clock = nullptr, const bool xr_cheap = false, const bool xr_control = false) const {
++    auto xr_now=[]() {
++      return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    };
++    if (xr_clock) xr_clock[0]=xr_now();
+     if (!ready_) throw std::runtime_error("OrthogonalResidualContext::apply not initialized");
+     const bool do_scale = (inv_norm != 1.0);
++    // Verification applies the original seven-sector operator even in accelerated mode.
++    const bool fast_schur = schur_mode && !xr_control && ::bagel::xms_cpu::accelerated();
++    int xr_tile = fast_schur ? 24 : 0;
++    if (fast_schur) {
++      static std::once_flag once;
++      std::call_once(once,[]() {
++        std::fprintf(stderr,"XMS_SCHUR_WIDE mode=3\nXMS_SCHUR_D10 enabled=1\n");
++      });
++    }
+     if (do_scale) {
+       for (size_t s = 0; s < x_mt.nref(); ++s) x_mt.fac(s) *= inv_norm;
+     }
+@@ -2335,6 +2487,98 @@ class OrthogonalResidualContext {
+     const size_t rxh = rdim_[DenominatorView::SEC_AIRS];
+     const size_t rxxh = rdim_[DenominatorView::SEC_ARST];
+     const size_t rxhh = rdim_[DenominatorView::SEC_RIST];
++    // No full 8x8 closed spin tile fits the half-c schedule. Disable the
++    // associated AIRJ packing before any input is converted into that layout.
++    if (!xr_cheap && fast_schur && nc>=2 && nc/2<8 &&
++        xr_tile>0 && size_t(xr_tile)>=nc/2 && rx && rx<=nc && rh && ax_v_.nblk>1) {
++      static std::once_flag xr_small_info;
++      std::call_once(xr_small_info,[&]() {
++        std::fprintf(stderr,"XMS_SCHUR_MICRO d10=1 c=%zu width=%zu\n",nc,nc/2);
++      });
++      xr_tile=0;
++    }
++
++    // G1 per-panel fit. Test the *unstripped* bounds, including the stage-1
++    // reserve and diagonal unpack, before selecting a shared AIRJ layout.
++    const bool xr_fit_active = !xr_cheap && xr_tile > 0 &&
++      nc>=2 && rx && rx<=nc && rh && ax_v_.nblk>1;
++    const size_t xr_fit_width=xr_fit_active?std::min(nc/2,size_t(xr_tile)):0;
++    size_t xr_fit_limit=0;
++    if (xr_fit_active) {
++      if (ax_v_.nblk!=ax_v_.sz.size() || !nv)
++        throw std::invalid_argument("invalid virtual block count for Schur TILE_FIT");
++      const size_t top=*std::max_element(ax_v_.sz.begin(),ax_v_.sz.end());
++      const size_t lp=2147483647u;
++      // Fallback including the diagonal also uses c*c*n and c*n*n as GEMM
++      // dimensions. Neither the new nor the old path is safe beyond LP64.
++      if (!top || top>nv || nv>lp || nc>lp || rh>lp ||
++          nc>lp/top/nc || top>lp/top/nc ||
++          nc>std::vector<double>().max_size()/nc/top/top)
++        throw std::overflow_error("Schur G1 exceeds LP64 or addressable panel size");
++      xr_fit_limit=nc*nc*top*top;
++    }
++    auto xr_n_fits=[&](size_t n) {
++      if (!xr_fit_active) return rh<=n/2;
++      if (!n || rh>n) return false;
++      // 2*t*t*n1*n3 + h*c*c*n1 <= c*c*n1*n3, first with n=n3
++      // and then n=n1. All products fit by the LP64 check above.
++      return 2*xr_fit_width*xr_fit_width*n <= (n-rh)*nc*nc;
++    };
++    auto xr_pair_fits=[&](size_t n,size_t m) {
++      const bool yes=xr_n_fits(n) && xr_n_fits(m);
++      if (xr_fit_active && yes && (rh>n/2 || rh>m/2)) {
++        static std::once_flag expanded;
++        std::call_once(expanded,[&]() {
++          std::fprintf(stderr,"XMS_SCHUR_TILE_FIT expanded=1 c=%zu width=%zu rx=%zu rh=%zu n1=%zu n3=%zu panel_cap=%zu\n",
++            nc,xr_fit_width,rx,rh,n,m,xr_fit_limit);
++        });
++      }
++      return yes;
++    };
++    auto xr_g1_resize=[&](std::vector<double>& buf,size_t n) {
++      if (xr_fit_active) {
++        if (n>xr_fit_limit) throw std::overflow_error("Schur G1 logical panel bound");
++        // Avoid implicit geometric doubling when a tail tile is followed by a
++        // larger tile or a full diagonal. Do not shrink previously live slots.
++        if (n>buf.capacity() && buf.size()>n/2) buf.reserve(n);
++      }
++      buf.resize(n);
++    };
++    // The transposed AIRJ layout is shared only if every input block fits.
++    const bool xr_pack = xr_fit_active && std::all_of(ax_v_.sz.begin(),ax_v_.sz.end(),xr_n_fits);
++    const size_t xr_slab = xr_pack ? 8 : 0;
++    if (xr_pack) {
++      static std::once_flag once;
++      std::call_once(once,[]() {
++        std::fprintf(stderr,"XMS_SCHUR_PACK mode=2\nXMS_SCHUR_STRIP width=8\n");
++      });
++    }
++    // dir=true converts (h,i,a,j) to the transposed closed-panel layout.
++    auto xr_aj_layout=[&](size_t n, bool dir, const double* in, double* out) {
++      const size_t block=std::min(nc/2,static_cast<size_t>(xr_tile));
++      for (size_t J=0;J<nc;J+=block) {
++        const size_t w=std::min(nc-J,block);
++        for (size_t I=0;I<nc;I+=block) {
++          const size_t u=std::min(nc-I,block);
++          const size_t step=xr_slab?xr_slab:n;
++          for (size_t V=0;V<n;V+=step) {
++            const size_t r=std::min(step,n-V);
++            const size_t pos=rh*(n*(nc*J+w*I)+V*u*w), m=u*r*w;
++            for (size_t j=0;j<w;++j)
++              for (size_t a=0;a<r;++a) {
++                const size_t old=rh*(I+nc*(V+a+n*(J+j)));
++                const size_t col=u*(a+r*j);
++                for (size_t i=0;i<u;++i)
++                  for (size_t h=0;h<rh;++h) {
++                    if (dir) out[pos+col+i+m*h]=in[old+h+rh*i];
++                    else out[old+h+rh*i]=in[pos+col+i+m*h];
++                  }
++              }
++          }
++        }
++      }
++    };
++
+     const double s05 = std::sqrt(0.5);
+
+     double* x_arbs = const_cast<double*>(x_mt.at(DenominatorView::SEC_ARBS)->storage_window().local_data());
+@@ -2457,6 +2701,13 @@ class OrthogonalResidualContext {
+     {
+       ::bagel::thread_budget::ScopedMklLocalThreads mkl_one(1);
+       ThreadScratch ts;
++      double xr_work[7]={}, xr_stamp=0.;
++      auto xr_split=[&](int slot) {
++        if (!xr_clock) return;
++        const double now=xr_now();
++        if (slot>=0) xr_work[slot]+=now-xr_stamp;
++        xr_stamp=now;
++      };
+       auto& tbuf0 = ts.t0;
+       auto& tbuf1 = ts.t1;
+       auto& tbuf2 = ts.t2;
+@@ -2494,7 +2745,16 @@ class OrthogonalResidualContext {
+             }
+           }
+           if (rh > 0) {
++            if (xr_pack) {
++              const size_t top=*std::max_element(ax_v_.sz.begin(),ax_v_.sz.end());
++              const size_t t=std::min(nc/2,static_cast<size_t>(xr_tile));
++              ts.H01.reserve(2*t*t*top*top+rh*nc*nc*top);
++              xr_g1_resize(ts.H01,rh*nc*n1*nc);
++              gather_dx_airj_vblk(vb,x_airj,do_scale,inv_norm,ts.H01.data());
++              xr_aj_layout(n1,true,ts.H01.data(),dx_airj_v[vb].data());
++            } else {
+             gather_dx_airj_vblk(vb, x_airj, do_scale, inv_norm, dx_airj_v[vb].data());
++            }
+           } else if (do_scale) {
+             const auto& slices = interm_slices_[DenominatorView::SEC_AIRJ];
+             const auto& tm = tmap_[DenominatorView::SEC_AIRJ];
+@@ -2908,6 +3168,11 @@ class OrthogonalResidualContext {
+ #endif
+
+       // =====================================================================
++
++#ifdef _OPENMP
++      #pragma omp master
++#endif
++      { if (xr_clock) xr_clock[1]=xr_now(); }
+       // STAGE 2: FUSED L2-RESIDENT (vb1 <= vb3) PASS OVER ALL LARGE SECTORS!
+       //   Finishes y_aibj (8-sector) OR Tile-Streamed Schur (ZERO aibj RAM!),
+       //   y_arbs (COMPLETE!), y_arbi (COMPLETE with G_arbi^{-1}!),
+@@ -2928,6 +3193,7 @@ class OrthogonalResidualContext {
+           const bool offdiag = (vb1 < vb3);
+           const size_t n13 = n1 * n3;
+
++          xr_split(-1);
+           // 2.1 Gather dx_arbs_01 (and _10), dx_arbi_01 (and _10)
+           std::vector<double>& dx_arbs01 = tbuf0;
+           std::vector<double>& dx_arbs10 = tbuf1;
+@@ -3000,16 +3266,398 @@ class OrthogonalResidualContext {
+             }
+           }
+
++          xr_split(0);
+           // 2.2 Group 1: aibj <-> {arbi, airj, airs} (8-sector OR Tile-Streamed A1-Schur!)
++          if (!xr_cheap) {
++          if (xr_slab && xr_tile>0 && offdiag && nc>=2 && rx>0 && rh>0 && rx<=nc &&
++              xr_pair_fits(n1,n3)) {
++            const size_t width=std::min(nc/2,static_cast<size_t>(xr_tile));
++            const size_t cc=nc*nc, ab=n1*n3, span=width*width*std::min(n1,xr_slab)*std::min(n3,xr_slab);
++            static std::once_flag xr_tile_info;
++            std::call_once(xr_tile_info,[&]() {
++              std::fprintf(stderr,"XMS_SCHUR_TILE enabled=1 closed_width=%zu c=%zu n1=%zu n3=%zu rx=%zu rh=%zu\n",
++                           width,nc,n1,n3,rx,rh);
++            });
++            const bool have_f=f_ca_nonzero_ && rxh>0;
++            // H_ij,H_ji and the private AIRJ result each fit in H01/H10 together.
++            // The two D and two hat arrays are input and output slabs for ARBI.
++            xr_g1_resize(ts.H01,2*span+rh*cc*n1);
++            xr_g1_resize(ts.H10,2*span+rh*cc*n3);
++            xr_g1_resize(ts.dxd01,rx*nc*ab);
++            xr_g1_resize(ts.dxd10,rx*nc*ab);
++            xr_g1_resize(ts.that01,rx*nc*ab);
++            xr_g1_resize(ts.that10,rx*nc*ab);
++            ts.aux0.resize(std::max(rh*width*width*std::max(n1,n3),width*(n1+n3)));
++            double* const tmp=ts.aux0.data();
++            // Pack ARBI by closed blocks: x,a,j,b with j now local.
++            struct Side {
++              size_t a,b,oa,ob,va;
++              double* H;
++              double* X;
++              double* Y;
++              const double* dx;
++              double* dy;
++              size_t na=0,start=0,more=0;
++            };
++            const Side fwd={n1,n3,o1,o3,vb1,ts.H01.data(),ts.dxd01.data(),ts.that01.data(),dx_arbi01.data(),yr_arbi01.data()};
++            const Side rev={n3,n1,o3,o1,vb3,ts.H10.data(),ts.dxd10.data(),ts.that10.data(),dx_arbi10.data(),yr_arbi10.data()};
++            auto arbi=[&](const Side& z,bool write){
++              for (size_t B=0;B<z.b;B+=xr_slab) {
++                const size_t rb=std::min(xr_slab,z.b-B);
++                for (size_t A=0;A<z.a;A+=xr_slab) {
++                  const size_t ra=std::min(xr_slab,z.a-A);
++                  const size_t off=rx*nc*(B*z.a+rb*A);
++                  for (size_t J=0;J<nc;J+=width) {
++                    const size_t w=std::min(width,nc-J);
++                    for (size_t b=0;b<rb;++b)
++                      for (size_t j=0;j<w;++j) {
++                        const size_t old=rx*(A+z.a*(J+j+nc*(B+b)));
++                        const size_t cur=off+rx*ra*(J*rb+j+w*b);
++                        if (write) {
++                          for (size_t l=0;l<rx*ra;++l) z.dy[old+l]+=z.Y[cur+l];
++                        } else {
++                          std::copy_n(z.dx+old,rx*ra,z.X+cur);
++                        }
++                      }
++                  }
++                }
++              }
++            };
++            arbi(fwd,false);
++            arbi(rev,false);
++            auto forward=[&](const Side& z,size_t I,size_t u,size_t J,size_t w,double* h){
++              const size_t m=u*z.a*w;
++              const double* const aj=dx_airj_v[z.va].data();
++              if (!xr_pack) for (size_t j=0;j<w;++j)
++                for (size_t a=0;a<z.a;++a)
++                  std::copy_n(aj+rh*(I+nc*(a+z.a*(J+j))),rh*u,tmp+rh*u*(a+z.a*j));
++              call_dgemm("N","N",u,z.a*z.b*w,rx,-0.25,M_cx_arbi_.data()+I,nc,z.X+rx*z.a*z.b*J,rx,0.,h,u);
++              const double* panel=xr_pack ? aj+rh*(z.na*(J*nc+w*I)+z.start*u*w) : tmp;
++              call_dgemm(xr_pack?"N":"T","T",m,z.b,rh,0.25,panel,xr_pack?m:rh,
++                         M_xa_airj_.data()+z.ob,nv,1.,h,m);
++            };
++            auto backward=[&](const Side& z,size_t I,size_t u,size_t J,size_t w,const double* h){
++              const size_t m=u*z.a*w;
++              call_dgemm("T","N",rx,z.a*z.b*w,u,-0.5,M_cx_arbi_.data()+I,nc,h,u,I?1.:0.,z.Y+rx*z.a*z.b*J,rx);
++              double* panel=xr_pack ? z.H+2*span+rh*(z.na*(J*nc+w*I)+z.start*u*w) : tmp;
++              call_dgemm("N","N",m,rh,z.b,0.5,h,m,M_xa_airj_.data()+z.ob,nv,z.more?1.:0.,panel,m);
++              if (!xr_pack) for (size_t j=0;j<w;++j)
++                for (size_t a=0;a<z.a;++a) {
++                  double* const y=z.H+2*span+rh*(I+nc*(a+z.a*(J+j)));
++                  const double* const t=tmp+u*(a+z.a*j);
++                  for (size_t i=0;i<u;++i)
++                    for (size_t k=0;k<rh;++k) y[k+rh*i]=t[i+m*k];
++                }
++              if (rxh>0) {
++                for (size_t b=0;b<z.b;++b)
++                  std::copy_n(F_ca_.data()+J+nc*(z.ob+b),w,tmp+w*b);
++                // A projected vector cannot overlap its input, even for u=w=1.
++                double* const sv=tmp+w*z.b;
++                call_dgemm("N","N",u*z.a,1,w*z.b,0.5,h,u*z.a,tmp,w*z.b,0.,sv,u*z.a);
++                for (size_t a=0;a<z.a;++a)
++                  for (size_t i=0;i<u;++i) s_ca_loc[I+i+nc*(z.oa+a)]+=sv[i+u*a];
++              }
++            };
++            for (size_t J=0;J<nc;J+=width) {
++              const size_t w=std::min(width,nc-J);
++              for (size_t I=0;I<=J;I+=width) {
++                const size_t u=std::min(width,nc-I);
++                for (size_t a0=0;a0<n1;a0+=xr_slab)
++                  for (size_t b0=0;b0<n3;b0+=xr_slab) {
++                    const size_t ra=std::min(n1-a0,xr_slab), rb=std::min(n3-b0,xr_slab);
++                    const auto sub=[&](Side z,size_t a,size_t b,size_t start,size_t other){
++                      const size_t off=rx*nc*(other*z.a+b*start);
++                      z.X+=off;
++                      z.Y+=off;
++                      z.na=z.a;
++                      z.start=start;
++                      z.more=other;
++                      z.oa+=start;
++                      z.ob+=other;
++                      z.a=a;
++                      z.b=b;
++                      return z;
++                    };
++                    const auto fpart=sub(fwd,ra,rb,a0,b0);
++                    const auto rpart=sub(rev,rb,ra,b0,a0);
++                    // Four partners for distinct occupied blocks, two for I=J.
++                    double* const A=fpart.H;
++                    double* const B=rpart.H;
++                    double* const C=fpart.H+span;
++                    double* const D=rpart.H+span;
++                    forward(fpart,I,u,J,w,A);
++                    forward(rpart,J,w,I,u,B);
++                    if (I!=J) {
++                      forward(fpart,J,w,I,u,C);
++                      forward(rpart,I,u,J,w,D);
++                    }
++                    for (size_t b=0;b<rb;++b) {
++                      for (size_t a=0;a<ra;++a) {
++                        double* const p=A+u*(a+ra*w*b);
++                        double* const q=B+w*(b+rb*u*a);
++                        double* const r=C+w*(a+ra*u*b);
++                        double* const s=D+u*(b+rb*w*a);
++#if defined(__AVX512F__)
++                        if (u>=8 && w>=8) {
++                          const double* f1=have_f?F_ca_.data()+nc*(fpart.oa+a):nullptr;
++                          const double* f2=have_f?F_ca_.data()+nc*(fpart.ob+b):nullptr;
++                          const double* m1=have_f?m_airs.data()+nc*(fpart.oa+a):nullptr;
++                          const double* m2=have_f?m_airs.data()+nc*(fpart.ob+b):nullptr;
++                          const size_t np=u*ra, nq=w*rb, nr=w*ra, ns=u*rb;
++                          for (size_t j=0;j+8<=w;j+=8)
++                            for (size_t i=0;i+8<=u && (I!=J || i<=j);i+=8) {
++                              auto op=have_f ? xr_spin::tile<true> : xr_spin::tile<false>;
++                              op(p+i+np*j,q+j+nq*i,(I==J?p:r)+j+nr*i,(I==J?q:s)+i+ns*j,
++                                 np,nq,nr,ns,eig_c_.data(),eig_c_.data(),ev1[a0+a],ev3[b0+b],e0loc_,shift2_,
++                                 f1,f2,m1,m2,I+i,J+j,I+i==J+j);
++                            }
++                          if (!(u%8) && !(w%8)) continue;
++                        }
++#endif
++#if defined(__AVX512F__)
++                        const size_t iu=u/8*8,jw=w/8*8;
++#else
++                        const size_t iu=0,jw=0;
++#endif
++                        for (size_t j=0;j<w;++j) {
++                          const double e=(ev3[b0+b]-eig_c_[J+j])+ev1[a0+a];
++                          const double ma=have_f?0.25*m_airs[J+j+nc*(fpart.ob+b)]:0.;
++                          const double fb=have_f?0.25*F_ca_[J+j+nc*(fpart.ob+b)]:0.;
++                          const double mb=have_f?0.25*m_airs[J+j+nc*(fpart.oa+a)]:0.;
++                          const double fa=have_f?0.25*F_ca_[J+j+nc*(fpart.oa+a)]:0.;
++#ifdef _OPENMP
++                          #pragma omp simd
++#endif
++                          for (size_t i=j<jw?iu:0;i<u;++i) {
++                            const size_t i0=I+i;
++                            const double d=e-eig_c_[i0];
++                            const double f=have_f?(ma*F_ca_[i0+nc*(fpart.oa+a)]+fb*m_airs[i0+nc*(fpart.oa+a)]):0.;
++                            const double dt=-(d/(d*(d+e0loc_)+shift2_))*((p[i+u*ra*j]+q[j+w*rb*i])+f);
++                            if (I==J) {
++                              tmp[i+u*j]=dt;
++                            } else {
++                              const double d2=((ev3[b0+b]-eig_c_[i0])+ev1[a0+a])-eig_c_[J+j];
++                              const double g=have_f?(mb*F_ca_[i0+nc*(fpart.ob+b)]+fa*m_airs[i0+nc*(fpart.ob+b)]):0.;
++                              const double et=-(d2/(d2*(d2+e0loc_)+shift2_))*((r[j+w*ra*i]+s[i+u*rb*j])+g);
++                              p[i+u*ra*j]=q[j+w*rb*i]=8.*dt-4.*et;
++                              r[j+w*ra*i]=s[i+u*rb*j]=8.*et-4.*dt;
++                            }
++                          }
++                        }
++                        if (I==J) {
++                          for (size_t j=0;j<w;++j)
++                            for (size_t i=j<jw?iu:0;i<u;++i) {
++                              const double dt=tmp[i+u*j], et=tmp[j+u*i];
++                              p[i+u*ra*j]=8.*dt-4.*et;
++                              q[i+u*rb*j]=8.*et-4.*dt;
++                            }
++                        }
++                      }
++                    }
++                    backward(fpart,I,u,J,w,A);
++                    backward(rpart,J,w,I,u,B);
++                    if (I!=J) {
++                      backward(fpart,J,w,I,u,C);
++                      backward(rpart,I,u,J,w,D);
++                    }
++                  }
++              }
++            }
++            auto reduce=[&](const Side& z){
++              arbi(z,true);
++              std::lock_guard<std::mutex> lk(vb_locks[z.va]);
++              double* const dst=yr_airj_v[z.va].data();
++              for (size_t k=0;k<rh*cc*z.a;++k) dst[k]+=z.H[k+2*span];
++            };
++            reduce(fwd);
++            reduce(rev);
++          } else
++          if (xr_tile>0 && offdiag && nc>=2 && rx>0 && rh>0 && rx<=nc &&
++              xr_pair_fits(n1,n3)) {
++            const size_t width=std::min(nc/2,static_cast<size_t>(xr_tile));
++            const size_t cc=nc*nc, ab=n1*n3, span=width*width*ab;
++            static std::once_flag xr_tile_info;
++            std::call_once(xr_tile_info,[&]() {
++              std::fprintf(stderr,"XMS_SCHUR_TILE enabled=1 closed_width=%zu c=%zu n1=%zu n3=%zu rx=%zu rh=%zu\n",
++                           width,nc,n1,n3,rx,rh);
++            });
++            const bool have_f=f_ca_nonzero_ && rxh>0;
++            // H_ij,H_ji and the private AIRJ result each fit in H01/H10 together.
++            // The two D and two hat arrays are input and output slabs for ARBI.
++            xr_g1_resize(ts.H01,2*span+rh*cc*n1);
++            xr_g1_resize(ts.H10,2*span+rh*cc*n3);
++            xr_g1_resize(ts.dxd01,rx*nc*ab);
++            xr_g1_resize(ts.dxd10,rx*nc*ab);
++            xr_g1_resize(ts.that01,rx*nc*ab);
++            xr_g1_resize(ts.that10,rx*nc*ab);
++            ts.aux0.resize(std::max(rh*width*width*std::max(n1,n3),width*(n1+n3)));
++            double* const tmp=ts.aux0.data();
++            // Pack ARBI by closed blocks: x,a,j,b with j now local.
++            struct Side {
++              size_t a,b,oa,ob,va;
++              double* H;
++              double* X;
++              double* Y;
++              const double* dx;
++              double* dy;
++            };
++            const Side fwd={n1,n3,o1,o3,vb1,ts.H01.data(),ts.dxd01.data(),ts.that01.data(),dx_arbi01.data(),yr_arbi01.data()};
++            const Side rev={n3,n1,o3,o1,vb3,ts.H10.data(),ts.dxd10.data(),ts.that10.data(),dx_arbi10.data(),yr_arbi10.data()};
++            auto arbi=[&](const Side& z,bool write){
++              for (size_t J=0;J<nc;J+=width) {
++                const size_t w=std::min(width,nc-J);
++                for (size_t b=0;b<z.b;++b) {
++                  const size_t old=rx*z.a*(J+nc*b);
++                  const size_t cur=rx*z.a*(J*z.b+w*b);
++                  if (write) {
++                    for (size_t l=0;l<rx*z.a*w;++l) z.dy[old+l]+=z.Y[cur+l];
++                  } else {
++                    std::copy_n(z.dx+old,rx*z.a*w,z.X+cur);
++                  }
++                }
++              }
++            };
++            arbi(fwd,false);
++            arbi(rev,false);
++            auto forward=[&](const Side& z,size_t I,size_t u,size_t J,size_t w,double* h){
++              const size_t m=u*z.a*w;
++              const double* const aj=dx_airj_v[z.va].data();
++              if (!xr_pack) for (size_t j=0;j<w;++j)
++                for (size_t a=0;a<z.a;++a)
++                  std::copy_n(aj+rh*(I+nc*(a+z.a*(J+j))),rh*u,tmp+rh*u*(a+z.a*j));
++              call_dgemm("N","N",u,ab*w,rx,-0.25,M_cx_arbi_.data()+I,nc,z.X+rx*ab*J,rx,0.,h,u);
++              const double* panel=xr_pack ? aj+rh*z.a*(J*nc+w*I) : tmp;
++              call_dgemm(xr_pack?"N":"T","T",m,z.b,rh,0.25,panel,xr_pack?m:rh,
++                         M_xa_airj_.data()+z.ob,nv,1.,h,m);
++            };
++            auto backward=[&](const Side& z,size_t I,size_t u,size_t J,size_t w,const double* h){
++              const size_t m=u*z.a*w;
++              call_dgemm("T","N",rx,ab*w,u,-0.5,M_cx_arbi_.data()+I,nc,h,u,I?1.:0.,z.Y+rx*ab*J,rx);
++              double* panel=xr_pack ? z.H+2*span+rh*z.a*(J*nc+w*I) : tmp;
++              call_dgemm("N","N",m,rh,z.b,0.5,h,m,M_xa_airj_.data()+z.ob,nv,0.,panel,m);
++              if (!xr_pack) for (size_t j=0;j<w;++j)
++                for (size_t a=0;a<z.a;++a) {
++                  double* const y=z.H+2*span+rh*(I+nc*(a+z.a*(J+j)));
++                  const double* const t=tmp+u*(a+z.a*j);
++                  for (size_t i=0;i<u;++i)
++                    for (size_t k=0;k<rh;++k) y[k+rh*i]=t[i+m*k];
++                }
++              if (rxh>0) {
++                for (size_t b=0;b<z.b;++b)
++                  std::copy_n(F_ca_.data()+J+nc*(z.ob+b),w,tmp+w*b);
++                // A projected vector cannot overlap its input, even for u=w=1.
++                double* const sv=tmp+w*z.b;
++                call_dgemm("N","N",u*z.a,1,w*z.b,0.5,h,u*z.a,tmp,w*z.b,0.,sv,u*z.a);
++                for (size_t a=0;a<z.a;++a)
++                  for (size_t i=0;i<u;++i) s_ca_loc[I+i+nc*(z.oa+a)]+=sv[i+u*a];
++              }
++            };
++            for (size_t J=0;J<nc;J+=width) {
++              const size_t w=std::min(width,nc-J);
++              for (size_t I=0;I<=J;I+=width) {
++                const size_t u=std::min(width,nc-I);
++                // Four partners for distinct occupied blocks, two for I=J.
++                double* const A=fwd.H;
++                double* const B=rev.H;
++                double* const C=fwd.H+span;
++                double* const D=rev.H+span;
++                forward(fwd,I,u,J,w,A);
++                forward(rev,J,w,I,u,B);
++                if (I!=J) {
++                  forward(fwd,J,w,I,u,C);
++                  forward(rev,I,u,J,w,D);
++                }
++                for (size_t b=0;b<n3;++b) {
++                  for (size_t a=0;a<n1;++a) {
++                    double* const p=A+u*(a+n1*w*b);
++                    double* const q=B+w*(b+n3*u*a);
++                    double* const r=C+w*(a+n1*u*b);
++                    double* const s=D+u*(b+n3*w*a);
++#if defined(__AVX512F__)
++                    if (!(u%8) && !(w%8)) {
++                      const double* f1=have_f?F_ca_.data()+nc*(o1+a):nullptr;
++                      const double* f2=have_f?F_ca_.data()+nc*(o3+b):nullptr;
++                      const double* m1=have_f?m_airs.data()+nc*(o1+a):nullptr;
++                      const double* m2=have_f?m_airs.data()+nc*(o3+b):nullptr;
++                      const size_t np=u*n1, nq=w*n3, nr=w*n1, ns=u*n3;
++                      for (size_t j=0;j<w;j+=8)
++                        for (size_t i=0;i<u && (I!=J || i<=j);i+=8) {
++                          auto op=have_f ? xr_spin::tile<true> : xr_spin::tile<false>;
++                          op(p+i+np*j,q+j+nq*i,(I==J?p:r)+j+nr*i,(I==J?q:s)+i+ns*j,
++                             np,nq,nr,ns,eig_c_.data(),eig_c_.data(),ev1[a],ev3[b],e0loc_,shift2_,
++                             f1,f2,m1,m2,I+i,J+j,I+i==J+j);
++                        }
++                      continue;
++                    }
++#endif
++                    for (size_t j=0;j<w;++j) {
++                      const double e=(ev3[b]-eig_c_[J+j])+ev1[a];
++                      const double ma=have_f?0.25*m_airs[J+j+nc*(o3+b)]:0.;
++                      const double fb=have_f?0.25*F_ca_[J+j+nc*(o3+b)]:0.;
++                      const double mb=have_f?0.25*m_airs[J+j+nc*(o1+a)]:0.;
++                      const double fa=have_f?0.25*F_ca_[J+j+nc*(o1+a)]:0.;
++#ifdef _OPENMP
++                      #pragma omp simd
++#endif
++                      for (size_t i=0;i<u;++i) {
++                        const size_t i0=I+i;
++                        const double d=e-eig_c_[i0];
++                        const double f=have_f?(ma*F_ca_[i0+nc*(o1+a)]+fb*m_airs[i0+nc*(o1+a)]):0.;
++                        const double dt=-(d/(d*(d+e0loc_)+shift2_))*((p[i+u*n1*j]+q[j+w*n3*i])+f);
++                        if (I==J) {
++                          tmp[i+u*j]=dt;
++                        } else {
++                          const double d2=((ev3[b]-eig_c_[i0])+ev1[a])-eig_c_[J+j];
++                          const double g=have_f?(mb*F_ca_[i0+nc*(o3+b)]+fa*m_airs[i0+nc*(o3+b)]):0.;
++                          const double et=-(d2/(d2*(d2+e0loc_)+shift2_))*((r[j+w*n1*i]+s[i+u*n3*j])+g);
++                          p[i+u*n1*j]=q[j+w*n3*i]=8.*dt-4.*et;
++                          r[j+w*n1*i]=s[i+u*n3*j]=8.*et-4.*dt;
++                        }
++                      }
++                    }
++                    if (I==J) {
++                      for (size_t j=0;j<w;++j)
++                        for (size_t i=0;i<u;++i) {
++                          const double dt=tmp[i+u*j], et=tmp[j+u*i];
++                          p[i+u*n1*j]=8.*dt-4.*et;
++                          q[i+u*n3*j]=8.*et-4.*dt;
++                        }
++                    }
++                  }
++                }
++                backward(fwd,I,u,J,w,A);
++                backward(rev,J,w,I,u,B);
++                if (I!=J) {
++                  backward(fwd,J,w,I,u,C);
++                  backward(rev,I,u,J,w,D);
++                }
++              }
++            }
++            auto reduce=[&](const Side& z){
++              arbi(z,true);
++              std::lock_guard<std::mutex> lk(vb_locks[z.va]);
++              double* const dst=yr_airj_v[z.va].data();
++              for (size_t k=0;k<rh*cc*z.a;++k) dst[k]+=z.H[k+2*span];
++            };
++            reduce(fwd);
++            reduce(rev);
++          }
++
++          else
+           {
+             const size_t sz_d = nc * n1 * nc * n3;
+             auto& H01 = ts.H01;
+             auto& H10 = ts.H10;
+-            H01.resize(sz_d);
+-            compute_H_vpair(vb1, vb3, m_airs.data(), dx_arbi01.data(),
+-                            rh > 0 ? dx_airj_v[vb1].data() : nullptr, H01.data());
++            xr_g1_resize(H01,sz_d);
++            const double* canonical_aj=rh ? dx_airj_v[vb1].data() : nullptr;
++            if (xr_pack) {
++              ts.aux0.resize(rh*nc*n1*nc);
++              xr_aj_layout(n1,false,canonical_aj,ts.aux0.data());
++              canonical_aj=ts.aux0.data();
++            }
++            compute_H_vpair(vb1,vb3,m_airs.data(),dx_arbi01.data(),canonical_aj,H01.data());
+             if (offdiag) {
+-              H10.resize(sz_d);
++              xr_g1_resize(H10,sz_d);
+               compute_H_vpair(vb3, vb1, m_airs.data(), dx_arbi10.data(),
+                               rh > 0 ? dx_airj_v[vb3].data() : nullptr, H10.data());
+             }
+@@ -3017,11 +3665,48 @@ class OrthogonalResidualContext {
+             auto& dxd10 = ts.dxd10;
+             auto& that01 = ts.that01;
+             auto& that10 = ts.that10;
+-            dxd01.resize(sz_d);
+-            that01.resize(sz_d);
+-            if (offdiag) { dxd10.resize(sz_d); that10.resize(sz_d); }
+-
+-            if (schur_mode) {
++            const bool xr_d10=fast_schur && offdiag;
++            xr_g1_resize(dxd01,xr_d10 ? nc*nc : sz_d);
++            xr_g1_resize(that01,sz_d);
++            if (offdiag) { if (!xr_d10) xr_g1_resize(dxd10,sz_d); xr_g1_resize(that10,sz_d); }
++
++            if (xr_d10) {
++              const size_t stride0=nc*n1, stride1=nc*n3;
++              double* const dx=dxd01.data();
++              for (size_t j3=0;j3<n3;++j3) {
++                const double e3=ev3[j3];
++                for (size_t j1=0;j1<n1;++j1) {
++                  const size_t p0=nc*(j1+n1*nc*j3), p1=nc*(j3+n3*nc*j1);
++                  const double* const h1=H10.data()+p1;
++                  for (size_t i2=0;i2<nc;++i2) {
++                    const double e32=e3-eig_c_[i2];
++                    const double e321=e32+ev1[j1];
++                    const double* const h0=H01.data()+p0+i2*stride0;
++                    double* const d0=dx+i2*nc;
++#ifdef _OPENMP
++                    #pragma omp simd
++#endif
++                    for (size_t i0=0;i0<nc;++i0) {
++                      const double D=e321-eig_c_[i0];
++                      const double u=h0[i0]+h1[i2+i0*stride1];
++                      d0[i0]=-(D / (D * (D + e0loc_) + shift2_)) * u;
++                    }
++                  }
++                  for (size_t i2=0;i2<nc;++i2) {
++                    double* const t0=that01.data()+p0+i2*stride0;
++                    double* const t1=that10.data()+p1+i2*stride1;
++#ifdef _OPENMP
++                    #pragma omp simd
++#endif
++                    for (size_t i0=0;i0<nc;++i0) {
++                      const double a=dx[i0+nc*i2], b=dx[i2+nc*i0];
++                      t0[i0]=8.0*a-4.0*b;
++                      t1[i0]=8.0*b-4.0*a;
++                    }
++                  }
++                }
++              }
++            } else if (schur_mode) {
+               // Tile-Streamed A1-Schur: dx_D_01 = -(D / M_DD) * (H01 + H10_sw), ZERO aibj RAM!
+               const double* h1_base = offdiag ? H10.data() : H01.data();
+               for (size_t j3 = 0; j3 < n3; ++j3) {
+@@ -3125,7 +3810,7 @@ class OrthogonalResidualContext {
+             }
+
+             // Build t_hat01 = 8*dxd01 - 4*dxd10 (and t_hat10)
+-            if (offdiag) {
++            if (xr_d10) { /* packed above */ } else if (offdiag) {
+               for (size_t j3 = 0; j3 < n3; ++j3)
+                 for (size_t i2 = 0; i2 < nc; ++i2)
+                   for (size_t j1 = 0; j1 < n1; ++j1) {
+@@ -3173,11 +3858,13 @@ class OrthogonalResidualContext {
+               call_dgemm("T", "T", rh, nc * n1 * nc, n3,
+                          0.5, M_xa_airj_.data() + o3, nv, that01.data(), nc * n1 * nc,
+                          0.0, tmp_aj.data(), rh);
++              if (xr_pack) xr_aj_layout(n1,true,tmp_aj.data(),H01.data());
++              const double* contribution=xr_pack ? H01.data() : tmp_aj.data();
+               {
+                 std::lock_guard<std::mutex> lk(vb_locks[vb1]);
+                 double* dv = yr_airj_v[vb1].data();
+                 const size_t tot = tmp_aj.size();
+-                for (size_t k = 0; k < tot; ++k) dv[k] += tmp_aj[k];
++                for (size_t k = 0; k < tot; ++k) dv[k] += contribution[k];
+               }
+               if (offdiag) {
+                 tmp_aj.resize(rh * nc * n3 * nc);
+@@ -3202,6 +3889,8 @@ class OrthogonalResidualContext {
+             }
+           }
+
++                    }
++xr_split(1);
+           // 2.3 Group 2: arbs <-> arbi (adaptive c<a vs c>=a FLOP factorization!)
+           if (rx > 0 && rxx > 0) {
+             if (fuse_fcx_arbs_arbi_) {
+@@ -3282,6 +3971,42 @@ class OrthogonalResidualContext {
+               }
+             } else {
+               // Large-c factored path (Stilbene/TPE: c >= a): K(rx*a x rxx) then F_cx(c x a)!
++              auto& s2_01 = ts.aux1;
++              auto& s2_10 = ts.aux2;
++              auto& tmp_sw = ts.aux3;
++              if (fast_schur && na && n1 && n3 && rx<=2147483647/std::max(n1,n3)) {
++              // One matrix product per b, merging the independent a columns.
++              auto fwd_one = [&](const double* da_bs, double* yr_bi, size_t na_l, size_t nb_l) {
++                const size_t nab=na_l*nb_l, m=rx*na_l;
++                auto& tu=ts.aux0;
++                auto& tc=ts.aux1;
++                tu.resize(rxa*nab);
++                tc.resize(m*na);
++                call_dgemm("N","N",rxa,nab,rxx,1.,K_arbs_arbi_.data(),rxa,da_bs,rxx,0.,tu.data(),rxa);
++                for (size_t b=0;b<nb_l;++b) {
++                  for (size_t a=0;a<na_l;++a)
++                    for (size_t t=0;t<na;++t)
++                      std::copy_n(tu.data()+rx*(t+na*(a+na_l*b)),rx,tc.data()+rx*a+m*t);
++                  call_dgemm("N","T",m,nc,na,1.,tc.data(),m,F_cx_.data(),nc,1.,yr_bi+m*nc*b,m);
++                }
++              };
++              fwd_one(dx_arbs01.data(),yr_arbi01.data(),n1,n3);
++              if (offdiag) fwd_one(dx_arbs10.data(),yr_arbi10.data(),n3,n1);
++              auto build_S2 = [&](const double* da_bi, size_t na_l, size_t nb_l, std::vector<double>& S2_out) {
++                const size_t m=rx*na_l;
++                auto& tc=ts.aux0;
++                tc.resize(m*na);
++                S2_out.resize(m*na*nb_l);
++                for (size_t b=0;b<nb_l;++b) {
++                  call_dgemm("N","N",m,na,nc,1.,da_bi+m*nc*b,m,F_cx_.data(),nc,0.,tc.data(),m);
++                  for (size_t a=0;a<na_l;++a)
++                    for (size_t t=0;t<na;++t)
++                      std::copy_n(tc.data()+rx*a+m*t,rx,S2_out.data()+rx*(t+na*(a+na_l*b)));
++                }
++              };
++              build_S2(dx_arbi01.data(), n1, n3, s2_01);
++              if (offdiag) build_S2(dx_arbi10.data(), n3, n1, s2_10);
++              } else {
+               auto fwd_one = [&](const double* da_bs, double* yr_bi, size_t na_l, size_t nb_l) {
+                 const size_t nab = na_l * nb_l;
+                 auto& tu = ts.aux0;
+@@ -3317,11 +4042,9 @@ class OrthogonalResidualContext {
+                   }
+                 }
+               };
+-              auto& s2_01 = ts.aux1;
+-              auto& s2_10 = ts.aux2;
+-              auto& tmp_sw = ts.aux3;
+               build_S2(dx_arbi01.data(), n1, n3, s2_01);
+               if (offdiag) build_S2(dx_arbi10.data(), n3, n1, s2_10);
++              }
+               call_dgemm("T", "N", rxx, n13, rxa, 0.5, K_arbs_arbi_.data(), rxa, s2_01.data(), rxa,
+                          1.0, yr_arbs01.data(), rxx);
+               tmp_sw.resize(rxx * n13);
+@@ -3349,6 +4072,7 @@ class OrthogonalResidualContext {
+             }
+           }
+
++          xr_split(2);
+           // 2.4 Group 6 (arbs <-> arst):
+           //   6b-i (arst -> arbs) into yr_arbs01 (and _10), FINISHES y_arbs completely!
+           //   6a-i (arbs -> T_arbs_f) accumulated into T_arbs_f(:, :, vb1/vb3) under vb_locks!
+@@ -3402,7 +4126,142 @@ class OrthogonalResidualContext {
+                               x_arbs, yr_arbs10.data(), y_arbs);
+           }
+
++          xr_split(3);
+           // 2.5 Group 4: airs <-> arbi (4a into yr_arbi, 4b into S_arbi_airs!)
++          // Fuse G4 and both G6 edges using the same two directional panels.
++          // The extra Fock row is F_ca(i,b), with the exact G6 factors -1 and 2.
++          const size_t xr_k=na+1;
++          const size_t xr_rows=2*rx*(n1+n3);
++          const size_t xr_pair=2*rx*n13;
++          const size_t xr_need=(2*rxa*nc+rx)*(n1+n3)
++            + 2*xr_pair + (2*rx*std::max(n1,n3)+std::max(n1,n3))*xr_k;
++          const bool xr_edges46=fast_schur && offdiag && rx && na && rxh && rxxh
++            && nc && xr_rows<=2147483647 && xr_k<=2147483647;
++          const bool xr_single46=xr_need<=nc*nc*n13;
++          bool xr_split46=false;
++          if (xr_edges46 && !xr_single46 && n1 && n3) {
++            // H01 and H10 are private to this worker, dead since G1. The b
++            // accumulator is the only object moved. Require live doubles, not
++            // vector capacity. No resize or reserve on this path.
++            const size_t bsize=(2*rxa*nc+rx)*n3;
++            xr_split46=bsize<=ts.H10.size() && bsize<=xr_need
++                       && xr_need-bsize<=ts.H01.size();
++            static std::once_flag seen_split46[2][2];
++            std::call_once(seen_split46[int(xr_cheap)][int(xr_split46)],[&](){
++              std::fprintf(stderr,"XMS_SCHUR_SPLIT46 active=%d cheap=%d c=%zu a=%zu rx=%zu n1=%zu n3=%zu need=%zu right=%zu H01=%zu H10=%zu\n",
++                int(xr_split46),int(xr_cheap),nc,na,rx,n1,n3,xr_need,bsize,ts.H01.size(),ts.H10.size());
++            });
++          }
++          // After G1 both spin slots are dead. Only one other contiguous
++          // region is needed for the two panels, projection and Fock column.
++          double* xr_third=nullptr;
++          if (!xr_cheap && xr_edges46 &&
++              !xr_single46 && !xr_split46 && n1 && n3 && xr_k) {
++            const size_t cap=std::min(ts.that01.size()/n1,ts.that10.size()/n3);
++            auto& box=ts.H01.size()>=ts.dxd01.size()?ts.H01:ts.dxd01;
++            if (cap>=rx && rx<=(cap-rx)/2/nc/na && rx<=box.size()/4/n1/n3) {
++              const size_t room=(box.size()-4*rx*n1*n3)/std::max(n1,n3)/xr_k;
++              if (room && rx<=(room-1)/2) {
++                xr_third=box.data();
++                static std::once_flag once3;
++                std::call_once(once3,[&](){
++                  std::fprintf(stderr,"XMS_SCHUR_THREE46 active=1 c=%zu a=%zu rx=%zu n1=%zu n3=%zu left=%zu right=%zu panel=%zu\n",
++                    nc,na,rx,n1,n3,ts.that01.size(),ts.that10.size(),box.size());
++                });
++              }
++            }
++          }
++          const bool xr_46=xr_edges46 && (xr_single46 || xr_split46 || xr_third);
++          if (xr_46) {
++            // Reuse dead H storage without growing the original one-panel bound.
++            if (!xr_third && !xr_split46 && ts.H01.size()<xr_need) xr_g1_resize(ts.H01,xr_need);
++            struct Slice {
++              size_t v,o,n;
++              double *s,*t,*panel;
++            };
++            double* const base=xr_third ? ts.that01.data() : ts.H01.data();
++            const size_t srow=2*rxa*nc+rx;
++            double* const accum_b=xr_third ? ts.that10.data() : xr_split46 ? ts.H10.data() : base+srow*n1;
++            double* const z=xr_third ? xr_third : base+srow*(xr_split46 ? n1 : n1+n3);
++            Slice a{vb1,o1,n1,base,base+2*rxa*nc*n1,z};
++            Slice b{vb3,o3,n3,accum_b,accum_b+2*rxa*nc*n3,z+xr_pair};
++            double* const p=z+2*xr_pair;
++            double* const f=p+2*rx*std::max(n1,n3)*xr_k;
++            auto factor=[&](const Slice& s,size_t i){
++              for (size_t j=0;j<s.n;++j) {
++                std::copy_n(F_xa_.data()+na*(s.o+j),na,f+xr_k*j);
++                f[na+xr_k*j]=F_ca_[i+nc*(s.o+j)];
++              }
++            };
++            auto push=[&](const Slice& left,const Slice& right,size_t i){
++              const size_t m=2*rx*left.n;
++              for (size_t j=0;j<left.n;++j) {
++                const double* const g=T_airs_arbi.data()+2*rxa*(i+nc*(left.o+j));
++                double* const col=p+2*rx*j;
++                for (size_t u=0;u<na;++u) {
++                  std::copy_n(g+rx*u,rx,col+m*u);
++                  std::copy_n(g+rxa+rx*u,rx,col+m*u+rx);
++                }
++                const double* const q=q_arbi.data()+rx*(left.o+j);
++                for (size_t x=0;x<rx;++x) {
++                  col[m*na+x]=-q[x];
++                  col[m*na+rx+x]=2.*q[x];
++                }
++              }
++              factor(right,i);
++              call_dgemm("N","N",m,right.n,xr_k,1.,p,m,f,xr_k,0.,left.panel,m);
++            };
++            auto pull=[&](const Slice& left,const Slice& right,size_t i){
++              const size_t m=2*rx*left.n;
++              factor(right,i);
++              call_dgemm("N","T",m,xr_k,right.n,1.,left.panel,m,f,xr_k,0.,p,m);
++              for (size_t j=0;j<left.n;++j) {
++                double* const d=left.s+2*rxa*(i+nc*j);
++                const double* const col=p+2*rx*j;
++                for (size_t u=0;u<na;++u) {
++                  std::copy_n(col+m*u,rx,d+rx*u);
++                  std::copy_n(col+m*u+rx,rx,d+rxa+rx*u);
++                }
++                for (size_t x=0;x<rx;++x) {
++                  const double e=2.*col[m*na+rx+x]-col[m*na+x];
++                  if(i) left.t[rx*j+x]+=e;
++                  else left.t[rx*j+x]=e;
++                }
++              }
++            };
++            for (size_t i=0;i<nc;++i) {
++              push(a,b,i);
++              push(b,a,i);
++              for (size_t k=0;k<n3;++k)
++                for (size_t j=0;j<n1;++j) {
++                  const size_t q0=rx*(j+n1*(i+nc*k)),q1=rx*(k+n3*(i+nc*j));
++                  double* const u0=a.panel+2*rx*(j+n1*k);
++                  double* const u1=b.panel+2*rx*(k+n3*j);
++#ifdef _OPENMP
++                  #pragma omp simd
++#endif
++                  for (size_t x=0;x<rx;++x) {
++                    yr_arbi01[q0+x]+=u0[rx+x]+u1[x];
++                    yr_arbi10[q1+x]+=u1[rx+x]+u0[x];
++                    const double v0=dx_arbi01[q0+x],v1=dx_arbi10[q1+x];
++                    u0[x]=v1; u0[rx+x]=v0;
++                    u1[x]=v0; u1[rx+x]=v1;
++                  }
++                }
++              pull(a,b,i);
++              pull(b,a,i);
++            }
++            auto join=[&](const Slice& s){
++              std::lock_guard<std::mutex> lk(vb_locks[s.v]);
++              double* const dst=S_arbi_airs.data()+2*rxa*nc*s.o;
++              double* const t=t_arbi_ca.data()+rx*s.o;
++              for (size_t k=0;k<2*rxa*nc*s.n;++k) dst[k]+=s.s[k];
++              for (size_t k=0;k<rx*s.n;++k) t[k]+=s.t[k];
++            };
++            join(a);
++            join(b);
++          }
++          else
+           if (rx > 0 && rxh > 0) {
+             // 4a: G91 (TA4 at (i2, a3_in) * F_xa(u, a1_out)) + G94 (TB4 at (i2, a1_in) * F_xa(u, a3_out))
+             auto airs_to_arbi = [&](size_t oa, size_t na_l, size_t ob, size_t nb_l, double* yr_ab) {
+@@ -3478,8 +4337,9 @@ class OrthogonalResidualContext {
+             if (offdiag) arbi_to_airs(vb3, o3, n3, vb1, o1, n1, dx_arbi10.data());
+           }
+
++          xr_split(4);
+           // 2.6 Group 6: arst <-> arbi (6b-iii into yr_arbi, 6a-iii into t_arbi_ca!)
+-          if (rx > 0 && rxxh > 0) {
++          if (!xr_46 && rx > 0 && rxxh > 0) {
+             auto arst_arbi = [&](size_t vb_a, size_t oa, size_t na_l,
+                                  size_t vb_b, size_t ob, size_t nb_l,
+                                  const double* da_ab, double* yr_ab) {
+@@ -3530,13 +4390,23 @@ class OrthogonalResidualContext {
+             if (offdiag) arst_arbi(vb3, o3, n3, vb1, o1, n1, dx_arbi10.data(), yr_arbi10.data());
+           }
+
++          xr_split(5);
+           // 2.7 FINALIZE y_arbi(vb1, vb3) & (vb3, vb1): apply G_arbi^{-1} = (2I + P_v)/3 + (D^2+shift2)*x!
+           scatter_y_arbi_vpair(vb1, vb3, x_arbi, y_arbi,
+                                yr_arbi01.data(), offdiag ? yr_arbi10.data() : yr_arbi01.data(),
+                                /*add_diag=*/true);
++          xr_split(6);
+         });
+       }
+
++      if (xr_clock) {
++        for (int j=0;j<7;++j) {
++#ifdef _OPENMP
++          #pragma omp atomic update
++#endif
++          xr_clock[5+j]+=xr_work[j];
++        }
++      }
+       // Reduce thread-local s_ca_loc into s_ca_aibj
+ #ifdef _OPENMP
+       #pragma omp critical
+@@ -3549,6 +4419,11 @@ class OrthogonalResidualContext {
+ #endif
+
+       // =====================================================================
++
++#ifdef _OPENMP
++      #pragma omp master
++#endif
++      { if (xr_clock) xr_clock[2]=xr_now(); }
+       // STAGE 3: Finish airj (ALL 4 edges + G_airj^{-1}) & feed risj, airs, rist!
+       // =====================================================================
+       ts.t_airj_ca_loc.assign(rh * nc, 0.0);
+@@ -3574,6 +4449,14 @@ class OrthogonalResidualContext {
+           }
+           const double* dx_aj = dx_airj_v[vb1].data();  // (rh, i0, j1, i2)
+           double* yr_aj = yr_airj_v[vb1].data();        // already holds aibj -> airj!
++          if (xr_pack) {
++            xr_g1_resize(ts.H01,rh*nc*n1*nc);
++            xr_g1_resize(ts.H10,rh*nc*n1*nc);
++            xr_aj_layout(n1,false,dx_aj,ts.H01.data());
++            xr_aj_layout(n1,false,yr_aj,ts.H10.data());
++            dx_aj=ts.H01.data();
++            yr_aj=ts.H10.data();
++          }
+
+           // 3a: risj -> airj: sum_u T_risj_airj(rh, u, i0, i2) * F_xa(u, o1+j1)
+           if (rhh > 0) {
+@@ -3752,6 +4635,11 @@ class OrthogonalResidualContext {
+       }
+
+       // =====================================================================
++
++#ifdef _OPENMP
++      #pragma omp master
++#endif
++      { if (xr_clock) xr_clock[3]=xr_now(); }
+       // STAGE 4: FINALIZE arst, rist, airs, risj! (ONE Z_xxh, ONE Z_xhh, ONE K4^T, ONE K5^T!)
+       // =====================================================================
+       // 4a. Finish arst + airs per virtual block vb (100% disjoint across vb!)
+@@ -3872,6 +4760,7 @@ class OrthogonalResidualContext {
+       }
+     }
+     exc.rethrow_if_any();
++    if (xr_clock) xr_clock[4]=xr_now();
+   }
+
+  private:
+@@ -5937,7 +6826,7 @@ inline int choose_vpair_threads(const AibjStreamEngine& engine,
+ // Multi-state Pass 1: ONE RI stream over B_cv computes 7-sector Schur RHS
+ //   out_mts[s] = (src_mts[s] ? *src_mts[s] : 0) + M_{RD}^(s) (-M_{DD}^(s)^{-1} (0.5 * V_aibj))
+ // for all active states simultaneously with zero aibj allocation.
+-inline void eval_schur_rhs_from_bcv_batch(
++inline void xr_cached_eval_schur_rhs_from_bcv_batch(
+     const AibjBcvStore& bcv,
+     const std::vector<const OrthogonalResidualContext*>& ctxs,
+     const std::vector<const MultiTensor_<double>*>& src_mts,
+@@ -5984,10 +6873,50 @@ inline void eval_schur_rhs_from_bcv_batch(
+     }
+   }
+
++  ::bagel::xr_gram::Pass xr_access(bcv,1);
+   AibjStreamEngine engine(bcv);
+   size_t max_vb_sz = 0;
+   for (size_t vb = 0; vb < ax_v.nblk; ++vb) max_vb_sz = std::max(max_vb_sz, ax_v.sz[vb]);
+-  const int nth = detail_aibj_stream::choose_vpair_threads(engine, nc, max_vb_sz, /*bufs=*/5);
++  int nth = detail_aibj_stream::choose_vpair_threads(engine, nc, max_vb_sz, /*bufs=*/5);
++  const bool fast_pairs = ::bagel::xms_cpu::accelerated();
++  bool xr_fast=false, xr_same=true;
++  size_t xr_panel=0,xr_arbi=0,xr_airj=0,xr_bytes=0;
++  std::unique_ptr<::bagel::xms_memory::Workspace> xr_charge;
++  if (fast_pairs && nc && nv && max_vb_sz) {
++    size_t xr_rx=0,xr_rh=0;
++    for (const auto s:active) {
++      const auto* x=ctxs[s];
++      if (x->nc()!=nc || x->nv()!=nv || x->ax_v().sz!=ax_v.sz || x->ax_v().off!=ax_v.off)
++        throw std::logic_error("XR_P12 requires matching pair layouts");
++      xr_rx=std::max(xr_rx,x->rdim(DenominatorView::SEC_ARBI));
++      xr_rh=std::max(xr_rh,x->rdim(DenominatorView::SEC_AIRJ));
++      if (ref_ctx->shift2()!=x->shift2() || ref_ctx->e0loc()!=x->e0loc() ||
++          !std::equal(x->eig_c(),x->eig_c()+nc,ref_ctx->eig_c()) ||
++          !std::equal(x->eig_v(),x->eig_v()+nv,ref_ctx->eig_v())) xr_same=false;
++    }
++    using ld=long double;
++    const ld p=ld(nc)*max_vb_sz;
++    const ld t=p*p, ar=ld(xr_rx)*p*max_vb_sz, ai=ld(xr_rh)*p*nc;
++    // One RI tile, two spin outputs, shared denominator input and ARBI/AIRJ scratch.
++    const ld per=(4*t+2*ar+ai+ld(na_st)*(ld(nc)*nv+8))*sizeof(double)+65536.L;
++    const int workers=engine.num_threads();
++    const ld cost=per*workers;
++    if (cost<=3.L*1024*1024*1024 && p*nc<=2147483647.L && p*max_vb_sz<=2147483647.L) {
++      try {
++        xr_bytes=static_cast<size_t>(cost);
++        xr_charge.reset(new ::bagel::xms_memory::Workspace(xr_bytes));
++        nth=workers;
++        xr_fast=true;
++        xr_panel=static_cast<size_t>(t);
++        xr_arbi=static_cast<size_t>(ar);
++        xr_airj=static_cast<size_t>(ai);
++      } catch (const ::bagel::xms_memory::Refused&) {}
++    }
++  }
++  if (fast_pairs)
++    std::fprintf(stderr,"XR_P12 pass=%d active=%d identical=%d workers=%d bytes=%zu\n",
++                 1,int(xr_fast),int(xr_same),nth,xr_fast?xr_bytes:0);
++
+
+   // Thread-local s_ca accumulators [tid][k] for deterministic reduction
+   std::vector<std::vector<std::vector<double>>> s_ca_tls(static_cast<size_t>(nth));
+@@ -6001,20 +6930,38 @@ inline void eval_schur_rhs_from_bcv_batch(
+
+   // Per-thread reusable scratch buffers (allocated once per thread)
+   struct ThreadScratch {
++    std::vector<double> xr_v;
+     std::vector<double> dxd01, dxd10, that01, that10, yrarbi01, yrarbi10, tmp_airj;
+   };
+   std::vector<ThreadScratch> tls_ws(static_cast<size_t>(nth));
++  if (xr_fast) for (auto& w:tls_ws) {
++    w.dxd01.reserve(xr_panel);
++    w.that01.reserve(xr_panel);
++    w.that10.reserve(xr_panel);
++    w.yrarbi01.reserve(xr_arbi);
++    w.yrarbi10.reserve(xr_arbi);
++    w.tmp_airj.reserve(xr_airj);
++  }
+
+   engine.for_each_vpair([&](int tid, size_t vb1, size_t vb3, AibjStreamEngine::VpairTileContext& tctx) {
+     auto& ws = tls_ws[static_cast<size_t>(tid)];
+     const double* V01 = nullptr;
+-    tctx.eval_vpair_direct(V01);
++    V01=xr_access.get(vb1,vb3,[&]() -> const double* {
++      if (xr_fast) {
++        if (!ws.xr_v.size()) ws.xr_v.resize(xr_panel);
++        AibjStreamEngine::eval_vpair_full(bcv,vb1,vb3,ws.xr_v.data());
++        return ws.xr_v.data();
++      }
++      const double* tile=nullptr;
++      tctx.eval_vpair_direct(tile);
++      return tile;
++    });
+
+     const size_t n1 = ax_v.sz[vb1], o1 = ax_v.off[vb1];
+     const size_t n3 = ax_v.sz[vb3], o3 = ax_v.off[vb3];
+     const size_t sz = nc * n1 * nc * n3;
+     ws.dxd01.resize(sz);
+-    if (vb1 < vb3) ws.dxd10.resize(sz);
++    if (!xr_fast && vb1 < vb3) ws.dxd10.resize(sz);
+
+     for (size_t k = 0; k < na_st; ++k) {
+       const auto* ctx = ctxs[active[k]];
+@@ -6024,26 +6971,40 @@ inline void eval_schur_rhs_from_bcv_batch(
+       const double e0loc = ctx->e0loc();
+       const double shift2 = ctx->shift2();
+
+-      // dxd01 = -(D / (D * (D + e0loc) + shift2)) * (0.5 * V01)
+-      for (size_t j3 = 0; j3 < n3; ++j3) {
+-        const double e3 = ev3[j3];
+-        for (size_t i2 = 0; i2 < nc; ++i2) {
+-          const double e32 = e3 - ec[i2];
+-          for (size_t j1 = 0; j1 < n1; ++j1) {
+-            const double e321 = e32 + ev1[j1];
+-            const size_t col = nc * (j1 + n1 * (i2 + nc * j3));
+-            const double* vp = V01 + col;
+-            double* dp = ws.dxd01.data() + col;
+-#ifdef _OPENMP
+-            #pragma omp simd
+-#endif
+-            for (size_t i0 = 0; i0 < nc; ++i0) {
+-              const double D = e321 - ec[i0];
+-              dp[i0] = -(D / (D * (D + e0loc) + shift2)) * (0.5 * vp[i0]);
++      if (xr_fast && (k==0 || !xr_same)) {
++        ws.that01.resize(sz);
++        if (vb1<vb3) ws.that10.resize(sz);
++      }
++      if (!xr_fast || !k || !xr_same) {
++        // dxd01 = -(D / (D * (D + e0loc) + shift2)) * (0.5 * V01)
++        for (size_t j3 = 0; j3 < n3; ++j3) {
++          const double e3 = ev3[j3];
++          for (size_t i2 = 0; i2 < nc; ++i2) {
++            const double e32 = e3 - ec[i2];
++            for (size_t j1 = 0; j1 < n1; ++j1) {
++              const double e321 = e32 + ev1[j1];
++              const size_t col = nc * (j1 + n1 * (i2 + nc * j3));
++              const double* vp = V01 + col;
++              double* dp = ws.dxd01.data() + col;
++  #ifdef _OPENMP
++              #pragma omp simd
++  #endif
++              for (size_t i0 = 0; i0 < nc; ++i0) {
++                const double D = e321 - ec[i0];
++                dp[i0] = -(D / (D * (D + e0loc) + shift2)) * (0.5 * vp[i0]);
++              }
+             }
+           }
+         }
+       }
++      if (xr_fast) {
++        if (!k || !xr_same)
++          xr_paired::spin(ws.dxd01.data(),ws.that01.data(),ws.that10.data(),nc,n1,n3,vb1<vb3);
++        ctx->xr_accum_spin_rhs(vb1,vb3,yarbi_bases[k],yr_airj_all[k],
++            s_ca_tls[static_cast<size_t>(tid)][k],vb_locks[k].get(),
++            ws.that01,ws.that10,ws.yrarbi01,ws.yrarbi10,ws.tmp_airj);
++        continue;
++      }
+       // Exact particle-exchange symmetry: dxd10(i0, j3, i2, j1) = dxd01(i2, j1, i0, j3) = dxd01^T!
+       if (vb1 < vb3)
+         blas::transpose(ws.dxd01.data(), static_cast<int>(nc * n1), static_cast<int>(nc * n3), ws.dxd10.data());
+@@ -6054,6 +7015,30 @@ inline void eval_schur_rhs_from_bcv_batch(
+           ws.that01, ws.that10, ws.yrarbi01, ws.yrarbi10, ws.tmp_airj);
+     }
+   }, nth);
++  if (xr_fast && xr_airj) {
++    // All workers have returned. Each TLS buffer can be reused now.
++#ifdef _OPENMP
++    #pragma omp parallel for num_threads(nth) schedule(static)
++#endif
++    for (size_t vb=0;vb<ax_v.nblk;++vb) {
++#ifdef _OPENMP
++      const size_t t=static_cast<size_t>(omp_get_thread_num());
++#else
++      const size_t t=0;
++#endif
++      auto& tmp=tls_ws[t].tmp_airj;
++      const size_t n=nc*ax_v.sz[vb]*nc;
++      for (size_t k=0;k<na_st;++k) {
++        if (yr_airj_all[k].empty()) continue;
++        const size_t rh=ctxs[active[k]]->rdim(DenominatorView::SEC_AIRJ);
++        if (!rh) continue;
++        tmp.resize(n*rh);
++        double* block=yr_airj_all[k].data()+rh*nc*nc*ax_v.off[vb];
++        blas::transpose(block,static_cast<int>(n),static_cast<int>(rh),tmp.data());
++        std::copy_n(tmp.data(),tmp.size(),block);
++      }
++    }
++  }
+
+   // Deterministic reduction of s_ca_tls and final G_airj^{-1} / airs scatter
+   for (size_t k = 0; k < na_st; ++k) {
+@@ -6077,7 +7062,7 @@ inline void OrthogonalResidualContext::eval_schur_rhs_from_bcv(
+   std::vector<const OrthogonalResidualContext*> ctxs{this};
+   std::vector<const MultiTensor_<double>*> srcs{src_mt};
+   std::vector<MultiTensor_<double>*> outs{&out_mt};
+-  eval_schur_rhs_from_bcv_batch(bcv, ctxs, srcs, outs);
++  xr_cached_eval_schur_rhs_from_bcv_batch(bcv, ctxs, srcs, outs);
+ }
+
+ // ============================================================================
+@@ -6091,7 +7076,7 @@ struct AibjPass2StateOut {
+   double cx_aibj = 0.0;           // <T_D | D   | T_D> (dpow=1, for pt2energy_)
+ };
+
+-inline void eval_aibj_pass2_batch(
++inline void xr_cached_eval_aibj_pass2_batch(
+     const AibjBcvStore& bcv,
+     const std::vector<const OrthogonalResidualContext*>& ctxs,
+     const std::vector<const MultiTensor_<double>*>& t_orth7,
+@@ -6151,10 +7136,51 @@ inline void eval_aibj_pass2_batch(
+     }
+   }
+
++  ::bagel::xr_gram::Pass xr_access(bcv,2);
+   AibjStreamEngine engine(bcv);
+   size_t max_vb_sz = 0;
+   for (size_t vb = 0; vb < ax_v.nblk; ++vb) max_vb_sz = std::max(max_vb_sz, ax_v.sz[vb]);
+-  const int nth = detail_aibj_stream::choose_vpair_threads(engine, nc, max_vb_sz, /*bufs=*/8);
++  int nth = detail_aibj_stream::choose_vpair_threads(engine, nc, max_vb_sz, /*bufs=*/8);
++  const bool fast_pairs = ::bagel::xms_cpu::accelerated();
++  bool xr_fast=false;
++  size_t xr_panel=0,xr_arbi=0,xr_airj=0,xr_slice=0,xr_bytes=0;
++  std::unique_ptr<::bagel::xms_memory::Workspace> xr_charge;
++  if (fast_pairs && nc && nv && max_vb_sz) {
++    size_t xr_rx=0,xr_rh=0;
++    for (const auto s:active) {
++      const auto* x=ctxs[s];
++      if (x->nc()!=nc || x->nv()!=nv || x->ax_v().sz!=ax_v.sz || x->ax_v().off!=ax_v.off)
++        throw std::logic_error("XR_P12 requires matching pair layouts");
++      xr_rx=std::max(xr_rx,x->rdim(DenominatorView::SEC_ARBI));
++      xr_rh=std::max(xr_rh,x->rdim(DenominatorView::SEC_AIRJ));
++    }
++    using ld=long double;
++    const ld p=ld(nc)*max_vb_sz;
++    const ld t=p*p, ar=ld(xr_rx)*p*max_vb_sz, ai=ld(xr_rh)*p*nc;
++    const ld slice=p*nc;
++    // RI miss, two spin outputs, shared denominator input. Pass 2
++    // reuses its two H matrices for the spin outputs. One pair of
++    // ARBI gather/scatter buffers, one AIRJ output and two b-slices.
++    const ld per=(4*t+2*ar+ai+2*slice+ld(na_st)*(ld(nc)*nv+8))*sizeof(double)+65536.L;
++    const int workers=engine.num_threads();
++    const ld cost=per*workers;
++    if (cost<=3.L*1024*1024*1024 && p*nc<=2147483647.L && p*max_vb_sz<=2147483647.L) {
++      try {
++        xr_bytes=static_cast<size_t>(cost);
++        xr_charge.reset(new ::bagel::xms_memory::Workspace(xr_bytes));
++        nth=workers;
++        xr_fast=true;
++        xr_panel=static_cast<size_t>(t);
++        xr_slice=static_cast<size_t>(slice);
++        xr_arbi=static_cast<size_t>(ar);
++        xr_airj=static_cast<size_t>(ai);
++      } catch (const ::bagel::xms_memory::Refused&) {}
++    }
++  }
++  if (fast_pairs)
++    std::fprintf(stderr,"XR_P12 pass=%d active=%d identical=%d workers=%d bytes=%zu\n",
++                 2,int(xr_fast),0,nth,xr_fast?xr_bytes:0);
++
+
+   std::vector<std::vector<AibjPass2StateOut>> scalar_tls(
+       static_cast<size_t>(nth), std::vector<AibjPass2StateOut>(na_st));
+@@ -6168,23 +7194,42 @@ inline void eval_aibj_pass2_batch(
+   }
+
+   struct ThreadScratch {
++    std::vector<double> xr_v;
+     std::vector<double> dxarbi01, dxarbi10, H01, H10;
+     std::vector<double> to01, tr01, dxd01, dxd10;
+     std::vector<double> that01, that10, yrarbi01, yrarbi10, tmp_airj;
+   };
+   std::vector<ThreadScratch> tls_ws(static_cast<size_t>(nth));
++  if (xr_fast) for (auto& w:tls_ws) {
++    w.dxd01.reserve(xr_panel);
++    w.H01.reserve(xr_panel);
++    w.H10.reserve(xr_panel);
++    w.dxarbi01.reserve(xr_arbi);
++    w.dxarbi10.reserve(xr_arbi);
++    w.tmp_airj.reserve(xr_airj);
++    w.to01.reserve(xr_slice);
++    w.tr01.reserve(xr_slice);
++  }
+
+   engine.for_each_vpair([&](int tid, size_t vb1, size_t vb3, AibjStreamEngine::VpairTileContext& tctx) {
+     auto& ws = tls_ws[static_cast<size_t>(tid)];
+     const double* V01 = nullptr;
+-    tctx.eval_vpair_direct(V01);
++    V01=xr_access.get(vb1,vb3,[&]() -> const double* {
++      if (xr_fast) {
++        if (!ws.xr_v.size()) ws.xr_v.resize(xr_panel);
++        AibjStreamEngine::eval_vpair_full(bcv,vb1,vb3,ws.xr_v.data());
++        return ws.xr_v.data();
++      }
++      const double* tile=nullptr;
++      tctx.eval_vpair_direct(tile);
++      return tile;
++    });
+
+     const size_t n1 = ax_v.sz[vb1], o1 = ax_v.off[vb1];
+     const size_t n3 = ax_v.sz[vb3], o3 = ax_v.off[vb3];
+     const size_t sz = nc * n1 * nc * n3;
+     const double sym_w = (vb1 < vb3) ? 2.0 : 1.0;
+-    ws.to01.resize(sz);
+-    ws.tr01.resize(sz);
++    if (!xr_fast) { ws.to01.resize(sz); ws.tr01.resize(sz); }
+
+     for (size_t k = 0; k < na_st; ++k) {
+       const auto* ctx = ctxs[active[k]];
+@@ -6194,6 +7239,28 @@ inline void eval_aibj_pass2_batch(
+       const double e0loc = ctx->e0loc();
+       const double shift2 = ctx->shift2();
+       const bool do_corr = need_corr[k];
++      if (xr_fast) {
++        ctx->eval_H_vpair(preps[k],vb1,vb3,ws.dxarbi01,ws.dxarbi10,ws.H01,ws.H10);
++        ws.dxd01.resize(sz);
++        const double* hr=vb1<vb3?ws.H10.data():ws.H01.data();
++        blas::transpose(hr,static_cast<int>(nc*n3),static_cast<int>(nc*n1),ws.dxd01.data());
++        ws.to01.resize(nc*nc*n1);
++        ws.tr01.resize(nc*nc*n1);
++        double loc=0., norm=0., cx=0.;
++        xr_paired::recover(V01,ws.H01.data(),ws.dxd01.data(),nc,n1,n3,
++                           ec,ev1,ev3,e0loc,shift2,do_corr,ws.to01.data(),ws.tr01.data(),loc,norm,cx);
++        auto& sums=scalar_tls[static_cast<size_t>(tid)][k];
++        sums.e_hylleraas_aibj+=sym_w*loc;
++        sums.norm_aibj+=sym_w*norm;
++        sums.cx_aibj+=sym_w*cx;
++        if (do_corr) {
++          xr_paired::spin(ws.dxd01.data(),ws.H01.data(),ws.H10.data(),nc,n1,n3,vb1<vb3);
++          ctx->xr_accum_spin_rhs(vb1,vb3,yarbi_bases[k],yr_airj_all[k],
++              s_ca_tls[static_cast<size_t>(tid)][k],vb_locks[k].get(),
++              ws.H01,ws.H10,ws.dxarbi01,ws.dxarbi10,ws.tmp_airj);
++        }
++        continue;
++      }
+       if (do_corr) {
+         ws.dxd01.resize(sz);
+         if (vb1 < vb3) ws.dxd10.resize(sz);
+@@ -6269,6 +7336,30 @@ inline void eval_aibj_pass2_batch(
+       }
+     }
+   }, nth);
++  if (xr_fast && xr_airj) {
++    // All workers have returned. Each TLS buffer can be reused now.
++#ifdef _OPENMP
++    #pragma omp parallel for num_threads(nth) schedule(static)
++#endif
++    for (size_t vb=0;vb<ax_v.nblk;++vb) {
++#ifdef _OPENMP
++      const size_t t=static_cast<size_t>(omp_get_thread_num());
++#else
++      const size_t t=0;
++#endif
++      auto& tmp=tls_ws[t].tmp_airj;
++      const size_t n=nc*ax_v.sz[vb]*nc;
++      for (size_t k=0;k<na_st;++k) {
++        if (yr_airj_all[k].empty()) continue;
++        const size_t rh=ctxs[active[k]]->rdim(DenominatorView::SEC_AIRJ);
++        if (!rh) continue;
++        tmp.resize(n*rh);
++        double* block=yr_airj_all[k].data()+rh*nc*nc*ax_v.off[vb];
++        blas::transpose(block,static_cast<int>(n),static_cast<int>(rh),tmp.data());
++        std::copy_n(tmp.data(),tmp.size(),block);
++      }
++    }
++  }
+
+   for (size_t k = 0; k < na_st; ++k) {
+     const size_t s = active[k];
+@@ -6300,6 +7391,6 @@ inline AibjPass2StateOut eval_aibj_pass2(
+   std::vector<const MultiTensor_<double>*> ts{&t_orth7};
+   std::vector<MultiTensor_<double>*> corrs{lambda_schur_corr_out};
+   std::vector<AibjPass2StateOut> outs;
+-  eval_aibj_pass2_batch(bcv, ctxs, ts, corrs, outs);
++  xr_cached_eval_aibj_pass2_batch(bcv, ctxs, ts, corrs, outs);
+   return outs.empty() ? AibjPass2StateOut{} : outs[0];
+ }

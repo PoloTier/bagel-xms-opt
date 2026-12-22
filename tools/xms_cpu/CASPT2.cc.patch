@@ -1,0 +1,410 @@
+--- a/CASPT2.cc
++++ b/CASPT2.cc
+@@ -1,3 +1,82 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Vectorize four exchange partners in the Schur elimination only. Retain
++// the two original evaluation orders for d and d' and both FP64 divides.
++#include <cstddef>
++#if defined(__AVX512F__)
++#include <immintrin.h>
++namespace xr_spin {
++using R=__m512d;
++struct Block {
++  R x[8];
++  void load(const double* p, std::size_t pitch) {
++    for (int i=0;i<8;++i) x[i]=_mm512_loadu_pd(p+i*pitch);
++  }
++  void store(double* p, std::size_t pitch) const {
++    for (int i=0;i<8;++i) _mm512_storeu_pd(p+i*pitch,x[i]);
++  }
++  void transpose() {
++    // 2 x 2 within 128-bit lanes, then exchange pairs and half rows.
++    R a[8], b[8];
++    for (int i=0;i<8;i+=2) {
++      a[i]=_mm512_unpacklo_pd(x[i],x[i+1]);
++      a[i+1]=_mm512_unpackhi_pd(x[i],x[i+1]);
++    }
++    for (int i=0;i<8;i+=4) for (int k=0;k<2;++k) {
++      b[i+k]=_mm512_shuffle_f64x2(a[i+k],a[i+k+2],0x44);
++      b[i+k+2]=_mm512_shuffle_f64x2(a[i+k],a[i+k+2],0xee);
++    }
++    for (int i=0;i<4;++i) {
++      x[(i/2)*4+i%2]=_mm512_shuffle_f64x2(b[i],b[i+4],0x88);
++      x[(i/2)*4+i%2+2]=_mm512_shuffle_f64x2(b[i],b[i+4],0xdd);
++    }
++  }
++};
++
++template<bool F> static inline void tile(double* p,double* q,double* r,double* s,
++        std::size_t np,std::size_t nq,std::size_t nr,std::size_t ns,
++        const double* ei,const double* ej,double a,double b,double e0,double eta2,
++        const double* f1,const double* f2,const double* m1,const double* m2,
++        std::size_t i,std::size_t j,bool same) {
++  Block v,t;
++  v.load(q,nq); v.transpose();
++  if (!same) {t.load(r,nr); t.transpose();}
++  const R ec=_mm512_loadu_pd(ei+i);
++  const R x=_mm512_set1_pd(e0), y=_mm512_set1_pd(eta2);
++  const R f1i=F?_mm512_loadu_pd(f1+i):_mm512_setzero_pd();
++  const R f2i=F?_mm512_loadu_pd(f2+i):_mm512_setzero_pd();
++  const R m1i=F?_mm512_loadu_pd(m1+i):_mm512_setzero_pd();
++  const R m2i=F?_mm512_loadu_pd(m2+i):_mm512_setzero_pd();
++  const R neg=_mm512_set1_pd(-1.);
++  for (int k=0;k<8;++k) {
++    const R d=_mm512_set1_pd((b-ej[j+k])+a)-ec;
++    const R h=_mm512_loadu_pd(p+k*np)+v.x[k];
++    const R f=F ? _mm512_set1_pd(.25*m2[j+k])*f1i+_mm512_set1_pd(.25*f2[j+k])*m1i
++                : _mm512_setzero_pd();
++    v.x[k]=(neg*(d/(d*(d+x)+y)))*(h+f);
++    if (!same) {
++      const R e=((_mm512_set1_pd(b)-ec)+_mm512_set1_pd(a))-_mm512_set1_pd(ej[j+k]);
++      const R u=t.x[k]+_mm512_loadu_pd(s+k*ns);
++      const R g=F ? _mm512_set1_pd(.25*m1[j+k])*f2i+_mm512_set1_pd(.25*f1[j+k])*m2i
++                  : _mm512_setzero_pd();
++      t.x[k]=(neg*(e/(e*(e+x)+y)))*(u+g);
++    }
++  }
++  if (same) { t=v; t.transpose(); }
++  const R u=_mm512_set1_pd(8.), w=_mm512_set1_pd(4.);
++  for (int k=0;k<8;++k) {
++    const R x1=v.x[k], x2=t.x[k];
++    v.x[k]=u*x1-w*x2;
++    t.x[k]=u*x2-w*x1;
++  }
++  v.store(p,np);
++  if (same) { t.store(q,nq); return; }
++  t.store(s,ns);
++  v.transpose(); v.store(q,nq);
++  t.transpose(); t.store(r,nr);
++}
++} // namespace xr_spin
++#endif
++
+ //
+ // BAGEL - Brilliantly Advanced General Electronic Structure Library
+ // Filename: CASPT2.cc
+@@ -22,7 +101,10 @@
+ // along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ //
+
++#include <cstdio>
+ #include <bagel_config.h>
++#include <cstdlib>
++#include <cstdio>
+ #include <src/ci/fci/native_csf/native_context.h>
+
+ #ifdef COMPILE_SMITH
+@@ -66,8 +148,17 @@
+ #include <src/smith/caspt2/generated_v2/auto_v2_builder_caspt2_sourceq.h>
+ #include <src/smith/caspt2/denominator_view.h>
+ #include <src/smith/caspt2/aibj_stream.h>
+-#include <src/smith/caspt2/orthogonal_residual.h>
+-#include <src/smith/caspt2/subspace_products.h>
++#include "cpu_mode.h"
++#include "xr_gram.h"
++#include <cstdio>
++#include <cstdlib>
++#include <chrono>
++#include <cstdlib>
++#include <cstdio>
++#include "cpu_residual.h"
++
++#include "cpu_subspace.h"
++
+ #include <src/util/namd/namd_session.h>
+ #if defined(__has_include)
+ #if __has_include(<src/smith/caspt2/fast_density_deci.h>)
+@@ -2199,6 +2290,57 @@ double apply_dview_update_mt(const ::bagel::SMITH::CASPT2::DenominatorView& dvie
+   return std::sqrt(sum2);
+ }
+
++// One unit-weight RR step, q <- q + (q - A_RR q / D). Keep this
++// evaluation order and update the norm in the same panel traversal.
++double rr1_update_mt(const ::bagel::SMITH::CASPT2::DenominatorView& dview,
++                     const int istate,
++                     const double shift2,
++                     const MultiTensor_<double>& rhs,
++                     MultiTensor_<double>& amp) {
++  const int nth = ::bagel::thread_budget::worker_threads();
++  constexpr size_t panel = 4096;
++  double sum2 = 0.0;
++  for (size_t s = 0; s < amp.nref(); ++s)
++    amp.fac(s) = 0.0;
++  for (int iext = Excitations::arbs; iext < Excitations::total; ++iext) {
++    const auto rtensor = rhs.at(iext);
++    const auto dst = amp.at(iext);
++    if (!rtensor || !dst) continue;
++    RMAWindow<double>::visit_local(
++        {&rtensor->storage_window()}, {&dst->storage_window()},
++        [&](size_t n, const std::vector<const double*>& in, const std::vector<double*>& outp) {
++          if (!n) return;
++          const double* rp = in[0];
++          double* op = outp[0];
++          const size_t np = 1 + (n - 1) / panel;
++          std::vector<double> partial(np, 0.0);
++#ifdef _OPENMP
++          #pragma omp parallel for schedule(static) num_threads(nth) proc_bind(close) if(np >= 2 && nth > 1)
++#endif
++          for (size_t p = 0; p < np; ++p) {
++            const size_t beg = p * panel;
++            const size_t len = std::min<size_t>(panel, n - beg);
++            double d_panel[panel];
++            dview.fill_panel(istate, iext, beg, len, d_panel);
++            double loc = 0.0;
++#ifdef _OPENMP
++            #pragma omp simd reduction(+:loc)
++#endif
++            for (size_t j = 0; j < len; ++j) {
++              const double dv = d_panel[j];
++              const double q = op[beg+j];
++              const double val = q + (q - rp[beg+j]/(dv*dv+shift2));
++              op[beg + j] = val;
++              loc += val * val;
++            }
++            partial[p] = loc;
++          }
++          for (size_t p = 0; p < np; ++p) sum2 += partial[p];
++        });
++  }
++  return std::sqrt(sum2);
++}
++
+ struct SchurScopedMklLocalThreads {
+ #ifdef HAVE_MKL_H
+   int prev = 0;
+@@ -4037,6 +4179,10 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+     effective_max_recycle = static_cast<int>(std::min<size_t>(
+         static_cast<size_t>(opt_cfg.lambda_recycle_max_vecs), per_state_max));
+   }
++  const bool accelerated = ::bagel::xms_cpu::accelerated();
++  const bool xr_l_trace = static_cast<bool>(t_orthogonal_);
++  const bool xr_l_dot = xr_l_trace &&
++      zero_aibj && mpi__->size() == 1 && pt2_sched.outer_teams == 1;
+   const bool capture_energy_krylov = !t_orthogonal_ && info_->grad() && effective_max_recycle > 0;
+   std::vector<StateKrylovCache> saved_krylov(capture_energy_krylov ? nstates_ : 0);
+
+@@ -4171,7 +4317,8 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+       src_ptrs[i] = source->data(i).get();
+       out_ptrs[i] = zero_aibj_schur_sources[i].get();
+     }
+-    ::bagel::SMITH::CASPT2::eval_schur_rhs_from_bcv_batch(*bcv_store, ctx_ptrs, src_ptrs, out_ptrs);
++    ::bagel::xr_gram::bind(bcv_store);
++    ::bagel::SMITH::CASPT2::xr_cached_eval_schur_rhs_from_bcv_batch(*bcv_store, ctx_ptrs, src_ptrs, out_ptrs);
+   }
+
+   auto solve_one_state = [&](CASPT2& obj,
+@@ -4427,6 +4574,11 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+     AibjSchurContext schur_ctx;
+     shared_ptr<Tensor_<double>> b_d;
+     shared_ptr<MultiTensor_<double>> schur_source;
++    // Keep the existing RMS traversal. No extra source pass or full vector.
++    const bool xr_weak_requested = accelerated && t_orthogonal_ && zero_aibj &&
++        state_use_schur && state_use_a1;
++    double xr_weak_g = -1.;
++
+     if (state_use_schur) {
+       if (zero_aibj) {
+         if (!t_orthogonal_) {
+@@ -4531,7 +4683,10 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+         }
+       }
+
+-      if (schur_source->rms() < 1.0e-15) {
++      const double xr_source_rms = schur_source->rms();
++      if (xr_weak_requested)
++        xr_weak_g = xr_source_rms * std::sqrt(schur_source->size());
++      if (xr_source_rms < 1.0e-15) {
+         auto amp7 = use_ws ? ws.acquire_matching(*schur_source, /*zero_it=*/true) : schur_source->clone();
+         if (zero_aibj) {
+           a1_ctx.release_workspace();
+@@ -4898,6 +5053,21 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+     const MultiTensor_<double>* dmt_b08 =
+         (fuse_upd_b08 && !dview_b08 && !state_use_schur) ? source->denom(i).get() : nullptr;
+
++    // A single reduced-operator step is allowed only for the local, fused
++    // imaginary-shift SS-SR solve. The outer residual still uses the full Schur operator.
++    const bool xr_team_active = accelerated && pt2_sched.outer_teams > 1;
++    const bool rr1_active = accelerated && zero_aibj && state_use_schur && state_use_a1 &&
++        info_->shift_imag() && shift2>0 && info_->sssr() && fuse_upd_b08 && dview_b08 &&
++        !zero_iter_done && mpi__->size()==1 && (pt2_sched.outer_teams==1 || xr_team_active) &&
++        !opt_cfg.smith_iter_energy;
++    if (xr_team_active) {
++      if (!rr1_active || !use_ws || !fused_rm || !opt_cfg.local_rma ||
++          a1_ctx_ptr==nullptr || pt2_sched.inner_threads!=::bagel::thread_budget::worker_threads())
++        throw std::runtime_error("XR_TEAM_RR needs per-team local A1, fused solve, cold RR1");
++      std::fprintf(stderr,"XR_TEAM_RR root=%s state=%d teams=%d workers=%d\n",
++                   t_orthogonal_ ? "L" : "T",i,pt2_sched.outer_teams,pt2_sched.inner_threads);
++    }
++    const bool audit_residual = rr1_active && ::bagel::xms_cpu::audit();
+     auto capture_recycle_from_solver = [&](const bool is_zero_iter_exit) {
+       if (effective_max_recycle <= 0 || is_zero_iter_exit || !solver) return;
+       StateKrylovCache* target_cache = nullptr;
+@@ -4958,17 +5128,79 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+         residual->ensure_state_data(i);
+     }
+
++    if (xr_l_trace) {
++      std::fprintf(stderr, "XR_LAMBDA_INIT state=%d schur=%d a1=%d fused=%d projected=%d diag_weight=%.16g "
++                   "scale=%.16g threshold=%.16g vec_bytes=%zu subspace=%d recycle=%d max_pairs=%d "
++                   "cached=%zu seeded=%d finished=%d init_src_s=%.9g init_update_s=%.9g\n",
++                   i,int(state_use_schur),int(state_use_a1),int(fuse_upd_b08),int(lambda_diag.active),
++                   lam_diag_weight,rhs_scale,conv_thresh,size_t(eff_ortho_bytes),int(eff_subspace),
++                   int(opt_cfg.lambda_recycle),effective_max_recycle,krylov_guard.cache.pairs.size(),
++                   int(seeded_krylov),int(zero_iter_done),ti1-ti0,ti2-ti1);
++      if (xr_l_dot && !zero_iter_done && !seeded_krylov && t_orthogonal_->data(i) && amplitude->data(i) &&
++          mt_same_layout(*t_orthogonal_->data(i),*rhs_mt) && mt_same_layout(*amplitude->data(i),*rhs_mt)) {
++        const double start = now_sec();
++        const auto& tvec = *t_orthogonal_->data(i);
++        const auto& xvec = *amplitude->data(i);
++        const double nt = parallel_norm_multitensor(tvec);
++        const double ng = parallel_norm_multitensor(*rhs_mt);
++        const double nx = parallel_norm_multitensor(xvec);
++        const double tg = mt_dot_parallel(tvec,*rhs_mt);
++        const double tx = mt_dot_parallel(tvec,xvec);
++        std::fprintf(stderr, "XR_LAMBDA_DOT state=%d t_norm=%.16g rhs_norm=%.16g guess_norm=%.16g "
++                     "t_rhs_dot=%.16g t_guess_dot=%.16g seconds=%.9g\n",i,nt,ng,nx,tg,tx,now_sec()-start);
++      }
++    }
+     const bool check_seq_restart =
+         t_orthogonal_ && (opt_cfg.lambda_batch == "check") &&
+         state_use_a1 && fuse_upd_b08 && static_cast<bool>(dview_b08);
+     double best_check_err = std::numeric_limits<double>::infinity();
+     int check_stagnant_iters = 0;
+     int check_restarts = 0;
++    // Raw RHS on a cold solve. With recycling rhs_scale already contains
++    // ||g+S*x0|| before normalizing the correction equation.
++    const double xr_weak_r0 = seeded_krylov ? rhs_scale : xr_weak_g;
++    const bool xr_weak_allowed = xr_weak_requested && rr1_active && !check_seq_restart;
++    const double xr_weak_goal = xr_weak_allowed ? conv_thresh*std::pow(full_ortho_size,.25) : 0.;
++    // Compare norms directly. Zero sources continue to use the original
++    // zero-source rules. A rounded comparison cannot accept an iterate.
++    const bool xr_weak_skip = xr_weak_allowed && std::isfinite(xr_weak_goal) &&
++        xr_weak_r0>0. && xr_weak_r0<xr_weak_goal;
++    if (xr_weak_requested && rr1_active)
++      std::fprintf(stderr,"XR_WEAK state=%d seeded=%d norm=%.16g goal=%.16g skip=%d allowed=%d raw=%.16g\n",
++                   i,int(seeded_krylov),xr_weak_r0,xr_weak_goal,int(xr_weak_skip),int(xr_weak_allowed),xr_weak_g);
++
+
+     if (!zero_iter_done)
+     for (int iter = 0; iter != info_->maxiter(); ++iter) {
++      if (rr1_active && iter < 2000 && !(xr_weak_skip && iter == 0)) {
++        const double tp = now_sec();
++        auto& q=*amplitude->data(i);
++        if (!residual->data(i)) {
++          auto y=solver->take_recycled_or_empty();
++          if (!y && use_ws) y=ws.acquire_matching(*solver_rhs,false);
++          if (!y) y=solver->take_recycled_or_clone(*solver_rhs,false);
++          residual->attach_state_data(i,std::move(y));
++        }
++        auto& y=*residual->data(i);
++        const double qn=carried_amp_norm>=0. ? carried_amp_norm : mt_norm_parallel(q);
++        const double start = now_sec();
++        a1_ctx.apply(q, y, true, 1., nullptr, true);
++        const double apply_s = now_sec() - start;
++        carried_amp_norm = rr1_update_mt(*dview_b08, i, shift2, y, q);
++        if (!std::isfinite(carried_amp_norm) || carried_amp_norm < 1.e-30 ||
++            carried_amp_norm > 16.*qn)
++          throw std::runtime_error("unstable single-step A_RR polynomial");
++        std::fprintf(stderr,"XR_POLY root=%s state=%d iter=%d inner=1 accepted=1 "
++                     "gain=%.9g omega=1 cheap_s=%.9g seconds=%.9g\n",t_orthogonal_?"L":"T",
++                     i,iter,carried_amp_norm/qn,apply_s,now_sec()-tp);
++      }
++      const double xr_l_start = xr_l_trace ? now_sec() : 0.;
++      double xr_l_apply = 0.;
+       ++prof.pt_iters;
+       const double t0 = iter_profile ? now_sec() : 0.0;
++      const bool xr_trace = state_use_a1 && state_use_schur;
++      double xr_clock[12]={},xr_exec=0.;
++      const double xr_start=xr_trace ? now_sec() : 0.;
+       double t1 = t0, t2_ts = t0, t3 = t0, t4 = t0, t5 = t0;
+       double inv_norm = 1.0;
+       if (state_use_a1) {
+@@ -4988,10 +5220,15 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+           residual->attach_state_data(i, std::move(rbuf));
+         }
+         const double tq1 = iter_profile ? now_sec() : 0.0;
+-        a1_ctx.apply(*amplitude->data(i), *residual->data(i), state_use_schur, inv_norm);
++        const double xr_l_a0 = xr_l_trace ? now_sec() : 0.;
++        const double xr_before=xr_trace ? now_sec() : 0.;
++        a1_ctx.apply(*amplitude->data(i), *residual->data(i), state_use_schur, inv_norm,
++                     xr_trace ? xr_clock : nullptr);
++        if (xr_trace) xr_exec=now_sec()-xr_before;
+         const double tq2 = iter_profile ? now_sec() : 0.0;
+         if (iter_profile)
+           prof.pt_exec_q += tq2 - tq1;
++        if (xr_l_trace) xr_l_apply = now_sec() - xr_l_a0;
+         if (check_orth_residual && iter == 0) {
+           // Full V2 operator equivalence + exact adjoint <y|GD|Mx> == <My|GD|x> + nullspace hygiene audit!
+           ensure_work(false);
+@@ -5163,10 +5400,11 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+         if (!next_buf && use_ws && !solver->will_recycle_on_next_step())
+           next_buf = ws.acquire_matching(*solver_rhs, /*zero_it=*/false);
+         const bool mat_res = every_iter_energy || (iter + 1 == info_->maxiter());
++        const double xr_l_rm = xr_l_trace ? now_sec() : 0.;
+         auto step = solver->solve_orthogonal_step(
+             std::move(c_in), std::move(s_in), dview_b08.get(), dmt_b08, i,
+             shift2, mat_res, /*compute_next_amp=*/true,
+-            std::move(next_buf), nullptr);
++            std::move(next_buf), nullptr, t_orthogonal_ && accelerated);
+         if (iter_profile) {
+           const auto& st_t = solver->last_step_timing();
+           prof.pt_sol_proj += st_t.project_s;
+@@ -5176,6 +5414,29 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+         }
+         error = (rhs_scale * step.res_norm) / pow(full_ortho_size, 0.25);
+         conv = error < conv_thresh;
++        if (xr_trace) {
++          const auto& xr_st=solver->last_step_timing();
++          std::fprintf(stderr,"%s state=%d iter=%d norm=%.17g size=%zu error=%.17g "
++            "tol=%.17g conv=%d exec_q=%.9g stage1=%.9g stage2=%.9g stage3=%.9g stage4=%.9g "
++            "gather_work=%.9g schur_work=%.9g arbs_arbi_work=%.9g arbs_arst_work=%.9g "
++            "airs_arbi_work=%.9g arst_arbi_work=%.9g scatter_work=%.9g "
++            "project=%.9g small=%.9g combine=%.9g alloc=%.9g to_test=%.9g\n",
++            t_orthogonal_ ? "XR_LAMBDA_KERNEL" : "XMS_ENERGY_STEP",int(i),int(iter),rhs_scale*step.res_norm,size_t(full_ortho_size),error,conv_thresh,int(conv),
++            xr_exec,xr_clock[1]-xr_clock[0],xr_clock[2]-xr_clock[1],xr_clock[3]-xr_clock[2],
++            xr_clock[4]-xr_clock[3],xr_clock[5],xr_clock[6],xr_clock[7],xr_clock[8],xr_clock[9],
++            xr_clock[10],xr_clock[11],xr_st.project_s,xr_st.small_s,xr_st.combine_s,xr_st.alloc_s,
++            now_sec()-xr_start);
++        }
++        if (xr_l_trace) {
++          const double stop = now_sec();
++          const auto& timing = solver->last_step_timing();
++          std::fprintf(stderr, "XR_LAMBDA_ITER state=%d iter=%d dim=%zu error=%.16g threshold=%.16g "
++                       "res_norm=%.16g trial_norm=%.16g converged=%d full_size=%zu "
++                       "apply_s=%.9g rm_s=%.9g project_s=%.9g small_s=%.9g combine_s=%.9g alloc_s=%.9g elapsed_s=%.9g\n",
++                       i,iter,solver->basis_c().size(),error,conv_thresh,rhs_scale*step.res_norm,
++                       1./inv_norm,int(conv),size_t(full_ortho_size),xr_l_apply,stop-xr_l_rm,
++                       timing.project_s,timing.small_s,timing.combine_s,timing.alloc_s,stop-xr_l_start);
++        }
+         if (!conv && check_seq_restart && iter + 1 < info_->maxiter()) {
+           if (std::isfinite(error) && error < 0.99 * best_check_err) {
+             best_check_err = error;
+@@ -5291,6 +5552,19 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+               ::bagel::rma_scratch::trim_idle(0);
+             }
+             unscale_and_shift_solution();
++            if (audit_residual) {
++              const double ta=now_sec();
++              auto mx=use_ws ? ws.acquire_matching(*rhs_mt,false) : rhs_mt->clone();
++              a1_ctx.apply(*amplitude->data(i),*mx,true,1.,nullptr,false,true);
++              const double nr=mt_axpy_and_norm_parallel(1.,*rhs_mt,*mx);
++              const double er=nr/std::pow(full_ortho_size,.25);
++              if (use_ws) ws.release_multitensor(std::move(mx));
++              std::fprintf(stderr,"XR_VERIFY_S original=1 root=%s state=%d steps=%d norm=%.16g "
++                           "error=%.16g threshold=%.16g predicted=%.16g seconds=%.9g\n",
++                           t_orthogonal_?"L":"T",i,iter+1,nr,er,conv_thresh,error,now_sec()-ta);
++              if (!conv || !std::isfinite(er) || er>=conv_thresh)
++                throw std::runtime_error("explicit FP64 seven-sector Schur residual failed");
++            }
+             state_conv[i] = conv ? 1 : 0;
+             finalize_schur_end(iter);
+             t6_pc = iter_profile ? now_sec() : 0.0;
+@@ -5640,7 +5914,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+       }
+     }
+     std::vector<bagel::SMITH::CASPT2::AibjPass2StateOut> pass2_outs;
+-    ::bagel::SMITH::CASPT2::eval_aibj_pass2_batch(
++    ::bagel::SMITH::CASPT2::xr_cached_eval_aibj_pass2_batch(
+         *bcv_store, ctx_ptrs, t_orth7_ptrs, lam_corr_ptrs, pass2_outs);
+     aibj_pass2_norm_.assign(nstates_, 0.0);
+     aibj_pass2_cx_.assign(nstates_, 0.0);

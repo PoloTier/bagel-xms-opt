@@ -1,0 +1,40 @@
+--- a/cpu_subspace.h
++++ b/cpu_subspace.h
+@@ -825,7 +825,8 @@ public:
+       bool materialize_residual,
+       bool compute_next_amp,
+       std::shared_ptr<MultiTensor> next_amp_buf = nullptr,
+-      std::shared_ptr<MultiTensor> residual_buf = nullptr) {
++      std::shared_ptr<MultiTensor> residual_buf = nullptr,
++      bool xr_equilibrate = false) {
+     OrthoStepResult res;
+     last_res_norm_ = -1.0;
+     if (!batch_ || !fused_) {
+@@ -912,6 +913,26 @@ public:
+     std::shared_ptr<MatType> ov = overlap_->get_submatrix(0, 0, size_, size_);
+     std::shared_ptr<MatType> prod = prod_->get_submatrix(0, 0, size_, 1);
+
+-    std::shared_ptr<const MatType> ovlp_scr = ov->tildex();
++    // Only change the coordinates of the small generalized problem.
++    // X = D tildex(D O D), so X^T O X = I for the retained directions.
++    std::vector<double> xr_d;
++    if (xr_equilibrate && size_ > 1) {
++      for (int j = 0; j < size_; ++j) {
++        const double v = (*ov)(j,j);
++        if (!std::isfinite(v) || v < 1.e-28) { xr_d.clear(); break; }
++        xr_d.push_back(1. / std::sqrt(v));
++      }
++      if (!xr_d.empty()) {
++        for (int j = 0; j < size_; ++j)
++          for (int k = 0; k < size_; ++k)
++            (*ov)(j,k) *= xr_d[j] * xr_d[k];
++      }
++    }
++    auto ovlp_scr = ov->tildex();
++    if (!xr_d.empty()) {
++      for (int k = 0; k < ovlp_scr->mdim(); ++k)
++        for (int j = 0; j < size_; ++j)
++          (*ovlp_scr)(j,k) *= xr_d[j];
++    }
+     mat = std::make_shared<MatType>(*ovlp_scr % *mat * *ovlp_scr);
+     prod = std::make_shared<MatType>(*ovlp_scr % *prod);

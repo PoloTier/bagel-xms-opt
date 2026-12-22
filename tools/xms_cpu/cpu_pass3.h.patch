@@ -1,0 +1,351 @@
+--- a/cpu_pass3.h
++++ b/cpu_pass3.h
+@@ -60,7 +60,7 @@ namespace bagel {
+ namespace SMITH {
+ namespace CASPT2 {
+
+-class OrthogonalResidualContext {
++class XrP3ResidualContext {
+  public:
+   struct SectorAxisInfo {
+     size_t nblk;
+@@ -1504,7 +1504,7 @@ class OrthogonalResidualContext {
+   void eval_schur_rhs_from_bd_impl(const Tensor_<double>& b_d,
+                                    const MultiTensor_<double>* src_mt,
+                                    MultiTensor_<double>& out_mt) const {
+-    if (!ready_) throw std::runtime_error("OrthogonalResidualContext::eval_schur_rhs_from_bd not initialized");
++    if (!ready_) throw std::runtime_error("XrP3ResidualContext::eval_schur_rhs_from_bd not initialized");
+     const int nth = ::bagel::thread_budget::worker_threads();
+     const size_t nc = nc_, nv = nv_;
+     const size_t rx = rdim_[DenominatorView::SEC_ARBI];
+@@ -1814,7 +1814,7 @@ class OrthogonalResidualContext {
+   // Zero-aibj RI-Streamed Helpers & Pass 1 / Pass 2 Entry Points
+   // =========================================================================
+   struct PreparedAibjState {
+-    const OrthogonalResidualContext* ctx = nullptr;
++    const XrP3ResidualContext* ctx = nullptr;
+     const double* xarbi_base = nullptr;
+     std::vector<double> m_airs;                  // nc * nv
+     std::vector<std::vector<double>> dx_airj_v;  // [vb1] -> rh * nc * n1 * nc
+@@ -1835,7 +1835,7 @@ class OrthogonalResidualContext {
+
+   // Pre-gather 7-sector couplings (m_airs, dx_airj_v) ONCE before Pass 2 / Pass 3 tile sweeps.
+   void prepare_aibj_state(const MultiTensor_<double>* amp7_mt, PreparedAibjState& out) const {
+-    if (!ready_) throw std::runtime_error("OrthogonalResidualContext::prepare_aibj_state not initialized");
++    if (!ready_) throw std::runtime_error("XrP3ResidualContext::prepare_aibj_state not initialized");
+     out.ctx = this;
+     out.xarbi_base = nullptr;
+     out.m_airs.assign(nc_ * nv_, 0.0);
+@@ -1932,6 +1932,188 @@ class OrthogonalResidualContext {
+       compute_H_vpair(vb3, vb1, prep.m_airs.data(), dxarbi10.data(), airj3, H10.data());
+     }
+   }
++  // Delayed Fca uses the original retained-rank and zero guards.
++  const double* xr_p3_f() const noexcept {
++    return f_ca_nonzero_ && rdim_[DenominatorView::SEC_AIRS]>0 ? F_ca_.data() : nullptr;
++  }
++
++  // A reversed H strip requires both retained factors for this state.
++  bool xr_reverse_ready(const PreparedAibjState& in,size_t va,size_t vb) const {
++    return in.valid && !in.is_zero && in.xarbi_base && in.ctx==this &&
++           rdim_[DenominatorView::SEC_ARBI] && rdim_[DenominatorView::SEC_AIRJ] &&
++           std::max(va,vb)<in.dx_airj_v.size() &&
++           !in.dx_airj_v[va].empty() && !in.dx_airj_v[vb].empty();
++  }
++
++  void xr_gather_strip(size_t vb1, size_t vb3, double* x_base, bool do_scale, double inv_norm,
++                            double* dst,size_t width) const {
++    const size_t rx = rdim_[DenominatorView::SEC_ARBI];
++    if (rx == 0) return;
++    const size_t n1 = ax_v_.sz[vb1], o1 = ax_v_.off[vb1];
++    const size_t n3 = ax_v_.sz[vb3], o3 = ax_v_.off[vb3];
++    const auto& slices = interm_slices_[DenominatorView::SEC_ARBI];
++    const auto& tm = tmap_[DenominatorView::SEC_ARBI];
++    const double* phir = phi_ret_[DenominatorView::SEC_ARBI].data();
++    const double* ev1 = eig_v_.data() + o1;
++    const double* ev3 = eig_v_.data() + o3;
++    const size_t nc = nc_;
++    for (size_t cb2 = 0; cb2 < ax_c_.nblk; ++cb2) {
++      const size_t n2 = ax_c_.sz[cb2], o2 = ax_c_.off[cb2];
++      const double* ec2 = eig_c_.data() + o2;
++      for (size_t is = 0; is < slices.size(); ++is) {
++        const IntermBlockSlice& sl = slices[is];
++        double* blk = x_base + tm.off4(sl.b0, vb1, cb2, vb3);
++        const size_t n0 = sl.n0;
++        if (do_scale) {
++          const size_t tot = n0 * n1 * n2 * n3;
++#ifdef _OPENMP
++          #pragma omp simd
++#endif
++          for (size_t k = 0; k < tot; ++k) blk[k] *= inv_norm;
++        }
++        if (!sl.has_any_ret) continue;
++        for (size_t j3 = 0; j3 < n3; ++j3) {
++          const double e3 = ev3[j3] - e0_;
++          for (size_t j2 = 0; j2 < n2; ++j2) {
++            const double e32 = e3 - ec2[j2];
++            const size_t ic = o2 + j2;
++            for (size_t j1 = 0; j1 < n1; ++j1) {
++              const double eo = e32 + ev1[j1];
++              const double* scol = blk + n0 * (j1 + n1 * (j2 + n2 * j3));
++              const size_t b=(j1/width)*width;
++              const size_t u=std::min(width,n1-b);
++              const size_t pack=b*nc*n3+j1-b+u*(ic+nc*j3);
++              double* dcol = dst + rx * pack;
++              for (size_t j0 = 0; j0 < n0; ++j0) {
++                const size_t rr = sl.local_to_ret[j0];
++                if (rr != kNullIdx)
++                  dcol[rr] = scol[j0] * (eo + phir[rr]);
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++  void xr_strip_apply(const PreparedAibjState& t,const PreparedAibjState& l,
++                        size_t va,size_t vb,size_t width,double bd_lam_scale,
++                        const double* gram,double* to,double* tr,double* lo,double* lr,
++                        std::vector<double>& dx_t,std::vector<double>& dx_l,
++                        std::vector<double>& ht,std::vector<double>& hl) const {
++    const size_t c=nc_,na=ax_v_.sz[va],nb=ax_v_.sz[vb];
++    const size_t oa=ax_v_.off[va],ob=ax_v_.off[vb],cb=c*nb;
++    const size_t x=rdim_[DenominatorView::SEC_ARBI],h=rdim_[DenominatorView::SEC_AIRJ];
++    auto stage=[&](const PreparedAibjState& in,std::vector<double>& dx,std::vector<double>& hf){
++      dx.resize(x*na*c*nb);
++      hf.resize(c*na*c*nb);
++      double* src=const_cast<double*>(in.xarbi_base);
++      gather_dx_arbi_vpair(va,vb,src,false,1.,dx.data());
++      compute_H_vpair(va,vb,nullptr,dx.data(),in.dx_airj_v[va].data(),hf.data());
++      // Reuse dx storage for packed X(x,b_local,i,a,B).
++      xr_gather_strip(vb,va,src,false,1.,dx.data(),width);
++    };
++    stage(t,dx_t,ht);
++    stage(l,dx_l,hl);
++    const size_t ca=c*na;
++    for (size_t B=0;B<nb;B+=width) {
++      const size_t u=std::min(nb-B,width),cu=c*u;
++      const size_t base=B*ca*c;
++      // First use untouched output tails. From B=width onward, the leading
++      // H01 strips have been consumed and are free for both reverse products.
++      double* tmp_t=B ? ht.data() : to+ca*c*(nb-width);
++      double* tmp_l=B ? hl.data() : lo+ca*c*(nb-width);
++      auto reverse=[&](const PreparedAibjState& in,const double* dx,double* tmp){
++        call_dgemm("N","N",c,u*c*na,x,-0.25,M_cx_arbi_.data(),c,
++                   dx+x*B*c*na,x,0.,tmp,c);
++        // lr gets its final values after the second TT. h<=na ensures
++        // that each packed AIRJ panel fits in the current output strip.
++        const double* inp=in.dx_airj_v[vb].data()+h*c*B;
++        for(size_t ii=0;ii<c;++ii)
++          std::copy_n(inp+ii*h*cb,h*cu,lr+base+ii*h*cu);
++        call_dgemm("T","T",cu*c,na,h,0.25,lr+base,h,
++                   M_xa_airj_.data()+oa,nv_,1.,tmp,cu*c);
++      };
++      reverse(t,dx_t.data(),tmp_t);
++      reverse(l,dx_l.data(),tmp_l);
++      for(size_t y=0;y<cu;y+=8) {
++        const size_t ny=std::min<size_t>(8,cu-y);
++        for (size_t a=0;a<na;++a)
++          for (size_t ii=0;ii<c;ii+=8) {
++            const size_t ni=std::min<size_t>(8,c-ii);
++            alignas(64) double rt[8][8],rl[8][8];
++            for (size_t i=0;i<ni;++i) {
++              const size_t off=y+cu*(ii+i+c*a);
++              for (size_t j=0;j<ny;++j) {
++                rt[j][i]=tmp_t[off+j];
++                rl[j][i]=tmp_l[off+j];
++              }
++            }
++            for (size_t j=0;j<ny;++j) {
++              const size_t jb=y+j+c*(ob+B);
++              const double e=(eig_v_[ob+B+(y+j)/c]-eig_c_[(y+j)%c])+eig_v_[oa+a];
++              const double fj=0.25*F_ca_[jb],tj=0.25*t.m_airs[jb],lj=0.25*l.m_airs[jb];
++              const size_t col=base+ii+c*(a+na*(y+j));
++#ifdef _OPENMP
++              #pragma omp simd
++#endif
++              for (size_t i=0;i<ni;++i) {
++                const size_t ia=ii+i+c*(oa+a),r=col+i;
++                const double d=e-eig_c_[ii+i],inv=1./(d*(d+e0loc_)+shift2_);
++                const double f=F_ca_[ia];
++                const double ut=(ht[r]+rt[j][i])+(f*tj+t.m_airs[ia]*fj);
++                const double ul=(hl[r]+rl[j][i])+(f*lj+l.m_airs[ia]*fj);
++                const double tv=-(0.5*gram[r]+ut)*inv;
++                const double lv=-(bd_lam_scale*tv+ul)*inv;
++                to[r]=tv;
++                tr[r]=d*tv;
++                lo[r]=lv;
++                lr[r]=d*lv;
++              }
++            }
++          }
++      }
++    }
++  }
++
++  void xr_eval_nonf(const PreparedAibjState& prep,
++                    const size_t vb1, const size_t vb3,
++                    std::vector<double>& dxarbi01, std::vector<double>& dxarbi10,
++                    std::vector<double>& H01, std::vector<double>& H10) const {
++    const size_t nc = nc_;
++    const size_t n1 = ax_v_.sz[vb1], n3 = ax_v_.sz[vb3];
++    const size_t sz = nc * n1 * nc * n3;
++    H01.resize(sz);
++    if (vb1 != vb3) H10.resize(sz);
++    if (prep.is_zero) {
++      std::fill_n(H01.data(), sz, 0.0);
++      if (vb1 != vb3) std::fill_n(H10.data(), sz, 0.0);
++      return;
++    }
++    const size_t rx = rdim_[DenominatorView::SEC_ARBI];
++    const size_t rh = rdim_[DenominatorView::SEC_AIRJ];
++    double* xarbi_base = const_cast<double*>(prep.xarbi_base);
++    if (rx > 0 && xarbi_base) {
++      dxarbi01.resize(rx * n1 * nc * n3);
++      gather_dx_arbi_vpair(vb1, vb3, xarbi_base, false, 1.0, dxarbi01.data());
++    } else {
++      dxarbi01.assign(rx * n1 * nc * n3, 0.0);
++    }
++    const double* airj1 = (rh > 0 && vb1 < prep.dx_airj_v.size() && !prep.dx_airj_v[vb1].empty())
++        ? prep.dx_airj_v[vb1].data() : nullptr;
++    compute_H_vpair(vb1, vb3, nullptr, dxarbi01.data(), airj1, H01.data());
++    if (vb1 != vb3) {
++      if (rx > 0 && xarbi_base) {
++        dxarbi10.resize(rx * n3 * nc * n1);
++        gather_dx_arbi_vpair(vb3, vb1, xarbi_base, false, 1.0, dxarbi10.data());
++      } else {
++        dxarbi10.assign(rx * n3 * nc * n1, 0.0);
++      }
++      const double* airj3 = (rh > 0 && vb3 < prep.dx_airj_v.size() && !prep.dx_airj_v[vb3].empty())
++          ? prep.dx_airj_v[vb3].data() : nullptr;
++      compute_H_vpair(vb3, vb1, nullptr, dxarbi10.data(), airj3, H10.data());
++    }
++  }
++
+
+   void prepare_schur_rhs_target(const MultiTensor_<double>* src_mt,
+                                 MultiTensor_<double>& out_mt) const {
+@@ -2157,7 +2339,7 @@ class OrthogonalResidualContext {
+                     const Tensor_<double>& b_d,
+                     Tensor_<double>& amp_aibj_out,
+                     const double bd_scale = 1.0) const {
+-    if (!ready_) throw std::runtime_error("OrthogonalResidualContext::recover_aibj not initialized");
++    if (!ready_) throw std::runtime_error("XrP3ResidualContext::recover_aibj not initialized");
+     const int nth = ::bagel::thread_budget::worker_threads();
+     const size_t nc = nc_, nv = nv_;
+     const size_t rx = rdim_[DenominatorView::SEC_ARBI];
+@@ -2317,7 +2499,7 @@ class OrthogonalResidualContext {
+              MultiTensor_<double>& y_mt,
+              const bool schur_mode,
+              const double inv_norm = 1.0) const {
+-    if (!ready_) throw std::runtime_error("OrthogonalResidualContext::apply not initialized");
++    if (!ready_) throw std::runtime_error("XrP3ResidualContext::apply not initialized");
+     const bool do_scale = (inv_norm != 1.0);
+     if (do_scale) {
+       for (size_t s = 0; s < x_mt.nref(); ++s) x_mt.fac(s) *= inv_norm;
+@@ -5674,9 +5856,9 @@ class OrthogonalResidualContext {
+                                const std::vector<MultiTensor_<double>*>& y_mts,
+                                const bool schur_mode,
+                                const std::vector<double>& inv_norms = std::vector<double>()) const {
+-    if (!ready_) throw std::runtime_error("OrthogonalResidualContext::eval_residual_multi_rhs not initialized");
++    if (!ready_) throw std::runtime_error("XrP3ResidualContext::eval_residual_multi_rhs not initialized");
+     if (x_mts.size() != y_mts.size())
+-      throw std::invalid_argument("OrthogonalResidualContext::eval_residual_multi_rhs size mismatch");
++      throw std::invalid_argument("XrP3ResidualContext::eval_residual_multi_rhs size mismatch");
+     const size_t K = x_mts.size();
+     if (K == 0) return;
+     if (K == 1) {
+@@ -5701,7 +5883,7 @@ class OrthogonalResidualContext {
+   double gd_dot(const MultiTensor_<double>& x_mt,
+                 const MultiTensor_<double>& y_mt,
+                 const bool schur_mode) const {
+-    if (!ready_) throw std::runtime_error("OrthogonalResidualContext::gd_dot not initialized");
++    if (!ready_) throw std::runtime_error("XrP3ResidualContext::gd_dot not initialized");
+     const size_t nc = nc_;
+     double total = 0.0;
+
+@@ -5939,7 +6121,7 @@ inline int choose_vpair_threads(const AibjStreamEngine& engine,
+ // for all active states simultaneously with zero aibj allocation.
+ inline void eval_schur_rhs_from_bcv_batch(
+     const AibjBcvStore& bcv,
+-    const std::vector<const OrthogonalResidualContext*>& ctxs,
++    const std::vector<const XrP3ResidualContext*>& ctxs,
+     const std::vector<const MultiTensor_<double>*>& src_mts,
+     const std::vector<MultiTensor_<double>*>& out_mts) {
+   const size_t nst = ctxs.size();
+@@ -5949,7 +6131,7 @@ inline void eval_schur_rhs_from_bcv_batch(
+
+   std::vector<size_t> active;
+   active.reserve(nst);
+-  const OrthogonalResidualContext* ref_ctx = nullptr;
++  const XrP3ResidualContext* ref_ctx = nullptr;
+   for (size_t s = 0; s < nst; ++s) {
+     if (!ctxs[s] || !out_mts[s]) continue;
+     if (!ctxs[s]->ready())
+@@ -5965,7 +6147,7 @@ inline void eval_schur_rhs_from_bcv_batch(
+   const auto& ax_v = ref_ctx->ax_v();
+   if (bcv.nclosed() != nc || bcv.nvirt() != nv ||
+       bcv.nclosed_blocks() != ax_c.nblk || bcv.nvirt_blocks() != ax_v.nblk)
+-    throw std::runtime_error("eval_schur_rhs_from_bcv_batch: B_cv tiling does not match OrthogonalResidualContext");
++    throw std::runtime_error("eval_schur_rhs_from_bcv_batch: B_cv tiling does not match XrP3ResidualContext");
+
+   const size_t na_st = active.size();
+   std::vector<double*> yarbi_bases(na_st, nullptr);
+@@ -6070,11 +6252,11 @@ inline void eval_schur_rhs_from_bcv_batch(
+   }
+ }
+
+-inline void OrthogonalResidualContext::eval_schur_rhs_from_bcv(
++inline void XrP3ResidualContext::eval_schur_rhs_from_bcv(
+     const AibjBcvStore& bcv,
+     const MultiTensor_<double>* src_mt,
+     MultiTensor_<double>& out_mt) const {
+-  std::vector<const OrthogonalResidualContext*> ctxs{this};
++  std::vector<const XrP3ResidualContext*> ctxs{this};
+   std::vector<const MultiTensor_<double>*> srcs{src_mt};
+   std::vector<MultiTensor_<double>*> outs{&out_mt};
+   eval_schur_rhs_from_bcv_batch(bcv, ctxs, srcs, outs);
+@@ -6093,7 +6275,7 @@ struct AibjPass2StateOut {
+
+ inline void eval_aibj_pass2_batch(
+     const AibjBcvStore& bcv,
+-    const std::vector<const OrthogonalResidualContext*>& ctxs,
++    const std::vector<const XrP3ResidualContext*>& ctxs,
+     const std::vector<const MultiTensor_<double>*>& t_orth7,
+     const std::vector<MultiTensor_<double>*>& lambda_schur_corr_out,
+     std::vector<AibjPass2StateOut>& outs) {
+@@ -6107,7 +6289,7 @@ inline void eval_aibj_pass2_batch(
+
+   std::vector<size_t> active;
+   active.reserve(nst);
+-  const OrthogonalResidualContext* ref_ctx = nullptr;
++  const XrP3ResidualContext* ref_ctx = nullptr;
+   for (size_t s = 0; s < nst; ++s) {
+     if (!ctxs[s] || !t_orth7[s]) continue;
+     if (!ctxs[s]->ready())
+@@ -6123,10 +6305,10 @@ inline void eval_aibj_pass2_batch(
+   const auto& ax_v = ref_ctx->ax_v();
+   if (bcv.nclosed() != nc || bcv.nvirt() != nv ||
+       bcv.nclosed_blocks() != ax_c.nblk || bcv.nvirt_blocks() != ax_v.nblk)
+-    throw std::runtime_error("eval_aibj_pass2_batch: B_cv tiling does not match OrthogonalResidualContext");
++    throw std::runtime_error("eval_aibj_pass2_batch: B_cv tiling does not match XrP3ResidualContext");
+
+   const size_t na_st = active.size();
+-  std::vector<OrthogonalResidualContext::PreparedAibjState> preps(na_st);
++  std::vector<XrP3ResidualContext::PreparedAibjState> preps(na_st);
+   std::vector<bool> need_corr(na_st, false);
+   std::vector<double*> yarbi_bases(na_st, nullptr);
+   std::vector<std::vector<double>> yr_airj_all(na_st);
+@@ -6293,10 +6475,10 @@ inline void eval_aibj_pass2_batch(
+
+ inline AibjPass2StateOut eval_aibj_pass2(
+     const AibjBcvStore& bcv,
+-    const OrthogonalResidualContext& ctx,
++    const XrP3ResidualContext& ctx,
+     const MultiTensor_<double>& t_orth7,
+     MultiTensor_<double>* lambda_schur_corr_out = nullptr) {
+-  std::vector<const OrthogonalResidualContext*> ctxs{&ctx};
++  std::vector<const XrP3ResidualContext*> ctxs{&ctx};
+   std::vector<const MultiTensor_<double>*> ts{&t_orth7};
+   std::vector<MultiTensor_<double>*> corrs{lambda_schur_corr_out};
+   std::vector<AibjPass2StateOut> outs;

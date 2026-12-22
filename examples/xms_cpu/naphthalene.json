@@ -1,0 +1,254 @@
+{
+  "bagel": [
+    {
+      "title": "molecule",
+      "basis": "aug-cc-pvtz",
+      "df_basis": "aug-cc-pvtz-jkfit",
+      "angstrom": false,
+      "thresh_overlap": 1e-10,
+      "geometry": [
+        {
+          "atom": "C",
+          "xyz": [
+            1.31500993,
+            4.56625993,
+            0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -1.31500993,
+            4.56625993,
+            0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            1.31500993,
+            -4.56625993,
+            0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -1.31500993,
+            -4.56625993,
+            0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            2.6509541,
+            2.3012121,
+            0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -2.6509541,
+            2.3012121,
+            0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            2.6509541,
+            -2.3012121,
+            0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -2.6509541,
+            -2.3012121,
+            0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            1.35957848,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -1.35957848,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            2.32713807,
+            6.3391559,
+            0.0
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -2.32713807,
+            6.3391559,
+            0.0
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            2.32713807,
+            -6.3391559,
+            0.0
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -2.32713807,
+            -6.3391559,
+            0.0
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            4.69449351,
+            2.36375141,
+            0.0
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -4.69449351,
+            2.36375141,
+            0.0
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            4.69449351,
+            -2.36375141,
+            0.0
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -4.69449351,
+            -2.36375141,
+            0.0
+          ]
+        }
+      ]
+    },
+    {
+      "title": "hf",
+      "charge": 0,
+      "thresh": 1e-11,
+      "maxiter": 100
+    },
+    {
+      "title": "active_guess",
+      "nelec": 10,
+      "nact": 10,
+      "threshold": 0.2,
+      "targets": [
+        {
+          "type": "pi",
+          "element": "C",
+          "normal": [
+            0,
+            0,
+            1
+          ]
+        }
+      ],
+      "diagnostics": "guess.json"
+    },
+    {
+      "title": "forces",
+      "method": [
+        {
+          "title": "caspt2",
+          "charge": 0,
+          "nspin": 0,
+          "nstate": 3,
+          "ci_basis": "csf",
+          "csf_table": "cas10-10.bgcsf",
+          "thresh": 1e-10,
+          "maxiter": 200,
+          "thresh_fci": 1e-10,
+          "maxiter_fci": 100,
+          "thresh_micro": 1e-10,
+          "thresh_microstep": 0.0001,
+          "maxiter_micro": 100,
+          "casscf_opt": {
+            "enabled": true,
+            "profile": true,
+            "z_batch": "on",
+            "z_target_tile": 1,
+            "z_verify_residual": true
+          },
+          "nclosed": 29,
+          "nact": 10,
+          "zthresh": 1e-09,
+          "smith": {
+            "method": "caspt2",
+            "ms": true,
+            "xms": true,
+            "sssr": true,
+            "frozen": true,
+            "shift": 0.2,
+            "shift_imag": true,
+            "maxtile": 24,
+            "maxiter": 2000,
+            "thresh": 1e-10
+          },
+          "smith_opt": {
+            "enabled": true,
+            "profile": true,
+            "aibj_stream": "on",
+            "state_parallel": "auto",
+            "projected_residual": true,
+            "rma_scratch": {
+              "pool": false
+            }
+          },
+          "grad_opt": {
+            "effective_density_storage": "streamed",
+            "response_group": 1,
+            "target_tile": 1
+          }
+        }
+      ],
+      "grads": [
+        {
+          "title": "force",
+          "target": 1,
+          "ciderivative": true,
+          "maxziter": 400
+        }
+      ],
+      "export": true
+    }
+  ],
+  "xms_memory": {
+    "memory_mib": 122880,
+    "ao_storage": "computed",
+    "q_cache": "memory",
+    "dry_run": false,
+    "ao_tile": 16
+  }
+}

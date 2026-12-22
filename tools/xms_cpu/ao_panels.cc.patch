@@ -1,0 +1,185 @@
+--- a/ao_panels.cc
++++ b/ao_panels.cc
+@@ -1,3 +1,10 @@
++#include <chrono>
++#include <mutex>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include "cpu_mode.h"
++#include "xr_raw.h"
+ #include <src/df/ao_panels.h>
+ #include <src/util/f77.h>
+ #include <src/util/parallel/xms_memory_budget.h>
+@@ -17,6 +24,8 @@
+ #include <limits>
+ #include <unistd.h>
+
++thread_local xr_raw::Cache* xr_raw::active = nullptr;
++
+ using namespace std;
+ using namespace bagel;
+ using namespace bagel::xms_memory;
+@@ -24,6 +33,7 @@ using namespace bagel::xms_memory::sizing;
+
+ namespace {
+
++constexpr size_t kTriangleCacheLimit = 7168 * mib;
+ constexpr size_t kPersistentPanelLimitBytes = 64 * mib;
+ // Match the Term-1 allowance in CPCASSCF's z_problem.
+ constexpr size_t kResponseCapBytes = 2048 * mib;
+@@ -132,6 +142,16 @@ struct PanelDF::QCache {
+ };
+
+ struct PanelDF::ScratchPool {
++  // No sharing between geometries. The workspace is charged before allocation
++  // and outlives the data. No new on-disk files or changes to the public ABI.
++  std::once_flag xr_try_panel;
++  std::unique_ptr<Workspace> xr_charge;
++  std::unique_ptr<double[]> xr_panel;
++  size_t xr_bytes = 0;
++  std::atomic<size_t> xr_passes{0};
++  double xr_build_s=0.;
++  bool xr_report=false;
++
+   shared_ptr<QCache> q_cache;
+   atomic<uint64_t> z_direct_calls{0}, z_direct_rhs{0}, k_direct_calls{0};
+   mutex mu;
+@@ -142,6 +162,9 @@ struct PanelDF::ScratchPool {
+   bool in_use = false;
+
+   ~ScratchPool() {
++    if (xr_report)
++      std::fprintf(stderr,"XR_PANEL cap=%zu bytes=%zu passes=%zu build_s=%.9g\n",
++                   kTriangleCacheLimit, xr_bytes, xr_passes.load(), xr_build_s);
+     buf.reset();
+     charge.reset();
+   }
+@@ -440,35 +463,40 @@ bool PanelDF::try_direct(size_t nvec, size_t m, const double* x, double scale,
+   unique_ptr<Workspace> charge;
+   if (!z_response)
+     charge.reset(new Workspace(sum({fixed, fp64({width, nn}), fp64({width, mm})})));
+-  const auto pairs = active_pairs(0, shells);
+-  vector<double> weights(mm * (full_weights ? q : width));
+-  unique_ptr<double[]> ao(new double[width*nn]);
++  auto* raw_cache = z_response && nvec==1 ? xr_raw::active : nullptr;
++  const bool replay = raw_cache && raw_cache->ready;
++  const auto pairs = replay ? vector<ShellPairTask>() : active_pairs(0, shells);
++  vector<double> weights(raw_cache ? 0 : mm * (full_weights ? q : width));
++  unique_ptr<double[]> ao(raw_cache ? nullptr : new double[width*nn]);
+   vector<double> h(nt * stride), partial(nt * stride);
+   if (charge) charge->materialized();
+-  if (full_weights) prepare(0, q, weights.data(), threads);
++  if (!replay && full_weights) prepare(0, q, raw_cache ? raw_cache->weights : weights.data(), threads);
+   for (size_t lo = 0; lo < aux_.size();) {
+     const size_t first = aux_[lo].offset;
+     size_t hi = lo + 1;
+     while (hi < aux_.size() && aux_[hi].offset + aux_[hi].shell->nbasis() - first <= width) ++hi;
+     const size_t count = (hi == aux_.size() ? q : aux_[hi].offset) - first;
+-    if (!full_weights) prepare(first, count, weights.data(), threads);
+-    const double* w = weights.data() + (full_weights ? first*mm : 0);
+-    parallel_zero(ao.get(), count*nn);
+-    visit_triples(pairs, lo, hi, [&](const Entry& aux, const Entry& left, const Entry& right,
+-                                     bool diagonal, const double* raw) {
+-      const size_t p = aux.shell->nbasis(), nr = left.shell->nbasis(), ns = right.shell->nbasis();
+-      for (size_t a = 0; a < p; ++a) {
+-        double* tile = ao.get() + nn*(aux.offset - first + a);
+-        for (size_t j = 0; j < ns; ++j) {
+-          const size_t s = right.offset + j;
+-          for (size_t i = 0; i < (diagonal ? j + 1 : nr); ++i) {
+-            const size_t r = left.offset + i;
+-            tile[r + n*s] = tile[s + n*r] = raw[a + p*(i + nr*j)];
++    double* w = raw_cache ? raw_cache->weights + first*mm : weights.data() + (full_weights ? first*mm : 0);
++    double* ao_base = raw_cache ? raw_cache->ao + first*nn : ao.get();
++    if (!replay) {
++      if (!full_weights) prepare(first, count, w, threads);
++      parallel_zero(ao_base, count*nn);
++      visit_triples(pairs, lo, hi, [&](const Entry& aux, const Entry& left, const Entry& right,
++                                       bool diagonal, const double* raw) {
++        const size_t p = aux.shell->nbasis(), nr = left.shell->nbasis(), ns = right.shell->nbasis();
++        for (size_t a = 0; a < p; ++a) {
++          double* tile = ao_base + nn*(aux.offset - first + a);
++          for (size_t j = 0; j < ns; ++j) {
++            const size_t s = right.offset + j;
++            for (size_t i = 0; i < (diagonal ? j + 1 : nr); ++i) {
++              const size_t r = left.offset + i;
++              tile[r + n*s] = tile[s + n*r] = raw[a + p*(i + nr*j)];
++            }
+           }
+         }
+-      }
+-    });
+-    ++generated_;
++      });
++      ++generated_;
++    }
+ #ifdef _OPENMP
+     #pragma omp parallel num_threads(threads)
+ #endif
+@@ -484,7 +512,7 @@ bool PanelDF::try_direct(size_t nvec, size_t m, const double* x, double scale,
+       #pragma omp for schedule(static)
+ #endif
+       for (size_t a = 0; a < count; ++a) {
+-        dgemm_("N", "N", n, m*nvec, n, 1.0, ao.get() + a*nn, n, x, n, 0.0, local, n);
++        dgemm_("N", "N", n, m*nvec, n, 1.0, ao_base + a*nn, n, x, n, 0.0, local, n);
+         for (size_t v = 0; v < nvec; ++v)
+           dgemm_("N", "N", n, m, m, scale, local + v*nm, n, w + a*mm, m, 1.0, y + v*nm, n);
+       }
+@@ -499,6 +527,7 @@ bool PanelDF::try_direct(size_t nvec, size_t m, const double* x, double scale,
+     for (size_t t = 0; t < nt; ++t) value += partial[i + t*stride];
+     add(i, value);
+   }
++  if (raw_cache) raw_cache->ready=true;
+   return true;
+ }
+
+@@ -658,6 +687,49 @@ void PanelDF::generate_rect(size_t first, size_t count, double* dest) const {
+ void PanelDF::visit_triangular(const function<void(size_t, const Panel&, const double*)>& fn) const {
+   const size_t q = naux_;
+   if (panels_.empty()) return;
++
++  auto& xr=*scratch_;
++  std::call_once(xr.xr_try_panel,[&]() {
++    if (!::bagel::xms_cpu::accelerated()) return;
++    xr.xr_report = true;
++    if (file_.fd >= 0 || !ledger()) return;
++    const auto bytes=fp64({q,total_tri_pairs_});
++    if (bytes > kTriangleCacheLimit || ledger()->available() < bytes) return;
++    // Reserve before generating. Treat budget refusal as a cache miss.
++    std::unique_ptr<Workspace> charge;
++    std::unique_ptr<double[]> raw;
++    try {
++      charge.reset(new Workspace(bytes));
++      raw.reset(new double[bytes/sizeof(double)]);
++    } catch (const Refused&) {
++      return;
++    } catch (const std::bad_alloc&) {
++      return;
++    }
++    const auto t0=std::chrono::steady_clock::now();
++    size_t cursor=0;
++    for (size_t pi=0;pi<panels_.size();++pi) {
++      const auto& p=panels_[pi];
++      if (p.pair_offset!=cursor || p.pair_count>total_tri_pairs_-cursor)
++        throw std::logic_error("noncontiguous AO panels");
++      generate_panel(pi,raw.get()+q*cursor);
++      cursor+=p.pair_count;
++    }
++    if (cursor!=total_tri_pairs_) throw std::logic_error("incomplete AO triangle");
++    charge->materialized();
++    xr.xr_charge=std::move(charge);
++    xr.xr_panel=std::move(raw);
++    xr.xr_bytes=bytes;
++    xr.xr_build_s=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
++  });
++  if (xr.xr_panel) {
++    ++xr.xr_passes;
++    for (size_t pi=0;pi<panels_.size();++pi) {
++      const auto& p=panels_[pi];
++      fn(pi,p,xr.xr_panel.get()+q*p.pair_offset);
++    }
++    return;
++  }
+   ScratchLease lease(scratch_.get(), q * max_panel_pairs_);
+   for (size_t pi = 0; pi < panels_.size(); ++pi) {
+     const Panel& p = panels_[pi];

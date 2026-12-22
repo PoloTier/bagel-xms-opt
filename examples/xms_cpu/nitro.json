@@ -1,0 +1,194 @@
+{
+  "bagel": [
+    {
+      "title": "molecule",
+      "basis": "aug-cc-pvdz",
+      "df_basis": "aug-cc-pvdz-jkfit",
+      "angstrom": true,
+      "geometry": [
+        {
+          "atom": "C",
+          "xyz": [
+            -0.014141019,
+            -2.09226e-05,
+            -1.5064363543
+          ]
+        },
+        {
+          "atom": "N",
+          "xyz": [
+            -0.0061600031,
+            -4.87957e-05,
+            0.0193575269
+          ]
+        },
+        {
+          "atom": "O",
+          "xyz": [
+            0.0066702613,
+            1.0970787367,
+            0.5735116007
+          ]
+        },
+        {
+          "atom": "O",
+          "xyz": [
+            0.0145781301,
+            -1.097069894,
+            0.5731985277
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            1.0244477742,
+            -0.0005859506,
+            -1.824702405
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -0.5184313679,
+            0.9019984794,
+            -1.833086155
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -0.5191064406,
+            -0.9019541083,
+            -1.8317556704
+          ]
+        }
+      ]
+    },
+    {
+      "title": "hf",
+      "charge": 0,
+      "thresh": 1e-11,
+      "maxiter": 100
+    },
+    {
+      "title": "active_guess",
+      "nelec": 10,
+      "nact": 7,
+      "threshold": 0.1,
+      "targets": [
+        {
+          "type": "sigma",
+          "atoms": [
+            1,
+            2
+          ]
+        },
+        {
+          "type": "pi",
+          "atoms": [
+            2,
+            3,
+            4
+          ],
+          "plane": [
+            2,
+            3,
+            4
+          ]
+        },
+        {
+          "type": "lone_pair",
+          "atom": 3,
+          "direction": [
+            0,
+            -0.45,
+            0.89
+          ]
+        },
+        {
+          "type": "lone_pair",
+          "atom": 4,
+          "direction": [
+            0,
+            0.45,
+            0.89
+          ]
+        }
+      ],
+      "diagnostics": "guess.json"
+    },
+    {
+      "title": "forces",
+      "method": [
+        {
+          "title": "caspt2",
+          "charge": 0,
+          "nspin": 0,
+          "nstate": 5,
+          "ci_basis": "csf",
+          "csf_table": "cas10-7.bgcsf",
+          "thresh": 1e-10,
+          "maxiter": 100,
+          "thresh_fci": 1e-11,
+          "maxiter_fci": 100,
+          "thresh_micro": 1e-11,
+          "thresh_microstep": 0.0001,
+          "maxiter_micro": 100,
+          "casscf_opt": {
+            "enabled": true,
+            "profile": true,
+            "z_batch": "on",
+            "z_target_tile": 1,
+            "z_verify_residual": true
+          },
+          "nclosed": 11,
+          "nact": 7,
+          "zthresh": 1e-09,
+          "smith": {
+            "method": "caspt2",
+            "ms": true,
+            "xms": true,
+            "sssr": true,
+            "frozen": true,
+            "shift": 0.2,
+            "shift_imag": true,
+            "maxtile": 24,
+            "maxiter": 2000,
+            "thresh": 1e-10
+          },
+          "smith_opt": {
+            "enabled": true,
+            "profile": true,
+            "aibj_stream": "on",
+            "state_parallel": "auto",
+            "projected_residual": true,
+            "rma_scratch": {
+              "pool": false
+            }
+          },
+          "grad_opt": {
+            "effective_density_storage": "streamed",
+            "response_group": 1,
+            "target_tile": 1
+          }
+        }
+      ],
+      "grads": [
+        {
+          "title": "force",
+          "target": 1,
+          "ciderivative": true,
+          "maxziter": 400
+        }
+      ],
+      "export": true
+    }
+  ],
+  "xms_memory": {
+    "memory_mib": 122880,
+    "ao_storage": "computed",
+    "q_cache": "memory",
+    "dry_run": false,
+    "ao_tile": 16
+  }
+}

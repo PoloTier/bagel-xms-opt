@@ -1,0 +1,487 @@
+--- a/gcompute.cc
++++ b/gcompute.cc
+@@ -1,3 +1,5 @@
++#include "cpu_mode.h"
++#include <cmath>
+ //
+ // BAGEL - Brilliantly Advanced General Electronic Structure Library
+ // Filename: gcompute.cc
+@@ -27,6 +29,202 @@
+ #include <src/integral/carsphlist.h>
+ #include <src/integral/rys/gradbatch.h>
+
++#ifndef LIBINT_INTERFACE
++//
++// BAGEL - Brilliantly Advanced General Electronic Structure Library
++// Filename: _gvrr_drv.cc
++// Copyright (C) 2012 Quantum Simulation Technologies, Inc.
++//
++// Author: Toru Shiozaki <shiozaki@qsimulate.com>
++// Maintainer: QSimulate
++//
++// This file is part of the BAGEL package.
++//
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License
++// along with this program.  If not, see <http://www.gnu.org/licenses/>.
++//
++
++#ifndef XR_HRR_GENERATED_H
++#define XR_HRR_GENERATED_H
++
++#include <numeric>
++#include <algorithm>
++#include <array>
++#include <src/integral/rys/int2d.h>
++#include <src/integral/rys/scaledata.h>
++#include <src/util/f77.h>
++
++namespace bagel {
++
++template<int a_, int b_, int c_, int d_, int rank_>
++static void xr_gvrr_driver(double* out, const double* const roots, const double* const weights, const double& coeff,
++                 const std::array<double,3>& a, const std::array<double,3>& b, const std::array<double,3>& c, const std::array<double,3>& d,
++                 const double* const p, const double* const q, const double& xp, const double& xq, const size_t& size_block,
++                 const double* const expo, const std::array<double,3>& cd) {
++  static_assert(b_ == 0 && d_ <= 2 && d_ <= c_, "three-centre sparse HRR domain");
++  constexpr int amax_=a_+1, cmax_=c_+d_+1, a2=a_+2, b2=1, c2=c_+2;
++  constexpr int width=rank_*a2, worksize=width*(cmax_+1);
++  constexpr int span=width*c2*(d_+1);
++  alignas(64) double workx[worksize],worky[worksize],workz[worksize];
++  alignas(64) double final_x[span],final_y[span],final_z[span];
++  alignas(64) double final_xa[span],final_ya[span],final_za[span];
++  alignas(64) double final_xc[span],final_yc[span],final_zc[span];
++  // ib = 0 for the sole dummy shell. The first horizontal transfer is an identity.
++  // The second transfer needs powers id = 0..d only. For every ic = 0..c+1 use
++  // the binomial transform of work[ic .. ic+id], preserving ascending source order.
++  auto xr_shift=[](const double* w,double* dst,const double dx) {
++    constexpr int rows=width*c2;
++    for (int t=0; t<rows; ++t) dst[t]=w[t];
++    if (d_ >= 1)
++      for (int t=0; t<rows; ++t) dst[rows+t]=dx*w[t]+w[t+width];
++    if (d_ >= 2) {
++      // Match gvrr.cc and increasing-k MKL DGEMM under -ffp-contract=off.
++      double (*volatile xr_pow)(double,double)=std::pow;
++      const double xx=xr_pow(dx,2.),twice=2.*dx;
++      for (int t=0; t<rows; ++t)
++        dst[2*rows+t]=std::fma(twice,w[t+width],xx*w[t])+w[t+2*width];
++    }
++  };
++  const double oxp2 = 0.5 / xp;
++  const double oxq2 = 0.5 / xq;
++  const double opq = 1.0 / (xp + xq);
++  int2d<amax_,cmax_,rank_>(p[0], q[0], a[0], b[0], c[0], d[0], xp, xq, oxp2, oxq2, opq, roots, workx);
++  scaledata<rank_, worksize>(workx, weights, coeff , workx);
++
++  xr_shift(workx,final_x,cd[0]);
++  int2d<amax_,cmax_,rank_>(p[1], q[1], a[1], b[1], c[1], d[1], xp, xq, oxp2, oxq2, opq, roots, worky);
++  xr_shift(worky,final_y,cd[1]);
++  int2d<amax_,cmax_,rank_>(p[2], q[2], a[2], b[2], c[2], d[2], xp, xq, oxp2, oxq2, opq, roots, workz);
++  xr_shift(workz,final_z,cd[2]);
++  for (int id = 0; id <= d_; ++id)
++    for (int ic = 0; ic <= c_; ++ic)
++      for (int ib = 0; ib <= b_; ++ib)
++        for (int ia = 0; ia <= a_; ++ia)
++          for (int r = 0; r != rank_; ++r) {
++            final_xc[r+rank_*(ia+a2*(ib+b2*(ic+c2*id)))] = 2.0*expo[2]*final_x[r+rank_*(ia+a2*(ib+b2*(ic+1+c2*id)))] - (ic == 0 ? 0.0 : ic*final_x[r+rank_*(ia+a2*(ib+b2*(ic-1+c2*id)))]);
++            final_yc[r+rank_*(ia+a2*(ib+b2*(ic+c2*id)))] = 2.0*expo[2]*final_y[r+rank_*(ia+a2*(ib+b2*(ic+1+c2*id)))] - (ic == 0 ? 0.0 : ic*final_y[r+rank_*(ia+a2*(ib+b2*(ic-1+c2*id)))]);
++            final_zc[r+rank_*(ia+a2*(ib+b2*(ic+c2*id)))] = 2.0*expo[2]*final_z[r+rank_*(ia+a2*(ib+b2*(ic+1+c2*id)))] - (ic == 0 ? 0.0 : ic*final_z[r+rank_*(ia+a2*(ib+b2*(ic-1+c2*id)))]);
++          }
++
++  for (int id = 0; id <= d_; ++id)
++    for (int ic = 0; ic <= c_; ++ic)
++      for (int ib = 0; ib <= b_; ++ib)
++        for (int ia = 0; ia <= a_; ++ia)
++          for (int r = 0; r != rank_; ++r) {
++            final_xa[r+rank_*(ia+a2*(ib+b2*(ic+c2*id)))] = 2.0*expo[0]*final_x[r+rank_*(ia+1+a2*(ib+b2*(ic+c2*id)))] - (ia == 0 ? 0.0 : ia*final_x[r+rank_*(ia-1+a2*(ib+b2*(ic+c2*id)))]);
++            final_ya[r+rank_*(ia+a2*(ib+b2*(ic+c2*id)))] = 2.0*expo[0]*final_y[r+rank_*(ia+1+a2*(ib+b2*(ic+c2*id)))] - (ia == 0 ? 0.0 : ia*final_y[r+rank_*(ia-1+a2*(ib+b2*(ic+c2*id)))]);
++            final_za[r+rank_*(ia+a2*(ib+b2*(ic+c2*id)))] = 2.0*expo[0]*final_z[r+rank_*(ia+1+a2*(ib+b2*(ic+c2*id)))] - (ia == 0 ? 0.0 : ia*final_z[r+rank_*(ia-1+a2*(ib+b2*(ic+c2*id)))]);
++          }
++
++
++  double* current_data0  = out;
++  double* current_data1  = out + size_block;
++  double* current_data2  = out + size_block* 2;
++  double* current_data6  = out + size_block* 6;
++  double* current_data7  = out + size_block* 7;
++  double* current_data8  = out + size_block* 8;
++
++  // CAUTION!
++  // integrals in the 0(1(2(3(x2(x3(x0(x1))))))) order
++  for (int icz = 0; icz <= c_; ++icz) {
++  for (int icy = 0; icy <= c_ - icz; ++icy) {
++  const int icx = c_ - icz - icy;
++    for (int idz = 0; idz <= d_; ++idz) {
++    for (int idy = 0; idy <= d_ - idz; ++idy) {
++    const int idx = d_ - idz - idy;
++      for (int iaz = 0; iaz <= a_; ++iaz) {
++      for (int iay = 0; iay <= a_ - iaz; ++iay) {
++      const int iax = a_ - iaz - iay;
++        for (int ibz = 0; ibz <= b_; ++ibz) {
++        for (int iby = 0; iby <= b_ - ibz; ++iby) {
++        const int ibx = b_ - ibz - iby;
++          for (int i = 0; i != rank_; ++i) {
++            *current_data6  += final_xc[i+rank_*(iax+a2*(ibx+b2*(icx+c2*idx)))] * final_y [i+rank_*(iay+a2*(iby+b2*(icy+c2*idy)))] * final_z [i+rank_*(iaz+a2*(ibz+b2*(icz+c2*idz)))];
++            *current_data7  += final_x [i+rank_*(iax+a2*(ibx+b2*(icx+c2*idx)))] * final_yc[i+rank_*(iay+a2*(iby+b2*(icy+c2*idy)))] * final_z [i+rank_*(iaz+a2*(ibz+b2*(icz+c2*idz)))];
++            *current_data8  += final_x [i+rank_*(iax+a2*(ibx+b2*(icx+c2*idx)))] * final_y [i+rank_*(iay+a2*(iby+b2*(icy+c2*idy)))] * final_zc[i+rank_*(iaz+a2*(ibz+b2*(icz+c2*idz)))];
++          }
++          ++current_data6;
++          ++current_data7;
++          ++current_data8;
++        }}
++      }}
++    }}
++  }}
++
++  for (int icz = 0; icz <= c_; ++icz) {
++  for (int icy = 0; icy <= c_ - icz; ++icy) {
++  const int icx = c_ - icz - icy;
++    for (int idz = 0; idz <= d_; ++idz) {
++    for (int idy = 0; idy <= d_ - idz; ++idy) {
++    const int idx = d_ - idz - idy;
++      for (int iaz = 0; iaz <= a_; ++iaz) {
++      for (int iay = 0; iay <= a_ - iaz; ++iay) {
++      const int iax = a_ - iaz - iay;
++        for (int ibz = 0; ibz <= b_; ++ibz) {
++        for (int iby = 0; iby <= b_ - ibz; ++iby) {
++        const int ibx = b_ - ibz - iby;
++          for (int i = 0; i != rank_; ++i) {
++            *current_data0  += final_xa[i+rank_*(iax+a2*(ibx+b2*(icx+c2*idx)))] * final_y [i+rank_*(iay+a2*(iby+b2*(icy+c2*idy)))] * final_z [i+rank_*(iaz+a2*(ibz+b2*(icz+c2*idz)))];
++            *current_data1  += final_x [i+rank_*(iax+a2*(ibx+b2*(icx+c2*idx)))] * final_ya[i+rank_*(iay+a2*(iby+b2*(icy+c2*idy)))] * final_z [i+rank_*(iaz+a2*(ibz+b2*(icz+c2*idz)))];
++            *current_data2  += final_x [i+rank_*(iax+a2*(ibx+b2*(icx+c2*idx)))] * final_y [i+rank_*(iay+a2*(iby+b2*(icy+c2*idy)))] * final_za[i+rank_*(iaz+a2*(ibz+b2*(icz+c2*idz)))];
++          }
++          ++current_data0;
++          ++current_data1;
++          ++current_data2;
++        }}
++      }}
++    }}
++  }}
++}
++
++}
++
++#endif
++#include <atomic>
++#include <cmath>
++#include <cstdio>
++#include <stdexcept>
++namespace {
++struct XrRysStats {
++  const bool accelerated = ::bagel::xms_cpu::accelerated();
++  const bool audit = ::bagel::xms_cpu::audit();
++  std::atomic<unsigned long long> trimmed{0},padded{0},final_count{0};
++  std::atomic<double> compact_max{0.};
++  std::atomic<unsigned long long> all_s{0};
++  std::atomic<unsigned long long> hits{0}, fallback{0}, primitive{0}, compared{0};
++  std::atomic<double> max_abs{0.}, max_scaled{0.};
++  XrRysStats() {
++    if (accelerated) std::fprintf(stderr,"XR_GRAD_HRR ordered=1 fallback_d2=0\n");
++  }
++  static void raise(std::atomic<double>& m,double x) {
++    double old=m.load(std::memory_order_relaxed);
++    while (x>old && !m.compare_exchange_weak(old,x,std::memory_order_relaxed)) {}
++  }
++  ~XrRysStats() {
++    if (!accelerated) return;
++    const int mode = audit ? 2 : 1;
++    std::fprintf(stderr,
++        "XR_GRAD_COMPACT mode=%d hits=%llu padded=%llu output=%llu checked=%llu max_abs=%.12g\n",
++        mode,trimmed.load(),padded.load(),final_count.load(),audit ? 3*final_count.load() : 0ULL,compact_max.load());
++    std::fprintf(stderr,"XR_GRAD_SSS hits=%llu\n",all_s.load());
++    std::fprintf(stderr,
++        "XR_GRAD_RYS mode=%d hits=%llu fallback=%llu primitive=%llu compared=%llu "
++        "max_abs=%.12g max_scaled=%.12g\n",mode,hits.load(),fallback.load(),primitive.load(),
++        compared.load(),max_abs.load(),max_scaled.load());
++  }
++};
++}
++#endif
+ using namespace std;
+ using namespace bagel;
+
+@@ -36,7 +234,7 @@ void GradBatch::compute() {
+
+   double* const stack_sav = stack_->get(size_block_);
+   bkup_ = stack_sav;
+-  fill_n(data_, size_alloc_, 0.0);
++  bool xr_trim=false;
+   assert(size_block_*12 == size_alloc_);
+
+   const int ang0 = basisinfo_[0]->angular_number();
+@@ -48,7 +246,207 @@ void GradBatch::compute() {
+
+   // perform VRR
+   // data_ will contain the intermediates: prim01{ prim23{ xyz{ } } }
++#ifndef LIBINT_INTERFACE
++  static XrRysStats xr_rys;
++  bool xr_hit=false;
++  auto xr_start=[&](int second) {
++    xr_hit=true;
++    xr_trim=size_final_>0 && size_final_<=size_block_;
++    if (xr_trim) {
++      size_t visible=1;
++      for (const auto& sh : basisinfo_) {
++        if (sh->dummy()) continue;
++        if (sh->nbasis()<=0 || size_t(sh->nbasis())>size_block_/visible) { xr_trim=false; break; }
++        visible*=size_t(sh->nbasis());
++      }
++      xr_trim=xr_trim && (visible==size_final_);
++    }
++    if (!xr_trim) {
++      std::fill_n(data_,size_alloc_,0.);
++    } else {
++      // Only the two independent centres accumulate primitive values.
++      // Clear them completely, including any primitives omitted by screening.
++      std::fill_n(data_,3*size_block_,0.);
++      std::fill_n(data_+3*second*size_block_,3*size_block_,0.);
++    }
++  };
++  if (xr_rys.accelerated && centers_==3 && ang1==0 && basisinfo_[1]->dummy() &&
++      !basisinfo_[0]->dummy() && !basisinfo_[2]->dummy() && !basisinfo_[3]->dummy() &&
++      0<=ang0 && ang0<=4 && 0<=ang3 && ang3<=ang2 && ang2<=2) {
++    const int ac=absize_cart*cdsize_cart;
++    auto xr_run=[&](auto kernel) {
++      xr_start(2);
++      for (int j=0; j<screening_size_; ++j) {
++        const int ii=screening_[j];
++        kernel(data_+size_t(ii)*ac,roots_+ii*rank_,weights_+ii*rank_,coeff_[ii],
++            basisinfo_[0]->position(),basisinfo_[1]->position(),basisinfo_[2]->position(),
++            basisinfo_[3]->position(),P_+ii*3,Q_+ii*3,xp_[ii],xq_[ii],size_block_,
++            exponents_.get()+ii*4,CD_);
++      }
++    };
++    switch (ang0*256+ang2*16+ang3) {
++      case 0:
++        if (rank_==1) xr_run(&bagel::xr_gvrr_driver<0,0,0,0,1>);
++        break;
++      case 16:
++        if (rank_==2) xr_run(&bagel::xr_gvrr_driver<0,0,1,0,2>);
++        break;
++      case 17:
++        if (rank_==2) xr_run(&bagel::xr_gvrr_driver<0,0,1,1,2>);
++        break;
++      case 32:
++        if (rank_==2) xr_run(&bagel::xr_gvrr_driver<0,0,2,0,2>);
++        break;
++      case 33:
++        if (rank_==3) xr_run(&bagel::xr_gvrr_driver<0,0,2,1,3>);
++        break;
++      case 34:
++        if (rank_==3) xr_run(&bagel::xr_gvrr_driver<0,0,2,2,3>);
++        break;
++      case 256:
++        if (rank_==2) xr_run(&bagel::xr_gvrr_driver<1,0,0,0,2>);
++        break;
++      case 272:
++        if (rank_==2) xr_run(&bagel::xr_gvrr_driver<1,0,1,0,2>);
++        break;
++      case 273:
++        if (rank_==3) xr_run(&bagel::xr_gvrr_driver<1,0,1,1,3>);
++        break;
++      case 288:
++        if (rank_==3) xr_run(&bagel::xr_gvrr_driver<1,0,2,0,3>);
++        break;
++      case 289:
++        if (rank_==3) xr_run(&bagel::xr_gvrr_driver<1,0,2,1,3>);
++        break;
++      case 290:
++        if (rank_==4) xr_run(&bagel::xr_gvrr_driver<1,0,2,2,4>);
++        break;
++      case 512:
++        if (rank_==2) xr_run(&bagel::xr_gvrr_driver<2,0,0,0,2>);
++        break;
++      case 528:
++        if (rank_==3) xr_run(&bagel::xr_gvrr_driver<2,0,1,0,3>);
++        break;
++      case 529:
++        if (rank_==3) xr_run(&bagel::xr_gvrr_driver<2,0,1,1,3>);
++        break;
++      case 544:
++        if (rank_==3) xr_run(&bagel::xr_gvrr_driver<2,0,2,0,3>);
++        break;
++      case 545:
++        if (rank_==4) xr_run(&bagel::xr_gvrr_driver<2,0,2,1,4>);
++        break;
++      case 546:
++        if (rank_==4) xr_run(&bagel::xr_gvrr_driver<2,0,2,2,4>);
++        break;
++      case 768:
++        if (rank_==3) xr_run(&bagel::xr_gvrr_driver<3,0,0,0,3>);
++        break;
++      case 784:
++        if (rank_==3) xr_run(&bagel::xr_gvrr_driver<3,0,1,0,3>);
++        break;
++      case 785:
++        if (rank_==4) xr_run(&bagel::xr_gvrr_driver<3,0,1,1,4>);
++        break;
++      case 800:
++        if (rank_==4) xr_run(&bagel::xr_gvrr_driver<3,0,2,0,4>);
++        break;
++      case 801:
++        if (rank_==4) xr_run(&bagel::xr_gvrr_driver<3,0,2,1,4>);
++        break;
++      case 802:
++        if (rank_==5) xr_run(&bagel::xr_gvrr_driver<3,0,2,2,5>);
++        break;
++      case 1024:
++        if (rank_==3) xr_run(&bagel::xr_gvrr_driver<4,0,0,0,3>);
++        break;
++      case 1040:
++        if (rank_==4) xr_run(&bagel::xr_gvrr_driver<4,0,1,0,4>);
++        break;
++      case 1041:
++        if (rank_==4) xr_run(&bagel::xr_gvrr_driver<4,0,1,1,4>);
++        break;
++      case 1056:
++        if (rank_==4) xr_run(&bagel::xr_gvrr_driver<4,0,2,0,4>);
++        break;
++      case 1057:
++        if (rank_==5) xr_run(&bagel::xr_gvrr_driver<4,0,2,1,5>);
++        break;
++      case 1058:
++        if (rank_==5) xr_run(&bagel::xr_gvrr_driver<4,0,2,2,5>);
++        break;
++    }
++  }
++  const bool xr_all_s=xr_rys.accelerated && centers_==3 &&
++      ang0==0 && ang1==0 && ang2==0 && ang3==0 && rank_==1 && basisinfo_[3]->dummy();
++  if (xr_all_s) {
++    // All-s shells are swapped to (AO,AO | aux,dummy) by set_swap_info().
++    // Only the first two centres are differentiated. The single Rys root
++    // needs I(0,0)=1 and I(1,0)=C00. Move one Cartesian power A -> B by HRR.
++    xr_start(1);
++    xr_rys.all_s.fetch_add(1,std::memory_order_relaxed);
++    const auto& a=basisinfo_[0]->position();
++    for (int j=0;j<screening_size_;++j) {
++      const size_t ii=screening_[j];
++      const double w=coeff_[ii]*weights_[ii];
++      const double xqopq=xq_[ii]*(1./(xp_[ii]+xq_[ii]));
++      const double ea=2.*exponents_[4*ii],eb=2.*exponents_[4*ii+1];
++      for (int axis=0;axis<3;++axis) {
++        const double p=P_[3*ii+axis],q=Q_[3*ii+axis];
++        const double c00=(p-a[axis])-((p-q)*xqopq)*roots_[ii];
++        // As in scaledata, apply the weight only to x before the transfer.
++        const double u=axis?1.:w, v=u*c00;
++        const double ga=ea*v, gb=eb*(AB_[axis]*u+v);
++        data_[ii+axis*size_block_]+=axis?w*ga:ga;
++        data_[ii+(3+axis)*size_block_]+=axis?w*gb:gb;
++      }
++    }
++  }
++  if (!xr_hit) {
++    std::fill_n(data_,size_alloc_,0.);
++    if (xr_rys.accelerated) xr_rys.fallback.fetch_add(1,std::memory_order_relaxed);
++    perform_VRR();
++  } else {
++    xr_rys.hits.fetch_add(1,std::memory_order_relaxed);
++    xr_rys.primitive.fetch_add(screening_size_,std::memory_order_relaxed);
++    if (xr_rys.audit) {
++      // Store A and C in B and D. When D is dummy, store A and B in C and D.
++      const int second=xr_all_s?1:2;
++      const int skip=xr_all_s?2:1;
++      const size_t stride=3*size_block_;
++      for (int t : {0,second}) {
++        std::copy_n(data_+stride*t,stride,data_+stride*(t+skip));
++        std::fill_n(data_+stride*t,stride,0.);
++      }
++      perform_VRR();
++      double peak=0.,scaled=0.;
++      bool ok=true;
++      for (int t : {0,second}) {
++        for (size_t i=0; i<stride; ++i) {
++          const double ref=data_[stride*t+i],got=data_[stride*(t+skip)+i];
++          const double err=std::abs(ref-got);
++          ok=ok && std::isfinite(ref) && std::isfinite(got);
++          peak=std::max(peak,err);
++          scaled=std::max(scaled,err/(1.+std::abs(ref)));
++        }
++        std::copy_n(data_+stride*(t+skip),stride,data_+stride*t);
++        std::fill_n(data_+stride*(t+skip),stride,0.);
++      }
++      xr_rys.compared.fetch_add(2*stride,std::memory_order_relaxed);
++      XrRysStats::raise(xr_rys.max_abs,peak);
++      XrRysStats::raise(xr_rys.max_scaled,scaled);
++      if (!ok || !(scaled<1.e-11)) {
++        std::fprintf(stderr,"XR_GRAD_HRR_FAILURE a=%d b=%d c=%d d=%d rank=%d screen=%d abs=%.17g scaled=%.17g\n",
++                     int(ang0),int(ang1),int(ang2),int(ang3),int(rank_),int(screening_size_),peak,scaled);
++        stack_->release(size_block_,stack_sav);
++        throw std::runtime_error("XR primitive three-centre HRR audit failed");
++      }
++    }
++  }
++#else
++  std::fill_n(data_,size_alloc_,0.);
+   perform_VRR();
++#endif
+
+   // CAUTION!
+   // integrals in the 0(1(2(3(x2(x3(x0(x1))))))) order
+@@ -57,7 +455,7 @@ void GradBatch::compute() {
+   double* cdata = data_;
+   for (int i = 0; i != 9; ++i, cdata += size_block_) {
+     const int iatom = i/3;
+-    if (basisinfo_[iatom]->dummy()) continue;
++    if (basisinfo_[iatom]->dummy() || (xr_trim && iatom==2 && basisinfo_[3]->dummy())) continue;
+
+     bool swapped = false;
+
+@@ -179,11 +577,48 @@ void GradBatch::compute() {
+       swapped = swapped != true;
+     }
+
+-    if (swapped) copy_n(bkup_, size_block_, cdata);
++    if (swapped) copy_n(bkup_, xr_trim ? size_final_ : size_block_, cdata);
+
+   } // end of loop 12
+
+   using bagel::blas::ax_plus_y_n;
++#ifndef LIBINT_INTERFACE
++  if (xr_trim) {
++    // data(i) retains its primitive leading dimension. Only data_size()
++    // contracted elements are visible to consumers of each derivative.
++    const bool last_dummy=basisinfo_[3]->dummy();
++    const size_t second=last_dummy?3:6, depend=last_dummy?6:9, dummy=last_dummy?9:3;
++    const size_t n=size_final_;
++    double peak=0.;
++    for (size_t axis=0;axis<3;++axis) {
++      const double* a=data_+axis*size_block_;
++      const double* b=data_+(second+axis)*size_block_;
++      double* y=data_+(depend+axis)*size_block_;
++      std::fill_n(data_+(dummy+axis)*size_block_,n,0.);
++      for (size_t j=0;j<n;++j) y[j]=(0.-a[j])-b[j];
++      if (xr_rys.audit) {
++        // Reuse the released contraction scratch for an independent BLAS sum.
++        std::fill_n(bkup_,n,0.);
++        ax_plus_y_n(-1.,a,n,bkup_);
++        ax_plus_y_n(-1.,b,n,bkup_);
++        for (size_t j=0;j<n;++j) {
++          const double diff=std::abs(y[j]-bkup_[j]);
++          if (!std::isfinite(diff) || diff!=0.) {
++            stack_->release(size_block_,stack_sav);
++            throw std::runtime_error("XR compact post-contraction audit failed");
++          }
++          peak=std::max(peak,diff);
++        }
++      }
++    }
++    xr_rys.trimmed.fetch_add(1,std::memory_order_relaxed);
++    xr_rys.padded.fetch_add(size_block_,std::memory_order_relaxed);
++    xr_rys.final_count.fetch_add(n,std::memory_order_relaxed);
++    XrRysStats::raise(xr_rys.compact_max,peak);
++    stack_->release(size_block_,stack_sav);
++    return;
++  }
++#endif
+   if (!basisinfo_[3]->dummy()) {
+     // use symmetry for shell3.
+     if (!basisinfo_[0]->dummy())

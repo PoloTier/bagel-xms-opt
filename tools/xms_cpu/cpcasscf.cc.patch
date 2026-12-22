@@ -1,0 +1,342 @@
+--- a/cpcasscf.cc
++++ b/cpcasscf.cc
+@@ -24,7 +24,9 @@
+
+ #include <algorithm>
+ #include <atomic>
+-#include <cstdlib>
++#include <cstdio>
++#include "cpu_mode.h"
++#include "xr_raw.h"
+ #include <cmath>
+ #include <chrono>
+ #include <cerrno>
+@@ -1316,6 +1318,90 @@ void solve_block_lsq(const int m, const int k, const int p,
+   dgemm_("N", "N", m, p, k, -1.0, H, ldH, Y.data(), k, 1.0, Q_res.data(), m);
+ }
+
++// The cache belongs to one native single-target solve. Its scope is limited
++// to the Krylov products so the first comparison and all true residuals use
++// the original PanelDF action.
++class ZRawCache {
++  xr_raw::Cache raw_;
++  unique_ptr<xms_memory::Workspace> charge_;
++  unique_ptr<double[]> ao_, weights_;
++  const xms_memory::PanelDF* owner_ = nullptr;
++  const double* full_ = nullptr;
++  size_t hits_ = 0;
++  double build_ = 0., apply_ = 0.;
++  [[noreturn]] static void unavailable(const char* why) {
++    throw runtime_error(string("XR_Z_RAW unavailable: ") + why);
++  }
++ public:
++  ~ZRawCache() {
++    if (owner_) std::fprintf(stderr,"XR_Z_RAW hits=%zu build_s=%.6f apply_s=%.6f audit=original\n",
++                             hits_,build_,apply_);
++  }
++  void apply(const xms_memory::PanelDF& panel, size_t n, size_t m, size_t q,
++             const double* x, const double* full, double* dst) {
++    using z_memory::product;
++    using z_memory::sum;
++    if (!owner_) {
++      if (!xms_memory::ledger()) unavailable("no_job_budget");
++      if (z_memory::current_limits().memory!=z_memory::unlimited) unavailable("explicit_z_memory_cap");
++      if (xms_memory::z_panel_mode()==xms_memory::PanelMode::half) unavailable("half");
++      const auto ab=product({8,q,n,n}), wb=product({8,q,m,m});
++      const auto request=sum({ab,wb,product({8,n,m})});
++      if (request>z_available(request)) unavailable("memory");
++      charge_.reset(new xms_memory::Workspace(sum({ab,wb})));
++      ao_.reset(new double[ab/8]);
++      weights_.reset(new double[wb/8]);
++      raw_.ao=ao_.get();
++      raw_.weights=weights_.get();
++      owner_=&panel;
++      full_=full;
++      std::fprintf(stderr,"XR_Z_RAW n=%zu m=%zu q=%zu ao_bytes=%llu weight_bytes=%llu\n",
++                   n,m,q,(unsigned long long)ab,(unsigned long long)wb);
++    }
++    if (owner_!=&panel || full_!=full) throw logic_error("XR_Z_RAW reference changed");
++    const bool verify = hits_ == 0;
++    unique_ptr<xms_memory::Workspace> test_charge;
++    unique_ptr<double[]> test;
++    if (verify) {
++      test_charge.reset(new xms_memory::Workspace(product({8,n,m})));
++      test.reset(new double[n*m]);
++      std::copy_n(dst,n*m,test.get());
++      test_charge->materialized();
++      if (!panel.try_add_z_response(1,m,x,full,test.get(),xms_memory::z_panel_mode()))
++        throw runtime_error("XR_Z_RAW direct comparison unavailable");
++    }
++    {
++      xr_raw::Scope scope(&raw_);
++      const auto start=znow();
++      if (!panel.try_add_z_response(1,m,x,full,dst,xms_memory::z_panel_mode()) || !raw_.ready)
++        throw runtime_error("XR_Z_RAW direct action unavailable");
++      apply_+=znow()-start;
++      if (!hits_) { charge_->materialized(); build_=apply_; }
++    }
++    ++hits_;
++    if (verify) {
++      double err=0., scale=0.;
++      for (size_t i=0; i<n*m; ++i) {
++        if (!std::isfinite(test[i]) || !std::isfinite(dst[i])) throw runtime_error("XR_Z_RAW nonfinite");
++        err=std::max(err,std::abs(test[i]-dst[i]));
++        scale=std::max(scale,std::abs(test[i]));
++      }
++      std::fprintf(stderr,"XR_Z_RAW first_max_abs=%.12g scale=%.12g\n",err,scale);
++      if (err>1.e-10*std::max(1.,scale))
++        throw runtime_error("XR_Z_RAW first action differs from direct PanelDF");
++    }
++  }
++};
++
++thread_local ZRawCache* active_z_trial = nullptr;
++struct ZTrialScope {
++  ZRawCache* previous = active_z_trial;
++  explicit ZTrialScope(ZRawCache* cache) { active_z_trial = cache; }
++  ~ZTrialScope() { active_z_trial = previous; }
++  ZTrialScope(const ZTrialScope&) = delete;
++  ZTrialScope& operator=(const ZTrialScope&) = delete;
++};
++
+ struct BlockFgmresResult {
+   vector<vector<double>> sol_flat;
+   vector<vector<double>> exact_img_flat;
+@@ -1347,6 +1433,10 @@ BlockFgmresResult solve_block_fgmres_flat(
+     CleanSol clean_sol) {
+   using Clock = chrono::steady_clock;
+   const size_t K = sources_flat.size();
++  const bool single_native = log_native_cycles && K == 1;
++  const bool xr_steps = single_native && zprof().enabled;
++  ZRawCache raw;
++  ZRawCache* const trial_cache = single_native && ::bagel::xms_cpu::accelerated() ? &raw : nullptr;
+   BlockFgmresResult out;
+   out.sol_flat = init_x_flat;
+   out.exact_img_flat.resize(K);
+@@ -1482,6 +1572,7 @@ BlockFgmresResult solve_block_fgmres_flat(
+     bool have_lsq = false;
+
+     while (v_start < v_end && nz < max_z_cols && local_block_steps < min_avail) {
++      const double xr_t0 = xr_steps ? znow() : 0.;
+       const size_t b_want = std::min<size_t>(v_end - v_start, max_z_cols - nz);
+       vector<const double*> z_ptrs;
+       z_ptrs.reserve(b_want);
+@@ -1496,9 +1587,15 @@ BlockFgmresResult solve_block_fgmres_flat(
+         }
+       }
+       const size_t b_kept = z_ptrs.size();
++      const auto xr_p = zprof();
++      const double xr_t1 = xr_steps ? znow() : 0.;
+       if (b_kept == 0) break;
+
+-      apply_batch(z_ptrs, w_blk_vecs);
++      {
++        ZTrialScope use_cache(trial_cache);
++        apply_batch(z_ptrs, w_blk_vecs);
++      }
++      const double xr_t2 = xr_steps ? znow() : 0.;
+       out.total_mv += b_kept;
+       ++local_block_steps;
+       for (size_t k : active) ++out.steps[k];
+@@ -1557,6 +1654,7 @@ BlockFgmresResult solve_block_fgmres_flat(
+       v_end = nv;
+       nz += b_kept;
+
++      const double xr_t3 = xr_steps ? znow() : 0.;
+       // Exact small least-squares solve min_Y ||G_small - H_small Y||_F
+       H_small.assign(nv * nz, 0.0);
+       for (size_t c = 0; c < nz; ++c)
+@@ -1590,6 +1688,23 @@ BlockFgmresResult solve_block_fgmres_flat(
+           max_unconv_ratio = std::max(max_unconv_ratio, inner_rms[l] / std::max(1.0e-30, tols[k]));
+         }
+       }
++      if (xr_steps) {
++        const auto& p = zprof();
++        const double t4 = znow();
++        // V * (G - H Y) is a Krylov estimate only. No extra Hessian call.
++        dgemv_("N", i_n, i_nv_now, 1.0, V_mat.data(), i_n, Q_res.data(), 1, 0.0, r_est.data(), 1);
++        double eo=0., ec=0.;
++        measure_flat(r_est.data(),eo,ec);
++        std::fprintf(stderr,
++          "XR_Z_STEP control=0 cycle=%d step=%d column=%zu nv=%zu pre_s=%.9g apply_s=%.9g "
++          "orth_s=%.9g lsq_s=%.9g tmp01_s=%.9g fullz_s=%.9g one_s=%.9g four_s=%.9g "
++          "amat_s=%.9g trial_s=%.9g finish_s=%.9g est_orb=%.15g est_ci=%.15g "
++          "solver_est=%.15g probe_s=%.9g\n",
++          out.cycles[0],out.steps[0],nz,nv,xr_t1-xr_t0,xr_t2-xr_t1,
++          xr_t3-xr_t2,t4-xr_t3,p.orb_tmp01-xr_p.orb_tmp01,p.orb_fullz-xr_p.orb_fullz,
++          p.orb_1e-xr_p.orb_1e,p.orb_4idx-xr_p.orb_4idx,p.amat_total-xr_p.amat_total,
++          p.trial_first-xr_p.trial_first,p.fin_reduce-xr_p.fin_reduce,eo,ec,inner_rms[0],znow()-t4);
++      }
+       if (r_new == 0 || n_conv == p0) break;
+       if (n_conv > 0 && n_conv < p0 && local_block_steps >= 4 && max_unconv_ratio > 50.0) break;
+     }
+@@ -1610,6 +1725,7 @@ BlockFgmresResult solve_block_fgmres_flat(
+     }
+
+     // Exact batched FP64 residual audit
++    const auto xr_audit_p = zprof();
+     const auto aud_t0 = Clock::now();
+     apply_batch(sol_ptrs_active, img_active_vecs);
+     const double aud_dt = chrono::duration<double>(Clock::now() - aud_t0).count();
+@@ -1624,6 +1740,13 @@ BlockFgmresResult solve_block_fgmres_flat(
+       for (size_t idx = 0; idx < n_dim; ++idx)
+         defects[k][idx] = out.exact_img_flat[k][idx] + sources_flat[k][idx];
+       cur_rms[k] = measure_flat(defects[k].data(), out.orb_rms[k], out.ci_rms[k]);
++      if (xr_steps)
++        std::fprintf(stderr,
++          "XR_Z_AUDIT control=0 cycle=%d step=%d apply_s=%.9g tmp01_s=%.9g fullz_s=%.9g "
++          "true_orb=%.15g true_ci=%.15g threshold=%.15g accepted=%d\n",
++          out.cycles[k],out.steps[k],aud_dt,zprof().orb_tmp01-xr_audit_p.orb_tmp01,
++          zprof().orb_fullz-xr_audit_p.orb_fullz,out.orb_rms[k],out.ci_rms[k],tols[k],
++          cur_rms[k]<tols[k] ? 1 : 0);
+       if (log_native_cycles && mpi__->rank() == 0) {
+         std::printf("Z_NATIVE_CYCLE target=%zu cycle=%d inner_steps=%d start_rms=%.16e inner_rms=%.16e true_orbital=%.16e true_ci=%.16e\n",
+                     k, out.cycles[k], local_block_steps, start_rms[l], inner_rms[l], out.orb_rms[k], out.ci_rms[k]);
+@@ -1723,19 +1846,9 @@ void add_z_excitation(const Determinants& det, const int i, const int j, const d
+   }
+ }
+
+-bool z_option(const char* name) {
++bool z_option(bool casopt::CasOptConfig::*member) {
+   const auto& cfg = casopt::active_config();
+-  if (!cfg.enabled) return false;
+-  const std::string k(name);
+-  if (k == "BAGEL_Z_PROFILE") return cfg.z_profile;
+-  if (k == "BAGEL_Z_CSF_ROW_PROFILE") return cfg.z_csf_row_profile;
+-  if (k == "BAGEL_Z_CSF_CHECK") return cfg.z_csf_check;
+-  if (k == "BAGEL_Z_REFINE") return cfg.z_refine;
+-  if (k == "BAGEL_Z_CSF_KRYLOV") return cfg.z_csf_krylov;
+-  if (k == "BAGEL_Z_RESPONSE_CACHE") return cfg.z_response_cache;
+-  if (k == "BAGEL_Z_KH_CACHE") return cfg.z_kh_cache;
+-  if (k == "BAGEL_Z_VERIFY_RESIDUAL") return cfg.z_verify_residual;
+-  return false;
++  return cfg.enabled && cfg.*member;
+ }
+
+ size_t csf_sigma_tile() {
+@@ -1781,7 +1894,7 @@ class ZCSFAction {
+   vector<double> ordered_, packed_, work_, image_;
+   bool fixed_singlet_ = true;
+   size_t row_tile_ = csf_sigma_tile();
+-  bool profile_sigma_ = z_option("BAGEL_Z_CSF_ROW_PROFILE");
++  bool profile_sigma_ = z_option(&casopt::CasOptConfig::z_csf_row_profile);
+   csf_sigma::ApplyTiming fixed_timing_, trial_timing_;
+ public:
+   bool check;
+@@ -1793,7 +1906,7 @@ public:
+   ZCSFAction(const char* path, const Dvec& ref, vector<double> weights)
+     : table_(csf_rdm4::load(path,ref.det()->norb(),ref.det()->nelea(),ref.det()->neleb(),ref.det()->size())),
+       op_(csf_sigma::cached_operator(table_)), n_(ref.det()->norb()), weights_(std::move(weights)), reference_(ref.ij()), pairs_(ref.ij()),
+-      check(z_option("BAGEL_Z_CSF_CHECK")) {
++      check(z_option(&casopt::CasOptConfig::z_csf_check)) {
+     if (ref.ij()!=weights_.size()) throw invalid_argument("Z CSF weights disagree with reference roots");
+     for (size_t i=0; i<ref.ij(); ++i) {
+       const double r=op_->project(ref.data(i)->data(),reference_[i]);
+@@ -4394,8 +4507,8 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
+   denom->second()->scale(1.0/(lambda*lambda));
+
+   using ZVector = PairFile<Matrix,Dvec>;
+-  const bool refine=z_option("BAGEL_Z_REFINE");
+-  const bool compact=z_option("BAGEL_Z_CSF_KRYLOV");
++  const bool refine=z_option(&casopt::CasOptConfig::z_refine);
++  const bool compact=z_option(&casopt::CasOptConfig::z_csf_krylov);
+   const double rhs_init_rms = source->first()->rms() + source->second()->rms() * lambda;
+   const bool zero_rhs = !refine && rhs_init_rms < 1.0e-30;
+
+@@ -4516,7 +4629,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
+   }
+   profile_timer.tick_print("Z-CASSCF setup: source and initial guess");
+
+-  const bool profile_kh = z_option("BAGEL_Z_PROFILE");
++  const bool profile_kh = z_option(&casopt::CasOptConfig::z_profile);
+   ZKHContext kh(profile_kh);
+   const string csf_path_str = casopt::active_config().enabled ? casopt::active_config().z_csf_table : string();
+   const char* csf_path = csf_path_str.empty() ? nullptr : csf_path_str.c_str();
+@@ -4534,7 +4647,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
+     profile_timer.tick_print("Z-CASSCF setup: CSF reference excitations");
+   }
+   shared_ptr<const ZResponseDensity> response;
+-  if (z_option("BAGEL_Z_RESPONSE_CACHE") && !kh.csf && nact && detex->size() <= size_t(numeric_limits<int>::max())) {
++  if (z_option(&casopt::CasOptConfig::z_response_cache) && !kh.csf && nact && detex->size() <= size_t(numeric_limits<int>::max())) {
+     {
+       lock_guard<mutex> lk(shared_ctx_->mu);
+       response = shared_ctx_->det_response_cache;
+@@ -4549,7 +4662,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
+     }
+   }
+
+-  const bool cache_kh = z_option("BAGEL_Z_KH_CACHE") && !kh.csf && nact && z_reference_plan::cache_fixed_ci;
++  const bool cache_kh = z_option(&casopt::CasOptConfig::z_kh_cache) && !kh.csf && nact && z_reference_plan::cache_fixed_ci;
+   const string& tr_cfg = casopt::active_config().z_trial_reuse;
+   if (casopt::active_config().enabled) {
+     kh.mode = (tr_cfg == "on") ? "1" : (tr_cfg == "off" ? "0" : "auto");
+@@ -4557,7 +4670,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
+     kh.mode = "0";
+   }
+   if (kh.mode != "0" && kh.mode != "1" && kh.mode != "auto")
+-    throw invalid_argument("BAGEL_Z_TRIAL_REUSE must be 0, 1 or auto");
++    throw invalid_argument("casscf_opt.z_trial_reuse must be off, on or auto");
+   if (kh.csf) kh.reason = "csf";
+   else if (kh.mode != "0") {
+     kh.budget = trial_workspace_budget();
+@@ -5018,7 +5131,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
+                 zthresh,orbital_rms,ci_rms,kh.iterations);
+
+   shared_ptr<const ZVector> exact_result_img;
+-  const bool need_verify = z_bounded() || (!refine && z_option("BAGEL_Z_VERIFY_RESIDUAL")) || used_recycle;
++  const bool need_verify = z_bounded() || (!refine && z_option(&casopt::CasOptConfig::z_verify_residual)) || used_recycle;
+   if (need_verify) {
+     const auto t0 = chrono::steady_clock::now();
+     // Evaluate b + A z in the common determinant coordinates through the exact native path (bypassing cache).
+@@ -5224,7 +5337,7 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets,
+     const auto& ids = buckets[i];
+     const auto& key = bucket_keys[i];
+     const bool det_auto_seq = !key.is_native && batch_mode == "auto" && detex && detex->size() > 4096;
+-    const bool det_legacy = !key.is_native && (det_auto_seq || z_option("BAGEL_Z_REFINE") ||
++    const bool det_legacy = !key.is_native && (det_auto_seq || z_option(&casopt::CasOptConfig::z_refine) ||
+         (casopt_cfg.enabled && (!casopt_cfg.z_csf_table.empty() || casopt_cfg.z_preconditioner == "thc")));
+     if ((!allow_single_bounded && ids.size() == 1) || det_legacy) {
+       for (const size_t k : ids)
+@@ -5847,10 +5960,10 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets,
+         pack_zsub_part(*src->second(), sources_flat[k].data() + orb_size);
+       }
+
+-      const bool profile_kh = z_option("BAGEL_Z_PROFILE");
++      const bool profile_kh = z_option(&casopt::CasOptConfig::z_profile);
+       ZKHContext kh(profile_kh);
+       shared_ptr<const ZResponseDensity> response;
+-      if (z_option("BAGEL_Z_RESPONSE_CACHE") && nact && detex->size() <= static_cast<size_t>(numeric_limits<int>::max())) {
++      if (z_option(&casopt::CasOptConfig::z_response_cache) && nact && detex->size() <= static_cast<size_t>(numeric_limits<int>::max())) {
+         {
+           lock_guard<mutex> lk(shared_ctx_->mu);
+           response = shared_ctx_->det_response_cache;
+@@ -5863,7 +5976,7 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets,
+           shared_ctx_->det_response_cache = response;
+         }
+       }
+-      const bool cache_kh = z_option("BAGEL_Z_KH_CACHE") && nact && z_reference_plan::cache_fixed_ci;
++      const bool cache_kh = z_option(&casopt::CasOptConfig::z_kh_cache) && nact && z_reference_plan::cache_fixed_ci;
+       const string& tr_cfg = casopt_cfg.z_trial_reuse;
+       kh.mode = casopt_cfg.enabled ? ((tr_cfg == "on") ? "1" : (tr_cfg == "off" ? "0" : "auto")) : "0";
+       if (kh.mode != "0") {
+@@ -6014,7 +6127,7 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets,
+
+       vector<shared_ptr<ZVector>> sols(K);
+       vector<shared_ptr<const ZVector>> exact_imgs(K);
+-      const bool need_verify = z_bounded() || z_option("BAGEL_Z_VERIFY_RESIDUAL") || check_mode;
++      const bool need_verify = z_bounded() || z_option(&casopt::CasOptConfig::z_verify_residual) || check_mode;
+       const bool allow_unconv_flag = !z_bounded() && casopt_cfg.z_allow_unconverged;
+
+       auto eval_exact_true_det = [&](const shared_ptr<const ZVector>& vec) {
+@@ -6257,7 +6370,10 @@ shared_ptr<Htilde> CPCASSCF::complete_orbital_sigma(const shared_ptr<const Matri
+                1.0, buf.data(), static_cast<int>(nbas));
+       }
+     } else if (const auto* panel_df = dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get())) {
+-      if (ocz0.ndim() != zc->nbasis ||
++      if (active_z_trial && ocz0.ndim() == zc->nbasis) {
++        active_z_trial->apply(*panel_df, zc->nbasis, zc->nocca, zc->naux, ocz0.data(),
++                              zc->fulld->block(0)->data(), buf.data());
++      } else if (ocz0.ndim() != zc->nbasis ||
+           !panel_df->try_add_z_response(1, zc->nocca, ocz0.data(), zc->fulld->block(0)->data(),
+                                         buf.data(), xms_memory::z_panel_mode())) {
+         // Bounded <= 2 GiB j-chunked PanelDF::half_batch(..., apply_j=true) contracted directly

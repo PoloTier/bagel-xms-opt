@@ -1,0 +1,127 @@
+--- a/gradeval_base.cc
++++ b/gradeval_base.cc
+@@ -23,11 +23,15 @@
+ //
+
+
++#include "cpu_mode.h"
+ #include <bagel_config.h>
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <cstdio>
++#include <cstdint>
++#include <memory>
+ #include <climits>
+ #include <iostream>
+ #include <numeric>
+@@ -462,6 +466,13 @@ vector<shared_ptr<GradFile>> bagel::contract_gradient_group(
+   }
+   const size_t coeff_pack_len = (use_super_tile && same_coeff) ? product({plan.ao_width, factors[0].nocc}) : 0;
+
++  const bool xr_profile = ::bagel::xms_cpu::accelerated();
++  auto xr_now=[&](){
++    return xr_profile ? chrono::duration<double>(chrono::steady_clock::now()-start).count() : 0.;
++  };
++  using XrGradTimes=std::array<double,8>;
++  vector<XrGradTimes> xr_times(xr_profile?size_t(nth):size_t(0));
++
+   ::bagel::thread_budget::ParallelExceptionSlot exc;
+ #ifdef _OPENMP
+   #pragma omp parallel num_threads(nth)
+@@ -485,6 +496,8 @@ vector<shared_ptr<GradFile>> bagel::contract_gradient_group(
+     struct CachedShellGrad { array<int, 3> atoms; int n_active; int n2; size_t dq; size_t slab_off; };
+     vector<CachedShellGrad> cached_shells;
+
++    XrGradTimes xr_ticks{};
++    const double xr_begin=xr_now();
+     // 1. 3-index 2-electron DF derivative integrals (exact GradTask3 math, evaluated ONCE across all K targets)
+     if (use_super_tile) {
+       const size_t n_aux_tiles = aux_tiles.size();
+@@ -526,24 +539,30 @@ vector<shared_ptr<GradFile>> bagel::contract_gradient_group(
+
+           if (!cache_grad_slab) {
+             double* rev_buf = db_buf + ntarget * tile_block;
+-            for (size_t k = 0; k < ntarget; ++k) {
+-              double* dst = db_buf + k * tile_block;
++            const double xr_d0=xr_now();
++            for (size_t k=0;k<ntarget;++k) {
++              double* dst=db_buf+k*tile_block;
+               factors[k].form(naux, nbas, size_t(at.q0), at.q_span,
+                               size_t(s1.offset), n1, size_t(s0.offset), n0,
+                               dst, rev_buf, cr_ptr, cs_ptr);
+             }
+-
++            xr_ticks[1]+=xr_now()-xr_d0;
+             for (size_t a = at.a0; a < at.a1; ++a) {
+               const ShellRef& s2 = aux_shells[a];
+               const shared_ptr<const Shell>& b3 = s2.spherical ? dummy_sph : dummy_cart;
+               const array<shared_ptr<const Shell>, 4> shell = {{b3, s2.sh, s1.sh, s0.sh}};
+
++              const double xr_make=xr_now();
+ #ifdef LIBINT_INTERFACE
+               GLibint gradbatch(shell);
+ #else
+               GradBatch gradbatch(shell, 0.0);
+ #endif
++              const double xr_rys=xr_now();
++              xr_ticks[2]+=xr_rys-xr_make;
+               gradbatch.compute();
++              const double xr_dot=xr_now();
++              xr_ticks[3]+=xr_dot-xr_rys;
+               ++evaluated;
+               if (audit_words) {
+                 const size_t id = pair_id * n_aux + a;
+@@ -578,6 +597,7 @@ vector<shared_ptr<GradFile>> bagel::contract_gradient_group(
+                   }
+                 }
+               }
++              xr_ticks[4]+=xr_now()-xr_dot;
+             }
+           } else {
+             // tile < ntarget: evaluate each GradBatch ONCE across the AuxTile into L2-resident grad_slab,
+@@ -736,6 +756,8 @@ vector<shared_ptr<GradFile>> bagel::contract_gradient_group(
+     }
+
+     evaluations[tid] = evaluated;
++    const double xr_metric=xr_now();
++    xr_ticks[5]=xr_metric-xr_begin;
+     // 2. 2-index 2-electron metric derivative integrals (exact GradTask2 math, evaluated ONCE across all K targets)
+     const size_t n_pairs2 = pairs2.size();
+ #ifdef _OPENMP
+@@ -785,6 +807,8 @@ vector<shared_ptr<GradFile>> bagel::contract_gradient_group(
+       });
+     }
+
++    const double xr_one=xr_now();
++    xr_ticks[6]=xr_one-xr_metric;
+     // 3. 1-electron derivative integrals (exact GradTask1 + GradTask1s math, evaluated ONCE across all K targets)
+ #ifdef _OPENMP
+     #pragma omp for schedule(dynamic, 16)
+@@ -844,6 +868,8 @@ vector<shared_ptr<GradFile>> bagel::contract_gradient_group(
+         }
+       });
+     }
++    xr_ticks[7]=xr_now()-xr_one;
++    if (xr_profile) xr_times[tid]=xr_ticks;
+   }
+   exc.rethrow_if_any();
+   const size_t evaluated = accumulate(evaluations.begin(), evaluations.end(), size_t(0));
+@@ -890,5 +916,16 @@ vector<shared_ptr<GradFile>> bagel::contract_gradient_group(
+          << ",\"planned_peak_bytes\":" << plan.peak_bytes << ",\"regenerated_bytes\":" << regenerated
+          << ",\"external_read_bytes\":0,\"external_write_bytes\":0,\"wall_seconds\":" << elapsed << "}" << endl;
+   }
++  if (xr_profile) {
++    XrGradTimes tot{};
++    for (const auto& t:xr_times) for (size_t i=0;i<tot.size();++i) tot[i]+=t[i];
++    const double xr_elapsed=chrono::duration<double>(chrono::steady_clock::now()-start).count();
++    std::fprintf(stderr,
++      "XR_GRAD_PROFILE active=0 profile=1 cap=0 charged=0 waves=1 max_q=0 tiles=%zu "
++      "ntarget=%zu workers=%d triples=%zu plan_s=0 wall_s=%.9g build_work=0 density_work=%.9g "
++      "make_work=%.9g rys_work=%.9g dot_work=%.9g three_work=%.9g metric_work=%.9g one_wait_work=%.9g\n",
++      aux_tiles.size(),ntarget,actual_workers,evaluated,xr_elapsed,
++      tot[1],tot[2],tot[3],tot[4],tot[5],tot[6],tot[7]);
++  }
+   return outs;
+ }

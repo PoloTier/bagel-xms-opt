@@ -1,0 +1,352 @@
+{
+  "bagel": [
+    {
+      "title": "molecule",
+      "basis": "aug-cc-pvdz",
+      "df_basis": "aug-cc-pvdz-jkfit",
+      "angstrom": true,
+      "geometry": [
+        {
+          "atom": "C",
+          "xyz": [
+            0.67,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            1.21,
+            -0.94,
+            0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            2.8025,
+            3.6935983471,
+            0.0
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            3.345,
+            4.6332359102,
+            0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            1.4385780964,
+            3.6756553998,
+            0.2922671577
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            0.9202499491,
+            4.6013373372,
+            0.5195860582
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            0.7410780964,
+            2.4675499615,
+            0.2922671577
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -0.3197500509,
+            2.4535943359,
+            0.5195860582
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            1.4075,
+            1.2773874706,
+            0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            2.7714219036,
+            1.2953304179,
+            -0.2922671577
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            3.2897500509,
+            0.3696484805,
+            -0.5195860582
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            3.4689219036,
+            2.5034358562,
+            -0.2922671577
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            4.5297500509,
+            2.5173914819,
+            -0.5195860582
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -0.67,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -1.21,
+            0.94,
+            0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -2.8025,
+            -3.6935983471,
+            0.0
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -3.345,
+            -4.6332359102,
+            0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -1.4267225593,
+            -3.6825001973,
+            -0.230517385
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -0.8991734388,
+            -4.6135058662,
+            -0.4098086844
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -0.7292225593,
+            -2.4743947591,
+            -0.230517385
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            0.3408265612,
+            -2.4657628648,
+            -0.4098086844
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -1.4075,
+            -1.2773874706,
+            -0.0
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -2.7832774407,
+            -1.2884856204,
+            0.230517385
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -3.3108265612,
+            -0.3574799516,
+            0.4098086844
+          ]
+        },
+        {
+          "atom": "C",
+          "xyz": [
+            -3.4807774407,
+            -2.4965910587,
+            0.230517385
+          ]
+        },
+        {
+          "atom": "H",
+          "xyz": [
+            -4.5508265612,
+            -2.5052229529,
+            0.4098086844
+          ]
+        }
+      ]
+    },
+    {
+      "title": "hf",
+      "charge": 0,
+      "thresh": 1e-11,
+      "maxiter": 100
+    },
+    {
+      "title": "active_guess",
+      "nelec": 10,
+      "nact": 10,
+      "threshold": 0.2,
+      "targets": [
+        {
+          "type": "pi",
+          "atoms": [
+            1,
+            14
+          ],
+          "plane": [
+            1,
+            14,
+            9
+          ]
+        },
+        {
+          "type": "pi",
+          "atoms": [
+            3,
+            5,
+            7,
+            9,
+            10,
+            12
+          ],
+          "plane": [
+            3,
+            5,
+            7
+          ]
+        },
+        {
+          "type": "pi",
+          "atoms": [
+            16,
+            18,
+            20,
+            22,
+            23,
+            25
+          ],
+          "plane": [
+            16,
+            18,
+            20
+          ]
+        }
+      ],
+      "diagnostics": "guess.json"
+    },
+    {
+      "title": "forces",
+      "method": [
+        {
+          "title": "caspt2",
+          "charge": 0,
+          "nspin": 0,
+          "nstate": 5,
+          "ci_basis": "csf",
+          "csf_table": "cas10-10.bgcsf",
+          "thresh": 1e-10,
+          "maxiter": 200,
+          "thresh_fci": 1e-10,
+          "maxiter_fci": 100,
+          "thresh_micro": 1e-10,
+          "thresh_microstep": 0.0001,
+          "maxiter_micro": 100,
+          "casscf_opt": {
+            "enabled": true,
+            "profile": true,
+            "z_batch": "on",
+            "z_target_tile": 1,
+            "z_verify_residual": true
+          },
+          "nclosed": 43,
+          "nact": 10,
+          "zthresh": 1e-09,
+          "smith": {
+            "method": "caspt2",
+            "ms": true,
+            "xms": true,
+            "sssr": true,
+            "frozen": true,
+            "shift": 0.2,
+            "shift_imag": true,
+            "maxtile": 24,
+            "maxiter": 2000,
+            "thresh": 1e-10
+          },
+          "smith_opt": {
+            "enabled": true,
+            "profile": true,
+            "aibj_stream": "on",
+            "state_parallel": "auto",
+            "projected_residual": true,
+            "rma_scratch": {
+              "pool": false
+            }
+          },
+          "grad_opt": {
+            "effective_density_storage": "streamed",
+            "response_group": 1,
+            "target_tile": 1
+          }
+        }
+      ],
+      "grads": [
+        {
+          "title": "force",
+          "target": 1,
+          "ciderivative": true,
+          "maxziter": 400
+        }
+      ],
+      "export": true
+    }
+  ],
+  "xms_memory": {
+    "memory_mib": 122880,
+    "ao_storage": "computed",
+    "q_cache": "memory",
+    "dry_run": false,
+    "ao_tile": 16
+  }
+}

@@ -1,0 +1,960 @@
+--- a/MSCASPT2.cc
++++ b/MSCASPT2.cc
+@@ -25,11 +25,21 @@
+ #include <bagel_config.h>
+ #ifdef COMPILE_SMITH
+
+-
++#include "cpu_mode.h"
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <stdexcept>
++#include <src/util/parallel/xms_memory_budget.h>
+ #include <src/smith/caspt2/MSCASPT2.h>
+ #include <src/smith/caspt2/aibj_stream.h>
++#include "xr_gram.h"
+ #include <src/smith/caspt2/fast_density_deci.h>
+-#include <src/smith/caspt2/orthogonal_residual.h>
++#include "cpu_pass3.h"
++
+ #include <src/smith/smith_opt_config.h>
+ #include <src/smith/caspt2/direct_rdm4.h>
+ #include <src/ci/fci/rdm4_vjp.h>
+@@ -1019,6 +1029,53 @@ void pass3_recover_aibj_simd(
+   }
+ }
+
++void xr_recover_with_f(
++    const size_t C, const size_t n1, const size_t n3,
++    const double* ec, const double* ev1, const double* ev3,
++    const double e0loc, const double shift2, const double bd_lam_scale,
++    const double* V01, const double* HT01, const double* HL01,
++    double* to_inout, double* tr, double* lo_inout, double* lr,
++    const double* f1,const double* f3,const double* mt1,const double* mt3,
++    const double* ml1,const double* ml3) {
++  // On entry: to_inout holds HT10^T and lo_inout holds HL10^T (already contiguous in (i0, j1, i2, j3)).
++  for (size_t j3 = 0; j3 < n3; ++j3) {
++    const double e3 = ev3[j3];
++    for (size_t i2 = 0; i2 < C; ++i2) {
++      const double e32 = e3 - ec[i2];
++      const size_t ib=i2+C*j3;
++      const double fj=0.25*f3[ib], tj=0.25*mt3[ib], lj=0.25*ml3[ib];
++      for (size_t j1 = 0; j1 < n1; ++j1) {
++        const double e321 = e32 + ev1[j1];
++        const size_t col = C * (j1 + n1 * (i2 + C * j3));
++        const double* vp = V01 + col;
++        const double* ht0p = HT01 + col;
++        const double* hl0p = HL01 + col;
++        double* top = to_inout + col;
++        double* trp = tr + col;
++        double* lop = lo_inout + col;
++        double* lrp = lr + col;
++#ifdef _OPENMP
++        #pragma omp simd
++#endif
++        for (size_t i0 = 0; i0 < C; ++i0) {
++          const double D = e321 - ec[i0];
++          const double inv_dd = 1.0 / (D * (D + e0loc) + shift2);
++          const size_t ia=i0+C*j1;
++          const double fi=f1[ia];
++          const double uT=(ht0p[i0]+top[i0])+(fi*tj+mt1[ia]*fj);
++          const double uL=(hl0p[i0]+lop[i0])+(fi*lj+ml1[ia]*fj);
++          const double tov = -(0.5 * vp[i0] + uT) * inv_dd;
++          const double lov = -(bd_lam_scale * tov + uL) * inv_dd;
++          top[i0] = tov;
++          trp[i0] = D * tov;
++          lop[i0] = lov;
++          lrp[i0] = D * lov;
++        }
++      }
++    }
++  }
++}
++
+ #if defined(__GNUC__) || defined(__clang__)
+ __attribute__((noinline))
+ #endif
+@@ -1283,6 +1340,7 @@ AibjPass3Result eval_aibj_pass3_target(
+     const bool need_deci) {
+   namespace fdd_impl = ::bagel::SMITH::MSCASPT2::fast_dd::impl;
+   AibjPass3Result res;
++  ::bagel::xr_gram::Pass xr_access(bcv,3);
+   const size_t C = static_cast<size_t>(closed.size());
+   const size_t A = static_cast<size_t>(active.size());
+   const size_t V = static_cast<size_t>(virt.size());
+@@ -1353,9 +1411,9 @@ AibjPass3Result eval_aibj_pass3_target(
+       for (double val : f1_vc) if (std::abs(val) > 1.0e-15) { has_f1_cv = true; break; }
+   }
+
+-  // 2. Per-state OrthogonalResidualContext + PreparedAibjState + RDM1/M_T/M_L
+-  std::vector<::bagel::SMITH::CASPT2::OrthogonalResidualContext> ctxs(nst);
+-  std::vector<::bagel::SMITH::CASPT2::OrthogonalResidualContext::PreparedAibjState> prep_T(nst), prep_L(nst);
++  // 2. Per-state XrP3ResidualContext + PreparedAibjState + RDM1/M_T/M_L
++  std::vector<::bagel::SMITH::CASPT2::XrP3ResidualContext> ctxs(nst);
++  std::vector<::bagel::SMITH::CASPT2::XrP3ResidualContext::PreparedAibjState> prep_T(nst), prep_L(nst);
+   std::vector<double> w_state(nst, 0.0);
+   std::vector<double> r0_st(nst, 0.0);
+   std::vector<std::vector<double>> G65_st(nst), G16T_st(nst), M_T_st(nst), M_L_st(nst);
+@@ -1384,7 +1442,7 @@ AibjPass3Result eval_aibj_pass3_target(
+
+     if (!ctxs[s].init(si, f1, *r1t, *r2t, *r3t, *denom, *dv_all,
+                       closed, active, virt, e0loc_diag, shift2))
+-      throw std::runtime_error("eval_aibj_pass3_target: OrthogonalResidualContext::init failed");
++      throw std::runtime_error("eval_aibj_pass3_target: XrP3ResidualContext::init failed");
+
+     ctxs[s].prepare_aibj_state(t_orth->data(si).get(), prep_T[s]);
+     ctxs[s].prepare_aibj_state(l_orth->data(si).get(), prep_L[s]);
+@@ -1535,11 +1593,128 @@ AibjPass3Result eval_aibj_pass3_target(
+   }
+   const size_t s_chunk = std::max<size_t>(1, std::min<size_t>(nst, dv_cap / std::max<size_t>(1, dv_slab_one_state)));
+   const size_t max_g_by_mem = std::max<size_t>(1, dv_cap / std::max<size_t>(1, s_chunk * dv_slab_one_state));
+-  const size_t vb1_group = std::max<size_t>(1, std::min<size_t>({nvb, max_g_by_mem, size_t(4)}));
+-  const int nth = std::max<int>(1, std::min<int>({nth_tot, cap_th, static_cast<int>(vb1_group * nvb)}));
+-
+-  // Thread-local accumulators persisted across vb1 groups
++  size_t vb1_group = std::max<size_t>(1, std::min<size_t>({nvb, max_g_by_mem, size_t(4)}));
++  int nth = std::max<int>(1, std::min<int>({nth_tot, cap_th, static_cast<int>(vb1_group * nvb)}));
++
++  const bool xr_trace = ::bagel::xms_cpu::accelerated();
++  const size_t xr_group_before=vb1_group;
++  size_t xr_workers_before=nth,xr_before_waves=0,xr_after_waves=0;
++  size_t xr_bytes_before=0,xr_bytes_after=0;
++  double xr_setup_s=0.,xr_action_s=0.;
++  bool xr_big_y=false,xr_aug=false;
++  size_t xr_stride=0;
++  double xr_y_wall=0.,xr_dvv_wall=0.;
++  using XrClock=std::chrono::steady_clock;
++  bool xr_p3=false;
++  size_t xr_bytes=0,xr_slot=0,xr_dx=0,xr_xvcv=0,xr_to=0,xr_aux=0;
++  std::unique_ptr<::bagel::xms_memory::Workspace> xr_charge;
++  // Reuse only in the release LP64 range. Evaluate capacity before converting
++  // any products to size_t. The normal release path governs other shapes.
++  if (xr_trace && max_vb_sz && nvb && static_cast<long double>(C)*max_vb_sz*
++      std::max(C,max_vb_sz)<=2147483647.L && q<=2147483647u && V<=2147483647u) {
++    size_t rx=0;
++    for (const auto& ctx:ctxs)
++      rx=std::max(rx,ctx.rdim(::bagel::SMITH::CASPT2::DenominatorView::SEC_ARBI));
++    using ld=long double;
++    const ld p=ld(C)*max_vb_sz, tile=p*p;
++
++    // B_cv must have one contiguous CV axis, with all virtual slices in order.
++    bool want_y=need_den2 && ld(C)*V<=2147483647.L &&
++        bcv.valid() && bcv.nclosed()==C && bcv.nvirt()==V && bcv.nvirt_blocks()==nvb;
++    size_t off=0;
++    for (size_t vb=0;want_y && vb<nvb;++vb) {
++      want_y=bcv.virt_sizes()[vb]==static_cast<size_t>(vblocks[vb].size()) &&
++             vblocks[vb].offset()-v_off==off && bcv.vblock_offset(vb)==q*C*off;
++      off+=vblocks[vb].size();
++    }
++    const ld row_elems=ld(C)*p*V;
++    const ld ycost=row_elems*vb1_group*sizeof(double);
++    want_y=want_y && off==V && ycost<th_cap;
++    const ld extra=2.L*s_chunk*vb1_group*C*p*A*sizeof(double);
++    const ld ext=ld(V)+A;
++    const bool want_aug=A>0 && ext<=2147483647.L &&
++        ld(s_chunk)*dv_slab_one_state*vb1_group+extra+ext*ext*sizeof(double)<=dv_cap;
++    const size_t yreserve=want_y?static_cast<size_t>(ycost):0;
++    const ld f=need_den2&&!want_y?ld(q)*p:0.L;
++    const ld dx=ld(rx)*p*max_vb_sz, ax=ld(A)*p*max_vb_sz;
++    // V01, HT01/Tsp, HT10/HL10/lr, HL01, lo, W01, to/F_tmp.
++    const ld live=(need_den2&&!want_y?6:5)*tile+std::max(tile,f)+2*(dx+ax);
++    // TLS reductions, rank-small scratch, vector headers and alignment.
++    const ld fixed=4.L*C*C+2.L*C*V+nmo+3*p+ld(nst)*
++        (6+2.L*A*(ld(C)+V)+(has_f1_cv?2.L*C*V:0.L));
++    const ld bytes=(live+fixed)*sizeof(double)+65536.L+ld(nst)*1024;
++    // Dvv slabs and cvcx/M groups are independent of thread count.
++    const ld group=ld(s_chunk)*dv_slab_one_state*vb1_group+
++        2.L*vb1_group*nst*(p+ld(C)*p*A)*sizeof(double);
++    if (bytes<=th_cap && ld(s_chunk)*dv_slab_one_state*vb1_group<=dv_cap) {
++      xr_bytes=static_cast<size_t>(bytes);
++      const size_t limit=std::min<size_t>((th_cap-yreserve)/xr_bytes,size_t(nth_tot));
++      size_t want=std::min<size_t>(limit,std::max<size_t>(size_t(nth),nvb));
++      ld total=bytes*want+group+yreserve+(want_aug?extra+ext*ext*sizeof(double):0.L);
++      if (want && want<=limit && total<=ld(std::numeric_limits<size_t>::max())) {
++
++        size_t xr_take=vb1_group;
++        xr_workers_before=want;
++        xr_bytes_before=static_cast<size_t>(total);
++        if (want_y && s_chunk==nst &&
++            nvb && nvb<=2147483647u && vb1_group && vb1_group<=4) {
++          auto waves=[&](size_t g,size_t workers) {
++            auto rounds=[&](size_t n){return (n+workers-1)/workers;};
++            return (nvb/g)*rounds(nvb*g)+rounds(nvb*(nvb%g));
++          };
++          xr_before_waves=xr_after_waves=waves(vb1_group,want);
++          const ld per_row=ld(s_chunk)*dv_slab_one_state+
++                        2.L*nst*(p+ld(C)*p*A)*sizeof(double)+
++                        (want_aug?2.L*s_chunk*C*p*A*sizeof(double):0.L);
++          const ld fixed_ext=want_aug?ext*ext*sizeof(double):0.L;
++          const ld per_y=row_elems*sizeof(double);
++          for (size_t g=vb1_group-1; g>0; --g) {
++            const ld y=per_y*g;
++            const ld non_tls=(per_row+per_y)*g+fixed_ext;
++            if (y>=th_cap || non_tls>=xr_bytes_before) continue;
++            const size_t t=std::min<size_t>({size_t(nth_tot),nvb*g,
++                static_cast<size_t>((ld(th_cap)-y)/bytes),
++                static_cast<size_t>((ld(xr_bytes_before)-non_tls)/bytes)});
++            if (!t || bytes*t+y>th_cap || non_tls+bytes*t>xr_bytes_before) continue;
++            const size_t cost=waves(g,t);
++            if (cost<xr_after_waves) {
++              xr_take=g;
++              want=t;
++              total=non_tls+bytes*t;
++              xr_after_waves=cost;
++            }
++          }
++        }
++        try {
++          xr_charge.reset(new ::bagel::xms_memory::Workspace(static_cast<size_t>(total)));
++          vb1_group=xr_take;
++          xr_bytes_after=static_cast<size_t>(total);
++          nth=static_cast<int>(want);
++          xr_p3=true;
++          xr_big_y=want_y;
++          xr_aug=want_aug;
++          if (want_y) xr_stride=static_cast<size_t>(row_elems);
++          xr_slot=static_cast<size_t>(tile);
++          xr_to=static_cast<size_t>(std::max(tile,f));
++          xr_dx=static_cast<size_t>(dx);
++          xr_xvcv=static_cast<size_t>(ax);
++          xr_aux=static_cast<size_t>(p);
++        } catch (const ::bagel::xms_memory::Refused&) {}
++      }
++    }
++  }
++  if (xr_trace)
++    std::fprintf(stderr,"XR_P3_SCHEDULE request=2 active=%d workers=%d group=%zu chunk=%zu vb=%zu tls_bytes=%zu cap=%zu\n",
++                 xr_p3 ? 2 : 0,nth,vb1_group,s_chunk,nvb,xr_bytes,th_cap);
++
++  // Compute reverse H in one-virtual strips, reusing consumed forward rows.
++  const size_t xr_strip = xr_p3 && nvb > 1 ? 1 : 0;
++  const size_t xr_n=V+(xr_aug?A:0);
++  std::unique_ptr<double[]> xr_W(xr_big_y ? new double[xr_stride*vb1_group] : nullptr);
++  std::vector<double> xr_ext(xr_aug ? xr_n*xr_n : 0,0.);
+   struct ThreadAccum {
++    double xr_y_core=0.,xr_h_core=0.,xr_spin_core=0.,xr_contract_core=0.;
++    size_t xr_nonf=0,xr_strip_hits=0;
+     std::vector<double> tl_norm, ds_diag, D_cc, D_cv, D_vc;
+     std::vector<double> s208, d0_d3_T, d0_d3_L, d0_d2, d0_dq_fock;
+     std::vector<std::vector<double>> I79, I190, I246, I222, F_T, F_L;
+@@ -1565,6 +1740,23 @@ AibjPass3Result eval_aibj_pass3_target(
+     ta.I190.assign(nst, std::vector<double>(A * V, 0.0));
+     ta.I246.assign(nst, std::vector<double>(C * A, 0.0));
+     ta.I222.assign(nst, std::vector<double>(A * C, 0.0));
++
++    if (xr_p3) {
++      // Tail blocks may arrive before the largest block. Reserve once so
++      // growth of a vector can never double our planned high-water mark.
++      for (auto* p:{&ta.V01,&ta.HT01,&ta.HT10,&ta.HL01,&ta.lo}) p->reserve(xr_slot);
++      if (need_den2 && !xr_big_y) ta.W01_sum.reserve(xr_slot);
++      ta.to.reserve(xr_to);
++      ta.dxarbi01.reserve(xr_dx);
++      ta.dxarbi10.reserve(xr_dx);
++      ta.T_xvcv.reserve(xr_xvcv);
++      ta.L_xvcv.reserve(xr_xvcv);
++      if (A) ta.vc_tmp.reserve(xr_aux);
++      if (has_f1_cv) {
++        ta.f1_cv_col.reserve(xr_aux);
++        ta.f1_vc_col.reserve(xr_aux);
++      }
++    }
+     ta.tr_T.resize(C * C);
+     ta.lr_T.resize(C * C);
+     ta.lo_T.resize(C * C);
+@@ -1580,6 +1772,30 @@ AibjPass3Result eval_aibj_pass3_target(
+   std::vector<std::vector<std::vector<double>>> M_L_grp(vb1_group, std::vector<std::vector<double>>(nst));
+   std::vector<std::vector<std::vector<double>>> T_vb1_slab(vb1_group, std::vector<std::vector<double>>(s_chunk));
+   std::vector<std::vector<std::vector<double>>> Lsp_vb1_slab(vb1_group, std::vector<std::vector<double>>(s_chunk));
++
++  // No reader observes uninitialized entries. Every v column is written by
++  // precisely one (g,vb3) task, and every tail column by one (g,state,x).
++  // The OpenMP join plus rethrow_if_any precede the first whole-row reader.
++  std::unique_ptr<double[]> xr_rows;
++  size_t xr_row_stride=0,xr_raw_bytes=0;
++  const auto xr_alloc_start=xr_trace?XrClock::now():XrClock::time_point{};
++  if (xr_p3 && xr_big_y && nst && s_chunk==nst &&
++      vb1_group && C && max_vb_sz && xr_n) {
++    const size_t limit=dv_cap/sizeof(double);
++    if (C<=limit/C/max_vb_sz/xr_n/vb1_group/s_chunk/2) {
++      xr_row_stride=C*C*max_vb_sz*xr_n;
++      const size_t slots=2*xr_row_stride*vb1_group*s_chunk;
++      try { xr_rows.reset(new double[slots]); }
++      catch (const std::bad_alloc&) {}
++      if (xr_rows) xr_raw_bytes=slots*sizeof(double);
++    }
++  }
++  auto xr_row=[&](bool l,size_t g,size_t ds)->double* {
++    return xr_rows ? xr_rows.get()+(2*(g*s_chunk+ds)+size_t(l))*xr_row_stride :
++           (l?Lsp_vb1_slab[g][ds].data():T_vb1_slab[g][ds].data());
++  };
++  if (xr_trace)
++    xr_setup_s+=std::chrono::duration<double>(XrClock::now()-xr_alloc_start).count();
+   std::unique_ptr<std::mutex[]> vb1_locks(need_den2 ? new std::mutex[vb1_group] : nullptr);
+
+   for (size_t vb1_base = 0; vb1_base < nvb; vb1_base += vb1_group) {
+@@ -1646,14 +1862,18 @@ AibjPass3Result eval_aibj_pass3_target(
+
+     for (size_t s0 = 0; s0 < nst; s0 += s_chunk) {
+       const size_t sc = std::min<size_t>(s_chunk, nst - s0);
++      const auto xr_setup_start=xr_trace?XrClock::now():XrClock::time_point{};
+       for (size_t g = 0; g < G; ++g) {
+         const size_t K_vb1 = C * vblocks[vb1_base + g].size() * C;
+         for (size_t ds = 0; ds < sc; ++ds) {
+-          T_vb1_slab[g][ds].resize(K_vb1 * V);
+-          Lsp_vb1_slab[g][ds].resize(K_vb1 * V);
++          if (xr_rows) continue;
++          T_vb1_slab[g][ds].resize(K_vb1 * xr_n);
++          Lsp_vb1_slab[g][ds].resize(K_vb1 * xr_n);
+         }
+       }
+
++      const auto xr_action_start=xr_trace?XrClock::now():XrClock::time_point{};
++      if (xr_trace) xr_setup_s+=std::chrono::duration<double>(xr_action_start-xr_setup_start).count();
+       const size_t ntasks = G * nvb;
+       const bool run_omp = (nth > 1 && ntasks >= 2);
+       ::bagel::thread_budget::ParallelExceptionSlot exc;
+@@ -1668,6 +1888,31 @@ AibjPass3Result eval_aibj_pass3_target(
+         const int tid = 0;
+ #endif
+         auto& ta = tls[static_cast<size_t>(tid)];
++        // P exchanges the two closed indices. (2I-P) is self-adjoint.
++        // Move the spin map from T to L_cvcx for the I190 block. Each
++        // task owns one tail column, disjoint from the virtual columns.
++        if (xr_aug) {
++#ifdef _OPENMP
++          #pragma omp for schedule(static) nowait
++#endif
++          for (size_t job=0;job<G*sc*A;++job) {
++            const size_t x=job%A, ds=job/A%sc, g=job/A/sc, s=s0+ds;
++            const size_t n1=vblocks[vb1_base+g].size(),k=C*n1*C;
++            const double* tp=T_cvcx_grp[g][s].data()+k*x;
++            const double* lp=L_cvcx_grp[g][s].data()+k*x;
++            double* tt=xr_row(false,g,ds)+k*(V+x);
++            double* lt=xr_row(true,g,ds)+k*(V+x);
++            for (size_t j=0;j<C;++j)
++              for (size_t a=0;a<n1;++a) {
++                const size_t dst=C*(a+n1*j),sw=j+C*a;
++                for (size_t i=0;i<C;++i) {
++                  tt[dst+i]=0.25*tp[dst+i];
++                  lt[dst+i]=0.25*(2.*lp[dst+i]-lp[sw+C*n1*i]);
++                }
++              }
++          }
++        }
++
+ #ifdef _OPENMP
+         #pragma omp for schedule(dynamic, 1)
+ #endif
+@@ -1690,13 +1935,23 @@ AibjPass3Result eval_aibj_pass3_target(
+             // Direct packed vblock_ptr(vb) -> ONE wide BLAS-3 DGEMM builds V01(C*n1, C*n3)!
+             const double* B1_ptr = bcv.vblock_ptr(vb1);
+             const double* B3_ptr = bcv.vblock_ptr(vb3);
+-            ta.V01.resize(sz);
+-            dgemm_("T", "N", static_cast<int>(C * n1), static_cast<int>(C * n3), static_cast<int>(q),
+-                   1.0, B1_ptr, static_cast<int>(q),
+-                   B3_ptr, static_cast<int>(q),
+-                   0.0, ta.V01.data(), static_cast<int>(C * n1));
+-
+-            if (need_den2) ta.W01_sum.assign(sz, 0.0);
++            const double* xr_direct=xr_access.get(vb1,vb3,[&]() -> const double* {
++              ta.V01.resize(sz);
++              dgemm_("T", "N", static_cast<int>(C * n1), static_cast<int>(C * n3), static_cast<int>(q),
++                     1.0, B1_ptr, static_cast<int>(q),
++                     B3_ptr, static_cast<int>(q),
++                     0.0, ta.V01.data(), static_cast<int>(C * n1));
++              return ta.V01.data();
++            },&ta.V01);
++
++            double* xr_dest=nullptr;
++            if (xr_big_y) {
++              xr_dest=xr_W.get()+g*xr_stride+K_vb1*o3;
++              std::fill_n(xr_dest,sz,0.);
++            } else if (need_den2) {
++              ta.W01_sum.assign(sz,0.);
++              xr_dest=ta.W01_sum.data();
++            }
+             if (has_f1_cv) {
+               ta.f1_cv_col.resize(C * n3);
+               ta.f1_vc_col.resize(C * n3);
+@@ -1708,6 +1963,170 @@ AibjPass3Result eval_aibj_pass3_target(
+               }
+             }
+
++            if (xr_p3) {
++            if (ta.to.empty()) ta.to.resize(xr_to);
++            ta.lo.resize(sz);
++            ta.HT10.resize(sz);  // also on diagonal tiles, for lr
++            if (A > 0) ta.vc_tmp.resize(C * n3);
++
++            for (size_t ds = 0; ds < sc; ++ds) {
++              const size_t s = s0 + ds;
++              const auto& ctx = ctxs[s];
++              const double* ec = ctx.eig_c();
++              const double* ev1 = ctx.eig_v() + o1;
++              const double* ev3 = ctx.eig_v() + o3;
++              const double e0loc = ctx.e0loc();
++              const double ws = w_state[s];
++              const double bd_lam_scale = -2.0 * shift2 * ws;
++              const double e0_s = e0all[s];
++
++              double* const tr_tile=xr_row(false,g,ds)+K_vb1*o3;
++              double* const lsp_tile=xr_row(true,g,ds)+K_vb1*o3;
++              // H10 dies after each transpose. Reuse it for the next
++              // orientation, then for lr. HT01 dies before spin builds Tsp.
++              double tl_loc = 0.0, s208_loc = 0.0;
++              double d3T_loc = 0.0, d3L_loc = 0.0, d2_loc = 0.0, dqf_loc = 0.0;
++              auto xr_start=xr_trace?XrClock::now():XrClock::time_point{};
++              const double* fc=ctx.xr_p3_f();
++              if (fc && prep_T[s].m_airs.size()==C*V && prep_L[s].m_airs.size()==C*V) {
++                ++ta.xr_nonf;
++                if (xr_strip && vb1!=vb3 && 2*xr_strip<=n3 &&
++                    ctx.rdim(::bagel::SMITH::CASPT2::DenominatorView::SEC_AIRJ)<=n1 &&
++                    ctx.xr_reverse_ready(prep_T[s],vb1,vb3) && ctx.xr_reverse_ready(prep_L[s],vb1,vb3)) {
++                  ++ta.xr_strip_hits;
++                  ctx.xr_strip_apply(prep_T[s],prep_L[s],vb1,vb3,xr_strip,bd_lam_scale,
++                                     xr_direct,ta.to.data(),tr_tile,ta.lo.data(),ta.HT10.data(),
++                                     ta.dxarbi01,ta.dxarbi10,ta.HT01,ta.HL01);
++                } else {
++                  ctx.xr_eval_nonf(prep_T[s],vb1,vb3,ta.dxarbi01,ta.dxarbi10,ta.HT01,ta.HT10);
++                  blas::transpose((vb1!=vb3)?ta.HT10.data():ta.HT01.data(),
++                                  static_cast<int>(C*n3),static_cast<int>(C*n1),ta.to.data());
++                  ctx.xr_eval_nonf(prep_L[s],vb1,vb3,ta.dxarbi01,ta.dxarbi10,ta.HL01,ta.HT10);
++                  blas::transpose((vb1!=vb3)?ta.HT10.data():ta.HL01.data(),
++                                  static_cast<int>(C*n3),static_cast<int>(C*n1),ta.lo.data());
++                  xr_recover_with_f(
++                      C, n1, n3, ec, ev1, ev3, e0loc, shift2, bd_lam_scale,
++                      xr_direct, ta.HT01.data(), ta.HL01.data(),
++                      ta.to.data(), tr_tile, ta.lo.data(), ta.HT10.data(),
++                      fc+C*o1,fc+C*o3,
++                      prep_T[s].m_airs.data()+C*o1,prep_T[s].m_airs.data()+C*o3,
++                      prep_L[s].m_airs.data()+C*o1,prep_L[s].m_airs.data()+C*o3);
++                }
++              } else {
++                ctx.eval_H_vpair(prep_T[s],vb1,vb3,ta.dxarbi01,ta.dxarbi10,ta.HT01,ta.HT10);
++                blas::transpose((vb1!=vb3)?ta.HT10.data():ta.HT01.data(),
++                                static_cast<int>(C*n3),static_cast<int>(C*n1),ta.to.data());
++                ctx.eval_H_vpair(prep_L[s],vb1,vb3,ta.dxarbi01,ta.dxarbi10,ta.HL01,ta.HT10);
++                blas::transpose((vb1!=vb3)?ta.HT10.data():ta.HL01.data(),
++                                static_cast<int>(C*n3),static_cast<int>(C*n1),ta.lo.data());
++                pass3_recover_aibj_simd(
++                    C, n1, n3, ec, ev1, ev3, e0loc, shift2, bd_lam_scale,
++                    xr_direct, ta.HT01.data(), ta.HL01.data(),
++                    ta.to.data(), tr_tile, ta.lo.data(), ta.HT10.data());
++              }
++              if (xr_trace) {
++                const auto now=XrClock::now();
++                ta.xr_h_core+=std::chrono::duration<double>(now-xr_start).count();
++                xr_start=now;
++              }
++              pass3_accum_spin_and_scalars_simd(
++                  C, A, n1, o1, n3, o3, ec, ev3, ws, shift2, e0_s, need_den2, need_deci,
++                  xr_direct, ta.to.data(), tr_tile, ta.lo.data(), ta.HT10.data(),
++                  ta.tr_T.data(), ta.lr_T.data(), ta.lo_T.data(),
++                  ta.HT01.data(), lsp_tile,
++                  xr_dest, ta.ds_diag.data(),
++                  tl_loc, s208_loc, d3T_loc, d3L_loc, d2_loc, dqf_loc);
++              if (xr_trace) {
++                const auto now=XrClock::now();
++                ta.xr_spin_core+=std::chrono::duration<double>(now-xr_start).count();
++                xr_start=now;
++              }
++              ta.tl_norm[s] += tl_loc;
++              ta.s208[s] += s208_loc;
++              if (need_deci && A > 0) {
++                ta.d0_d3_T[s] += d3T_loc;
++                ta.d0_d3_L[s] += d3L_loc;
++                ta.d0_d2[s] += d2_loc;
++                ta.d0_dq_fock[s] += dqf_loc;
++              }
++
++              // D_cc directly via particle-exchange symmetry (i0 is already fastest -> ZERO reorder/copy!):
++              //   D_cc(i, j) += -8 * sum_{j1, i2, j3} Lsp(i, j1, i2, j3) * T(j, j1, i2, j3)
++              dgemm_("N", "T", static_cast<int>(C), static_cast<int>(C), static_cast<int>(K_rest),
++                     -8.0, lsp_tile, static_cast<int>(C),
++                     tr_tile, static_cast<int>(C),
++                     1.0, ta.D_cc.data(), static_cast<int>(C));
++
++              if (A > 0) {
++                const size_t cn1 = C * n1;
++                const size_t cn3 = C * n3;
++                // D_cv & D_vc via single BLAS-2 DGEMV calls (replaces C*n3 scalar ddot_ calls!)
++                dgemv_("T", static_cast<int>(cn1), static_cast<int>(cn3),
++                       2.0, lsp_tile, static_cast<int>(cn1),
++                       M_T_grp[g][s].data(), 1, 1.0, ta.D_cv.data() + C * o3, 1);
++                dgemv_("T", static_cast<int>(cn1), static_cast<int>(cn3),
++                       2.0, ta.HT01.data(), static_cast<int>(cn1),
++                       M_L_grp[g][s].data(), 1, 0.0, ta.vc_tmp.data(), 1);
++                for (size_t j3 = 0; j3 < n3; ++j3)
++                  for (size_t i2 = 0; i2 < C; ++i2)
++                    ta.D_vc[(o3 + j3) + V * i2] += ta.vc_tmp[i2 + C * j3];
++
++                if (!xr_aug) {
++                // I79(V, A) & I190_193(A, V) via pre-packed T_cvcx_grp & L_cvcx_grp
++                dgemm_("T", "N", static_cast<int>(n3), static_cast<int>(A), static_cast<int>(K_vb1),
++                       2.0, lsp_tile, static_cast<int>(K_vb1),
++                       T_cvcx_grp[g][s].data(), static_cast<int>(K_vb1),
++                       1.0, ta.I79[s].data() + o3, static_cast<int>(V));
++                dgemm_("T", "N", static_cast<int>(A), static_cast<int>(n3), static_cast<int>(K_vb1),
++                       2.0, L_cvcx_grp[g][s].data(), static_cast<int>(K_vb1),
++                       ta.HT01.data(), static_cast<int>(K_vb1),
++                       1.0, ta.I190[s].data() + A * o3, static_cast<int>(A));
++
++                }
++                // I246(C, A) & I222(A, C) directly via particle-exchange symmetry (ZERO T_2b/Lsp_2b reorder!):
++                ta.T_xvcv.assign(A * K_rest, 0.0);
++                ta.L_xvcv.assign(A * K_rest, 0.0);
++                pass3_unpack_xvcv_contiguous(
++                    ablocks, cblocks, ba2, ba4, A, C, n1, n3, a_off, c_off,
++                    tv_st[s], lv_st[s], ta.T_xvcv.data(), ta.L_xvcv.data());
++                dgemm_("N", "T", static_cast<int>(C), static_cast<int>(A), static_cast<int>(K_rest),
++                       -2.0, lsp_tile, static_cast<int>(C),
++                       ta.T_xvcv.data(), static_cast<int>(A),
++                       1.0, ta.I246[s].data(), static_cast<int>(C));
++                dgemm_("N", "T", static_cast<int>(A), static_cast<int>(C), static_cast<int>(K_rest),
++                       -2.0, ta.L_xvcv.data(), static_cast<int>(A),
++                       ta.HT01.data(), static_cast<int>(C),
++                       1.0, ta.I222[s].data(), static_cast<int>(A));
++              }
++
++              // Optional f1(c, v) contraction for deciq I472/I526/I577..I589
++              if (has_f1_cv) {
++                dgemv_("N", static_cast<int>(C * n1), static_cast<int>(C * n3),
++                       1.0, ta.HT01.data(), static_cast<int>(C * n1),
++                       ta.f1_vc_col.data(), 1, 1.0, ta.F_T[s].data() + C * o1, 1);
++                dgemv_("N", static_cast<int>(C * n1), static_cast<int>(C * n3),
++                       1.0, lsp_tile, static_cast<int>(C * n1),
++                       ta.f1_cv_col.data(), 1, 1.0, ta.F_L[s].data() + C * o1, 1);
++              }
++              if (xr_trace)
++                ta.xr_contract_core+=std::chrono::duration<double>(XrClock::now()-xr_start).count();
++            }
++
++            // Fused-Y: F_tmp(Q, C*n1) = B_vb3(Q, C*n3) * W01_sum(C*n1, C*n3)^T -> directly into packed fullks_aibj!
++            if (need_den2 && !xr_big_y) {
++              const auto yt=xr_trace?XrClock::now():XrClock::time_point{};
++              const size_t f_elems = q * C * n1;
++              // All states are done. The to buffer now holds the Y increment.
++              dgemm_("N", "T", static_cast<int>(q), static_cast<int>(C * n1), static_cast<int>(C * n3),
++                     1.0, B3_ptr, static_cast<int>(q),
++                     ta.W01_sum.data(), static_cast<int>(C * n1),
++                     0.0, ta.to.data(), static_cast<int>(q));
++              std::lock_guard<std::mutex> lk(vb1_locks[g]);
++              blas::ax_plus_y_n(1.0, ta.to.data(), f_elems,
++                                res.fullks_aibj->data() + bcv.vblock_offset(vb1));
++              if (xr_trace) ta.xr_y_core+=std::chrono::duration<double>(XrClock::now()-yt).count();
++            }
++            } else {
+             ta.to.resize(sz);
+             ta.tr.resize(sz);
+             ta.lo.resize(sz);
+@@ -1737,17 +2156,17 @@ AibjPass3Result eval_aibj_pass3_target(
+
+               pass3_recover_aibj_simd(
+                   C, n1, n3, ec, ev1, ev3, e0loc, shift2, bd_lam_scale,
+-                  ta.V01.data(), ta.HT01.data(), ta.HL01.data(),
++                  xr_direct, ta.HT01.data(), ta.HL01.data(),
+                   ta.to.data(), ta.tr.data(), ta.lo.data(), ta.lr.data());
+
+               double tl_loc = 0.0, s208_loc = 0.0;
+               double d3T_loc = 0.0, d3L_loc = 0.0, d2_loc = 0.0, dqf_loc = 0.0;
+               pass3_accum_spin_and_scalars_simd(
+                   C, A, n1, o1, n3, o3, ec, ev3, ws, shift2, e0_s, need_den2, need_deci,
+-                  ta.V01.data(), ta.to.data(), ta.tr.data(), ta.lo.data(), ta.lr.data(),
++                  xr_direct, ta.to.data(), ta.tr.data(), ta.lo.data(), ta.lr.data(),
+                   ta.tr_T.data(), ta.lr_T.data(), ta.lo_T.data(),
+                   ta.Tsp.data(), ta.Lsp.data(),
+-                  need_den2 ? ta.W01_sum.data() : nullptr, ta.ds_diag.data(),
++                  xr_dest, ta.ds_diag.data(),
+                   tl_loc, s208_loc, d3T_loc, d3L_loc, d2_loc, dqf_loc);
+               ta.tl_norm[s] += tl_loc;
+               ta.s208[s] += s208_loc;
+@@ -1759,8 +2178,8 @@ AibjPass3Result eval_aibj_pass3_target(
+               }
+
+               // Stage columns [o3..o3+n3) for exact V x V D_vv DGEMM after parallel loop
+-              std::copy_n(ta.tr.data(), sz, T_vb1_slab[g][ds].data() + K_vb1 * o3);
+-              std::copy_n(ta.Lsp.data(), sz, Lsp_vb1_slab[g][ds].data() + K_vb1 * o3);
++              std::copy_n(ta.tr.data(), sz, xr_row(false,g,ds) + K_vb1 * o3);
++              std::copy_n(ta.Lsp.data(), sz, xr_row(true,g,ds) + K_vb1 * o3);
+
+               // D_cc directly via particle-exchange symmetry (i0 is already fastest -> ZERO reorder/copy!):
+               //   D_cc(i, j) += -8 * sum_{j1, i2, j3} Lsp(i, j1, i2, j3) * T(j, j1, i2, j3)
+@@ -1821,7 +2240,8 @@ AibjPass3Result eval_aibj_pass3_target(
+             }
+
+             // Fused-Y: F_tmp(Q, C*n1) = B_vb3(Q, C*n3) * W01_sum(C*n1, C*n3)^T -> directly into packed fullks_aibj!
+-            if (need_den2) {
++            if (need_den2 && !xr_big_y) {
++              const auto yt=xr_trace?XrClock::now():XrClock::time_point{};
+               const size_t f_elems = q * C * n1;
+               ta.F_tmp.resize(f_elems);
+               dgemm_("N", "T", static_cast<int>(q), static_cast<int>(C * n1), static_cast<int>(C * n3),
+@@ -1831,28 +2251,97 @@ AibjPass3Result eval_aibj_pass3_target(
+               std::lock_guard<std::mutex> lk(vb1_locks[g]);
+               blas::ax_plus_y_n(1.0, ta.F_tmp.data(), f_elems,
+                                 res.fullks_aibj->data() + bcv.vblock_offset(vb1));
++              if (xr_trace) ta.xr_y_core+=std::chrono::duration<double>(XrClock::now()-yt).count();
++            }
+             }
+           });
+         }
+       }
+       exc.rethrow_if_any();
+
++      if (xr_trace) xr_action_s+=std::chrono::duration<double>(XrClock::now()-xr_action_start).count();
+       // Exact V x V D_vv BLAS-3 DGEMM using full MKL threads
+       {
+         ::bagel::thread_budget::ScopedMklLocalThreads mkl_all(nth_tot);
+         for (size_t g = 0; g < G; ++g) {
+           const size_t K_vb1 = C * vblocks[vb1_base + g].size() * C;
++
++          if (xr_big_y) {
++            const auto t=XrClock::now();
++            const size_t vb=vb1_base+g, cn=C*vblocks[vb].size();
++            dgemm_("N","T",static_cast<int>(q),static_cast<int>(cn),static_cast<int>(C*V),
++                   1.,bcv.vblock_ptr(0),static_cast<int>(q),
++                   xr_W.get()+g*xr_stride,static_cast<int>(cn),s0?1.:0.,
++                   res.fullks_aibj->data()+bcv.vblock_offset(vb),static_cast<int>(q));
++            xr_y_wall+=std::chrono::duration<double>(XrClock::now()-t).count();
++          }
++          const auto dv_start=xr_trace?XrClock::now():XrClock::time_point{};
+           for (size_t ds = 0; ds < sc; ++ds) {
++            if (xr_aug) {
++              const int n=static_cast<int>(xr_n), k=static_cast<int>(K_vb1);
++              dgemm_("T","N",n,n,k,8.,xr_row(false,g,ds),k,
++                     xr_row(true,g,ds),k,1.,xr_ext.data(),n);
++              const size_t s=s0+ds;
++              // Keep Dvv across states, clear the two state-specific borders.
++              for (size_t x=0;x<A;++x) {
++                for (size_t a=0;a<V;++a) {
++                  double& p=xr_ext[V+x+xr_n*a];
++                  double& qx=xr_ext[a+xr_n*(V+x)];
++                  I79_st[s][a+V*x]+=p;
++                  I190_st[s][x+A*a]+=qx;
++                  p=qx=0.;
++                }
++                std::fill_n(xr_ext.data()+V+xr_n*(V+x),A,0.);
++              }
++            } else
++
+             dgemm_("T", "N", static_cast<int>(V), static_cast<int>(V), static_cast<int>(K_vb1),
+-                   8.0, T_vb1_slab[g][ds].data(), static_cast<int>(K_vb1),
+-                   Lsp_vb1_slab[g][ds].data(), static_cast<int>(K_vb1),
++                   8.0, xr_row(false,g,ds), static_cast<int>(K_vb1),
++                   xr_row(true,g,ds), static_cast<int>(K_vb1),
+                    1.0, D_vv.data(), static_cast<int>(V));
+           }
++          if (xr_trace) xr_dvv_wall+=std::chrono::duration<double>(XrClock::now()-dv_start).count();
+         }
+       }
+     }
+   }
+
++  if (xr_trace)
++    std::fprintf(stderr,"XR_P3_BALANCE request=%d changed=%d raw=%d g0=%zu g=%zu w0=%zu w=%d waves0=%zu waves=%zu total0=%zu total=%zu raw_bytes=%zu setup_s=%.9g action_s=%.9g\n",
++         3,int(xr_group_before!=vb1_group),int(bool(xr_rows)),xr_group_before,vb1_group,
++         xr_workers_before,nth,xr_before_waves,xr_after_waves,xr_bytes_before,xr_bytes_after,
++         xr_raw_bytes,xr_setup_s,xr_action_s);
++  if (xr_aug)
++    for (size_t a=0;a<V;++a)
++      std::copy_n(xr_ext.data()+xr_n*a,V,D_vv.data()+V*a);
++  if (xr_trace) {
++    double work=0.;
++    for (const auto& t:tls) work+=t.xr_y_core;
++    std::fprintf(stderr,"XR_P3_WIDE request=%d active=%d workers=%d w_bytes=%zu y_wall_s=%.8g y_core_s=%.8g dvv_wall_s=%.8g\n",
++                 3,int(xr_big_y)+2*int(xr_aug),nth,xr_stride*vb1_group*sizeof(double),
++                 xr_y_wall,work,xr_dvv_wall);
++  }
++
++  if (xr_trace) {
++    size_t hits=0;
++    double h=0.,spin=0.,contract=0.;
++    for (const auto& t:tls) {
++      hits+=t.xr_nonf;
++      h+=t.xr_h_core;
++      spin+=t.xr_spin_core;
++      contract+=t.xr_contract_core;
++    }
++    std::fprintf(stderr,"XR_P3_H mode=%d hits=%zu h_core_s=%.9g spin_core_s=%.9g contract_core_s=%.9g\n",
++                 int(xr_p3),hits,h,spin,contract);
++  }
++  if (xr_trace) {
++    size_t hits=0;
++    for (const auto& ta:tls) hits+=ta.xr_strip_hits;
++    // Keep the original log schema. No closed-axis panels or folded spin.
++    std::fprintf(stderr,"XR_P3_REVERSE width=0 hits=0 panel_bytes=0\n");
++    std::fprintf(stderr,"XR_P3_STRIP width=%zu hits=%zu\n",xr_strip,hits);
++    std::fprintf(stderr,"XR_P3_FOLD active=0 hits=0\n");
++  }
+   // 4. Deterministic thread reduction
+   for (int t = 0; t < nth; ++t) {
+     const auto& ta = tls[static_cast<size_t>(t)];
+@@ -3127,7 +3616,20 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
+
+       // Single fused per-state worker: computes deci3(T_m) on cache miss AND diagonal Delta_m
+       // with exact Hermitian-adjoint symmetry (2.0x fewer SMITH queues) and zero-temp fast_dd.
++      const bool xr_deci = ::bagel::xms_cpu::accelerated();
++      const bool xr_verify = ::bagel::xms_cpu::audit();
+       auto eval_sssr_state = [&](MSCASPT2& obj, const int m) {
++        auto xr_now=[&]() -> double {
++          if (!xr_deci) return 0.;
++          return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++        };
++        const double xr_start=xr_now();
++        bool xr_merged=false,xr_split=false,xr_auditing=false;
++        const char* xr_reason="zero_l";
++        size_t xr_checked=0;
++        int xr_tt_n=0,xr_q_n=0;
++        double xr_max=0.,xr_scaled=0.,xr_q_s=0.,xr_tt_s=0.,xr_audit_s=0.,xr_combine_s=0.,xr_d3l_s=0.,xr_d2_s=0.;
++        FlatDeciQ xr_audit_tt;
+         const auto& t_diag = obj.t2all_[m]->at(m);
+         const auto& l_diag = obj.lall_[m]->at(m);
+         const FlatDeci3* d3_m_ptr = nullptr;
+@@ -3150,6 +3652,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
+           d3_m_ptr = &(*built_d3)[m];
+         }
+
++        const double xr_d3t_s=xr_now()-xr_start;
+         double d0 = 0.0;
+         vector<double> d1(n2, 0.0), d2(n4, 0.0), d3(n6, 0.0), d4(n6, 0.0);
+         const double mmhJI = factored->h_J[m] * factored->h_I[m];
+@@ -3193,8 +3696,9 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
+           const size_t idx_m = static_cast<size_t>(st_m);
+           if (cached_tt_ptr && idx_m < cached_tt_ptr->size() && (*cached_tt_ptr)[idx_m].valid)
+             return (*cached_tt_ptr)[idx_m];
+-          FlatDeciQ& slot = built_tt[idx_m];
++          FlatDeciQ& slot = xr_auditing ? xr_audit_tt : built_tt[idx_m];
+           if (!slot.valid) {
++            const double xr_tt_at=xr_now();
+             wobj.l2 = td;
+             wobj.t2 = td;
+             auto dec_tt = wobj.make_deciq(/*zero=*/true);
+@@ -3208,11 +3712,49 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
+             unpack_rank6_local(*wobj.den3ci, nact, slot.d3);
+             unpack_rank6_local(*wobj.den4ci, nact, slot.d4);
+             slot.valid = true;
++            if (!xr_auditing) { xr_tt_s=xr_now()-xr_tt_at; ++xr_tt_n; }
+           }
+           return slot;
+         };
+
+-        const bool l_is_zero = (l_diag->norm() == 0.0);
++        const double xr_before_norm=xr_now();
++        const bool l_is_zero = [&]() -> bool {
++          if (!xr_deci) return l_diag->norm()==0.0;
++          const auto& window=l_diag->storage_window();
++          const size_t n=window.localsize();
++          size_t visited=0;
++          const auto witness=[&]() -> bool {
++            // For an unscaled FP64 self-dot, one entry in [2^-500,2^501)
++            // in absolute value guarantees a finite, normal positive square.
++            // If no witness is found, keep even the original underflow rule.
++            if (!window.initialized() || !window.is_local_storage() ||
++                sizeof(double)!=sizeof(std::uint64_t) || !std::numeric_limits<double>::is_iec559 ||
++                !n || n!=l_diag->size_alloc() || n>size_t(std::numeric_limits<int>::max()))
++              return false;
++            const double* data=window.local_data();
++            if (!data) return false;
++            const size_t blocks=std::min<size_t>((n+63)/64,32);
++            for (size_t b=0;b<blocks;++b) {
++              const size_t start=blocks<32 ? 64*b : b*(n/blocks);
++              const size_t end=std::min<size_t>(n,start+64);
++              for (size_t i=start;i<end;++i) {
++                std::uint64_t bits;
++                std::memcpy(&bits,data+i,sizeof(bits));
++                ++visited;
++                const auto e=(bits>>52)&2047;
++                if (e>=523 && e<=1523) return true;
++              }
++            }
++            return false;
++          };
++          const bool found=witness();
++          const bool zero=(!found || xr_verify) && (l_diag->norm()==0.0);
++          if (found && zero) throw std::runtime_error("XR_DECI_NONZERO predicate mismatch");
++          std::fprintf(stderr,"XR_DECI_NONZERO mode=%d state=%d elements=%zu visited=%zu witness=%d checked=%d zero=%d\n",
++                       xr_verify ? 2 : 1,m,n,visited,int(found),int(xr_verify && found),int(zero));
++          return zero;
++        }();
++        const double xr_before_half=xr_now();
+         obj.e0_ = obj.info_->shift_imag() ? obj.e0all_[m] : (obj.e0all_[m] - obj.info_->shift());
+         if (!l_is_zero) {
+           // Single-pass Hermitian-adjoint accumulation:
+@@ -3220,25 +3762,77 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
+           //   Z + A(Z) == [deci3q(L_m) + deci4q(L_m)] + [Q(L_m + 2*a*T_m, T_m) + Q(T_m, L_m)]
+           const bool have_shared_l_half =
+               (static_cast<size_t>(m) < l_half_shared.size() && l_half_shared[static_cast<size_t>(m)]);
+-          const bool split_l_half =
++          // Only change the first argument of Q. Never alter the original
++          // lambda passed to D3(L), or D2's original L + alpha*T interface.
++          const bool xr_base_split =
+               avoid_l_half_copy && !have_shared_l_half && obj.info_->orthogonal_basis() && (mmhJI != 0.0);
++          bool split_l_half=xr_base_split;
+           shared_ptr<Tensor> l_half;
+-          if (have_shared_l_half) {
+-            l_half = l_half_shared[static_cast<size_t>(m)];
+-          } else if (!split_l_half && obj.info_->orthogonal_basis() && mmhJI != 0.0) {
+-            l_half = make_linear_comb_local(l_diag, mmhJI, t_diag);
++          std::unique_ptr<::bagel::xms_memory::Workspace> xr_audit_charge;
++          if (xr_deci) {
++            // The benchmark caller declares one diagonal target. At the
++            // point of this call the public API has only I and J.
++            const auto xr_choose=[&]() -> const char* {
++              using namespace ::bagel::xms_memory;
++              if (targetI!=targetJ || targetI<0 || targetI>=nstates) return "target";
++              if (deci_sched.outer_teams!=1) return "parallel";
++              if (!use_fast_deci || !obj.info_->orthogonal_basis()) return "method";
++              if (have_shared_l_half) return "shared";
++              if (cached_tt_ptr) return "tt_cache";
++              if (mmhJI==0.) return "zero_w";
++              if (!l_diag || !t_diag || !t2_bytes || t_diag->size_alloc()!=t2_bytes/sizeof(double)
++                  || l_diag->size_alloc()!=t_diag->size_alloc()) return "shape";
++              if (!xr_verify && !xr_base_split) return "native";
++              // RMAWindow::init charges the actual cloned tensor. Test room
++              // for the original unsplit worker without charging it twice.
++              auto* pool=ledger();
++              if (!pool) return "no_ledger";
++              using ld=long double;
++              const ld audit=xr_verify ? ld(one_dq_bytes)+ld(n6)*sizeof(double)+65536.L : 0.L;
++              const ld extra=2.L*t2_bytes+audit;
++              const ld total=extra+8.L*den4_bytes+deci_extra_reserved;
++              if (extra>ld(deci_budget_bytes)) return "state_cap";
++              if (total>ld(pool->available())) return "ledger";
++              const auto fresh=fresh_capacity(static_cast<uint64_t>(total));
++              if (fresh.known && total+pool->stats().pending>ld(fresh.bytes)) return "resident";
++              try {
++                if (audit>0) xr_audit_charge.reset(new Workspace(static_cast<uint64_t>(audit)));
++                l_half=make_linear_comb_local(l_diag,mmhJI,t_diag);
++              } catch (const Refused&) {
++                xr_audit_charge.reset();
++                return "reservation";
++              } catch (const std::bad_alloc&) {
++                xr_audit_charge.reset();
++                return "allocation";
++              }
++              split_l_half=false;
++              return "merged";
++            };
++            xr_reason=xr_choose();
++          }
++          if (!l_half) {
++            if (have_shared_l_half) {
++              l_half = l_half_shared[static_cast<size_t>(m)];
++            } else if (!split_l_half && obj.info_->orthogonal_basis() && mmhJI != 0.0) {
++              l_half = make_linear_comb_local(l_diag, mmhJI, t_diag);
++            } else {
++              l_half = l_diag;
++            }
+           } else {
+-            l_half = l_diag;
++            xr_merged=true;
+           }
+-
++          xr_split=split_l_half;
++          xr_combine_s=xr_now()-xr_before_half;
+           double z0 = 0.0;
+           vector<double> z1, z2, z3, z4;
+           if (use_fast_deci) {
+             obj.l2 = l_half;
+             obj.t2 = t_diag;
++            const double xr_q_at=xr_now();
+             auto dec = obj.make_deciq(/*zero=*/true);
+             while (!dec->done())
+               dec->next_compute();
++            if (xr_merged) dec.reset();
+             l_half.reset();
+             obj.l2.reset();
+             obj.t2.reset();
+@@ -3248,6 +3842,7 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
+             unpack_rank4_local(*obj.den2ci, nact, z2);
+             unpack_rank6_local(*obj.den3ci, nact, z3);
+             unpack_rank6_local(*obj.den4ci, nact, z4);
++            ++xr_q_n; xr_q_s=xr_now()-xr_q_at;
+
+             if (split_l_half) {
+               const FlatDeciQ& qtt = get_deciq_tt(obj, m, t_diag);
+@@ -3258,6 +3853,46 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
+               add_scaled_flat_vec(z4, mmhJI, qtt.d4);
+             }
+
++            if (xr_audit_charge) {
++              // Recompute every rank of Q(L,T)+wQ(T,T), leaving the candidate
++              // z0..z4 untouched. No publication of audit TT to future targets.
++              const double xr0=xr_now();
++              xr_auditing=true;
++              const auto& ref=get_deciq_tt(obj,m,t_diag);
++              obj.l2=l_diag;
++              obj.t2=t_diag;
++              auto check_dec=obj.make_deciq(/*zero=*/true);
++              while (!check_dec->done()) check_dec->next_compute();
++              check_dec.reset();
++              obj.l2.reset();
++              obj.t2.reset();
++              auto compare=[&](double candidate,double base,double tt) {
++                const double expected=base+mmhJI*tt;
++                const double err=std::abs(candidate-expected);
++                if (!std::isfinite(err)) throw std::runtime_error("nonfinite XR_DECI contraction");
++                xr_max=std::max(xr_max,err);
++                xr_scaled=std::max(xr_scaled,err/(1.+std::abs(expected)));
++                ++xr_checked;
++              };
++              compare(z0,unpack_rank0_local(*obj.den0ci),ref.d0);
++              std::vector<double> scratch;
++              scratch.reserve(n6);
++              auto check_vec=[&](const std::vector<double>& z,const std::vector<double>& tt) {
++                if (scratch.size()!=z.size() || tt.size()!=z.size())
++                  throw std::runtime_error("XR_DECI rank mismatch");
++                for (size_t i=0;i<z.size();++i) compare(z[i],scratch[i],tt[i]);
++              };
++              unpack_rank2_local(*obj.den1ci,nact,scratch); check_vec(z1,ref.d1);
++              unpack_rank4_local(*obj.den2ci,nact,scratch); check_vec(z2,ref.d2);
++              unpack_rank6_local(*obj.den3ci,nact,scratch); check_vec(z3,ref.d3);
++              unpack_rank6_local(*obj.den4ci,nact,scratch); check_vec(z4,ref.d4);
++              if (xr_scaled>1e-10 || xr_checked!=one_dq_bytes/sizeof(double))
++                throw std::runtime_error("XR_DECI contraction audit failed");
++              xr_audit_tt=FlatDeciQ{};
++              xr_auditing=false;
++              xr_audit_s=xr_now()-xr0;
++            }
++            const double xr_d3l_at=xr_now();
+             FlatDeci3 z_d3;
+             if (use_fast_deci3) {
+               ::bagel::SMITH::MSCASPT2::fast_dd::eval_deci3_fast(
+@@ -3271,16 +3906,19 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
+               obj.l2.reset();
+               z_d3 = capture_flat_deci3_local(*obj.den0ci, *obj.den1ci, *obj.den2ci, *obj.den3ci, nact);
+             }
++            xr_d3l_s=xr_now()-xr_d3l_at;
+             z0 += z_d3.d0;
+             add_scaled_flat_vec(z1, 1.0, z_d3.d1);
+             add_scaled_flat_vec(z2, 1.0, z_d3.d2);
+             add_scaled_flat_vec(z3, 1.0, z_d3.d3);
+
+             FlatDeci3 z_d2;
++            const double xr_d2_at=xr_now();
+             const double alpha_d2 = obj.info_->orthogonal_basis() ? mmhJI : 0.0;
+             ::bagel::SMITH::MSCASPT2::fast_dd::eval_deci2_fast(
+                 *t_diag, *l_diag, alpha_d2, t_diag.get(), obj.e0_,
+                 obj.closed_, obj.active_, obj.virt_, /*include_caca=*/!zero_aibj, z_d2);
++            xr_d2_s=xr_now()-xr_d2_at;
+             z0 += z_d2.d0;
+             add_scaled_flat_vec(z1, 1.0, z_d2.d1);
+             add_scaled_flat_vec(z2, 1.0, z_d2.d2);
+@@ -3399,6 +4037,13 @@ void MSCASPT2::MSCASPT2::solve_gradient(const int targetJ, const int targetI, co
+         factored->delta_d2[m] = std::move(d2);
+         factored->delta_d3[m] = std::move(d3);
+         factored->delta_d4[m] = std::move(d4);
++        if (xr_deci) std::fprintf(stderr,
++          "XR_DECI mode=%d state=%d J=%d I=%d teams=%d t2_bytes=%zu budget=%zu split=%d merged=%d reason=%s "
++          "q_n=%d tt_n=%d w=%.12g d3t_s=%.9g norm_s=%.9g combine_s=%.9g q_s=%.9g tt_s=%.9g "
++          "d3l_s=%.9g d2_s=%.9g audit_s=%.9g state_s=%.9g checked=%zu max_abs=%.12g max_scaled=%.12g\n",
++          xr_verify ? 2 : 1,m,targetJ,targetI,deci_sched.outer_teams,t2_bytes,deci_budget_bytes,int(xr_split),
++          int(xr_merged),xr_reason,xr_q_n,xr_tt_n,mmhJI,xr_d3t_s,xr_before_half-xr_before_norm,
++          xr_combine_s,xr_q_s,xr_tt_s,xr_d3l_s,xr_d2_s,xr_audit_s,xr_now()-xr_start,xr_checked,xr_max,xr_scaled);
+       };
+
+       if (deci_sched.outer_teams > 1) {
