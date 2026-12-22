@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 250" width="900" height="250" role="img">
+<title>4 个虚块，10 个独立块和 6 次转置读取</title>
+<g font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif">
+<rect x="0" y="0" width="900" height="250" fill="#f7f9fa" rx="8"/>
+<rect x="24" y="20" width="77" height="49" fill="#d9e4ed" rx="3"/>
+<text x="62" y="51" font-size="20" text-anchor="middle" font-weight="500" fill="#142e46">G₁₁</text>
+<rect x="105" y="20" width="77" height="49" fill="#e0f0ea" rx="3"/>
+<text x="143" y="51" font-size="20" text-anchor="middle" font-weight="500" fill="#007566">G₁₂</text>
+<rect x="186" y="20" width="77" height="49" fill="#fee7d6" rx="3"/>
+<text x="224" y="51" font-size="20" text-anchor="middle" font-weight="700" fill="#b34c1c">G₁₃</text>
+<rect x="267" y="20" width="77" height="49" fill="#e0f0ea" rx="3"/>
+<text x="305" y="51" font-size="20" text-anchor="middle" font-weight="500" fill="#007566">G₁₄</text>
+<rect x="24" y="73" width="77" height="49" fill="#e9eef1" rx="3"/>
+<text x="62" y="104" font-size="20" text-anchor="middle" font-weight="500" fill="#496376">G₁₂ᵀ</text>
+<rect x="105" y="73" width="77" height="49" fill="#d9e4ed" rx="3"/>
+<text x="143" y="104" font-size="20" text-anchor="middle" font-weight="500" fill="#142e46">G₂₂</text>
+<rect x="186" y="73" width="77" height="49" fill="#e0f0ea" rx="3"/>
+<text x="224" y="104" font-size="20" text-anchor="middle" font-weight="500" fill="#007566">G₂₃</text>
+<rect x="267" y="73" width="77" height="49" fill="#e0f0ea" rx="3"/>
+<text x="305" y="104" font-size="20" text-anchor="middle" font-weight="500" fill="#007566">G₂₄</text>
+<rect x="24" y="126" width="77" height="49" fill="#fee7d6" rx="3"/>
+<text x="62" y="157" font-size="20" text-anchor="middle" font-weight="700" fill="#b34c1c">G₁₃ᵀ</text>
+<rect x="105" y="126" width="77" height="49" fill="#e9eef1" rx="3"/>
+<text x="143" y="157" font-size="20" text-anchor="middle" font-weight="500" fill="#496376">G₂₃ᵀ</text>
+<rect x="186" y="126" width="77" height="49" fill="#d9e4ed" rx="3"/>
+<text x="224" y="157" font-size="20" text-anchor="middle" font-weight="500" fill="#142e46">G₃₃</text>
+<rect x="267" y="126" width="77" height="49" fill="#e0f0ea" rx="3"/>
+<text x="305" y="157" font-size="20" text-anchor="middle" font-weight="500" fill="#007566">G₃₄</text>
+<rect x="24" y="179" width="77" height="49" fill="#e9eef1" rx="3"/>
+<text x="62" y="210" font-size="20" text-anchor="middle" font-weight="500" fill="#496376">G₁₄ᵀ</text>
+<rect x="105" y="179" width="77" height="49" fill="#e9eef1" rx="3"/>
+<text x="143" y="210" font-size="20" text-anchor="middle" font-weight="500" fill="#496376">G₂₄ᵀ</text>
+<rect x="186" y="179" width="77" height="49" fill="#e9eef1" rx="3"/>
+<text x="224" y="210" font-size="20" text-anchor="middle" font-weight="500" fill="#496376">G₃₄ᵀ</text>
+<rect x="267" y="179" width="77" height="49" fill="#d9e4ed" rx="3"/>
+<text x="305" y="210" font-size="20" text-anchor="middle" font-weight="500" fill="#142e46">G₄₄</text>
+<path d="M380 24 L380 225" stroke="#d7e2e5" stroke-width="1" stroke-dasharray="none"/>
+<text x="414" y="51" font-size="23" text-anchor="start" font-weight="700" fill="#142e46">4 个虚块，16 个方向</text>
+<circle cx="424" cy="85" r="6" fill="#142e46" stroke="none" stroke-width="2.5"/>
+<text x="447" y="91" font-size="18" text-anchor="start" font-weight="400" fill="#142e46">4  个对角块，完整保存</text>
+<circle cx="424" cy="121" r="6" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="447" y="127" font-size="18" text-anchor="start" font-weight="400" fill="#142e46">6  个上三角非对角块，直接读取</text>
+<circle cx="424" cy="157" r="6" fill="#496376" stroke="none" stroke-width="2.5"/>
+<text x="447" y="163" font-size="18" text-anchor="start" font-weight="400" fill="#142e46">6  个下三角请求，交换复合指标</text>
+<text x="414" y="213" font-size="18" text-anchor="start" font-weight="700" fill="#b34c1c">例如，G₃₁ 直接读取 G₁₃ 的转置。</text>
+</g>
+</svg>

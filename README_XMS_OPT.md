@@ -13,6 +13,8 @@ All optimizations are **strictly JSON-controlled** (`"casscf_opt"`, `"smith_opt"
 | Document | Contents |
 | :--- | :--- |
 | [README.md](README.md) | Top-level overview, headline speedups, build & runtime quickstart, citation & GPLv3+ license |
+| [Fixed CPU XMS driver](docs/xms_opt/XMS_CPU.md) | Build and verify the separate single-target, full-virtual driver with OpenMP settings only |
+| [CPU acceleration and accuracy](docs/xms_opt/XMS_CPU_ACCELERATION_CN.md) | Derivation, 14 historical matched configurations and the TPE gradient reproducibility limit |
 | [docs/xms_opt/JSON_REFERENCE.md](docs/xms_opt/JSON_REFERENCE.md) | Complete source-verified manual for every `"casscf_opt"`, `"smith_opt"`, `"rma_scratch"`, `"namd"`, `"namd_session"`, and method-level JSON option |
 | [docs/xms_opt/BENCHMARKS.md](docs/xms_opt/BENCHMARKS.md) | Verified multi-architecture benchmarks (`2–32 cores`), stage breakdowns, strong scaling, and atom-following NAMD trajectory audits |
 | [docs/xms_opt/CHANGELOG_AND_COMMITS.md](docs/xms_opt/CHANGELOG_AND_COMMITS.md) | Release notes (`v1.0.0`), Git tag/branch lineage (`v0.1.0-wave1` → `v1.0.0`), complete Wave 1–6 commit index, and scope boundaries |

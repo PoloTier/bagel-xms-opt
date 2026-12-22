@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 532" width="900" height="532" role="img">
+<title>逐配置加速比，包含能量和单态解析梯度</title>
+<g font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif">
+<rect x="0" y="0" width="900" height="532" fill="#f7f9fa" rx="8"/>
+<text x="20" y="29" font-size="16" text-anchor="start" font-weight="400" fill="#496376">分子</text>
+<text x="148" y="29" font-size="16" text-anchor="start" font-weight="400" fill="#496376">基组</text>
+<text x="232" y="29" font-size="16" text-anchor="start" font-weight="400" fill="#496376">CAS</text>
+<text x="320" y="29" font-size="15" text-anchor="middle" font-weight="400" fill="#496376">1×</text>
+<path d="M320 44 L320 478" stroke="#d7e2e5" stroke-width="1" stroke-dasharray="none"/>
+<text x="422.5" y="29" font-size="15" text-anchor="middle" font-weight="400" fill="#496376">1.5×</text>
+<path d="M422.5 44 L422.5 478" stroke="#d7e2e5" stroke-width="1" stroke-dasharray="none"/>
+<text x="525" y="29" font-size="15" text-anchor="middle" font-weight="400" fill="#007566">2×</text>
+<path d="M525 44 L525 478" stroke="#8ca3b4" stroke-width="1.4" stroke-dasharray="4,3"/>
+<text x="627.5" y="29" font-size="15" text-anchor="middle" font-weight="400" fill="#496376">2.5×</text>
+<path d="M627.5 44 L627.5 478" stroke="#d7e2e5" stroke-width="1" stroke-dasharray="none"/>
+<text x="730" y="29" font-size="15" text-anchor="middle" font-weight="400" fill="#496376">3×</text>
+<path d="M730 44 L730 478" stroke="#d7e2e5" stroke-width="1" stroke-dasharray="none"/>
+<circle cx="762" cy="23" r="5" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="773" y="29" font-size="16" text-anchor="start" font-weight="400" fill="#007566">常规</text>
+<circle cx="832" cy="23" r="5" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<text x="842" y="29" font-size="16" text-anchor="start" font-weight="400" fill="#142e46">严格</text>
+<path d="M18 41 L882 41" stroke="#d7e2e5" stroke-width="1" stroke-dasharray="none"/>
+<text x="20" y="66" font-size="16" text-anchor="start" font-weight="400" fill="#142e46">二苯乙烯</text>
+<text x="148" y="66" font-size="16" text-anchor="start" font-weight="400" fill="#496376">DZ</text>
+<text x="232" y="66" font-size="16" text-anchor="start" font-weight="400" fill="#496376">6,6</text>
+<path d="M649.6518417307278 60 L673.539465153792 60" stroke="#8ca3b4" stroke-width="2" stroke-dasharray="none"/>
+<circle cx="673.539465153792" cy="60" r="5.6" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<circle cx="649.6518417307278" cy="60" r="5.4" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="801" y="66" font-size="16" text-anchor="end" font-weight="700" fill="#007566">2.61</text>
+<text x="873" y="66" font-size="16" text-anchor="end" font-weight="400" fill="#142e46">2.72</text>
+<text x="20" y="97" font-size="16" text-anchor="start" font-weight="400" fill="#142e46">二苯乙烯</text>
+<text x="148" y="97" font-size="16" text-anchor="start" font-weight="400" fill="#496376">DZ</text>
+<text x="232" y="97" font-size="16" text-anchor="start" font-weight="400" fill="#496376">8,8</text>
+<path d="M598.9579101139598 91 L687.9515443354703 91" stroke="#8ca3b4" stroke-width="2" stroke-dasharray="none"/>
+<circle cx="687.9515443354703" cy="91" r="5.6" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<circle cx="598.9579101139598" cy="91" r="5.4" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="801" y="97" font-size="16" text-anchor="end" font-weight="700" fill="#007566">2.36</text>
+<text x="873" y="97" font-size="16" text-anchor="end" font-weight="400" fill="#142e46">2.79</text>
+<text x="20" y="128" font-size="16" text-anchor="start" font-weight="400" fill="#142e46">二苯乙烯</text>
+<text x="148" y="128" font-size="16" text-anchor="start" font-weight="400" fill="#496376">DZ</text>
+<text x="232" y="128" font-size="16" text-anchor="start" font-weight="400" fill="#496376">10,10</text>
+<path d="M525.651563448386 122 L601.6149979320921 122" stroke="#8ca3b4" stroke-width="2" stroke-dasharray="none"/>
+<circle cx="601.6149979320921" cy="122" r="5.6" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<circle cx="525.651563448386" cy="122" r="5.4" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="801" y="128" font-size="16" text-anchor="end" font-weight="700" fill="#007566">2.00</text>
+<text x="873" y="128" font-size="16" text-anchor="end" font-weight="400" fill="#142e46">2.37</text>
+<text x="20" y="159" font-size="16" text-anchor="start" font-weight="400" fill="#142e46">二苯乙烯</text>
+<text x="148" y="159" font-size="16" text-anchor="start" font-weight="400" fill="#496376">aug-DZ</text>
+<text x="232" y="159" font-size="16" text-anchor="start" font-weight="400" fill="#496376">10,10</text>
+<path d="M520.1877711289412 153 L555.6174860356116 153" stroke="#8ca3b4" stroke-width="2" stroke-dasharray="none"/>
+<circle cx="555.6174860356116" cy="153" r="5.6" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<circle cx="520.1877711289412" cy="153" r="5.4" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="801" y="159" font-size="16" text-anchor="end" font-weight="700" fill="#007566">1.98</text>
+<text x="873" y="159" font-size="16" text-anchor="end" font-weight="400" fill="#142e46">2.15</text>
+<path d="M18 169 L882 169" stroke="#d7e2e5" stroke-width="1" stroke-dasharray="none"/>
+<text x="20" y="190" font-size="16" text-anchor="start" font-weight="400" fill="#142e46">萘</text>
+<text x="148" y="190" font-size="16" text-anchor="start" font-weight="400" fill="#496376">DZ</text>
+<text x="232" y="190" font-size="16" text-anchor="start" font-weight="400" fill="#496376">6,6</text>
+<path d="M559.7598230565857 184 L619.0709122264025 184" stroke="#8ca3b4" stroke-width="2" stroke-dasharray="none"/>
+<circle cx="619.0709122264025" cy="184" r="5.6" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<circle cx="559.7598230565857" cy="184" r="5.4" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="801" y="190" font-size="16" text-anchor="end" font-weight="700" fill="#007566">2.17</text>
+<text x="873" y="190" font-size="16" text-anchor="end" font-weight="400" fill="#142e46">2.46</text>
+<text x="20" y="221" font-size="16" text-anchor="start" font-weight="400" fill="#142e46">萘</text>
+<text x="148" y="221" font-size="16" text-anchor="start" font-weight="400" fill="#496376">DZ</text>
+<text x="232" y="221" font-size="16" text-anchor="start" font-weight="400" fill="#496376">8,8</text>
+<path d="M543.5591012662892 215 L593.6375219476159 215" stroke="#8ca3b4" stroke-width="2" stroke-dasharray="none"/>
+<circle cx="593.6375219476159" cy="215" r="5.6" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<circle cx="543.5591012662892" cy="215" r="5.4" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="801" y="221" font-size="16" text-anchor="end" font-weight="700" fill="#007566">2.09</text>
+<text x="873" y="221" font-size="16" text-anchor="end" font-weight="400" fill="#142e46">2.33</text>
+<text x="20" y="252" font-size="16" text-anchor="start" font-weight="400" fill="#142e46">萘</text>
+<text x="148" y="252" font-size="16" text-anchor="start" font-weight="400" fill="#496376">DZ</text>
+<text x="232" y="252" font-size="16" text-anchor="start" font-weight="400" fill="#496376">10,10</text>
+<path d="M435.18494141437503 246 L447.0349612774011 246" stroke="#8ca3b4" stroke-width="2" stroke-dasharray="none"/>
+<circle cx="447.0349612774011" cy="246" r="5.6" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<circle cx="435.18494141437503" cy="246" r="5.4" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="801" y="252" font-size="16" text-anchor="end" font-weight="700" fill="#007566">1.56</text>
+<text x="873" y="252" font-size="16" text-anchor="end" font-weight="400" fill="#142e46">1.62</text>
+<text x="20" y="283" font-size="16" text-anchor="start" font-weight="400" fill="#142e46">萘</text>
+<text x="148" y="283" font-size="16" text-anchor="start" font-weight="400" fill="#496376">aug-TZ</text>
+<text x="232" y="283" font-size="16" text-anchor="start" font-weight="400" fill="#496376">10,10</text>
+<path d="M496.63870031266526 277 L533.2203408728726 277" stroke="#8ca3b4" stroke-width="2" stroke-dasharray="none"/>
+<circle cx="533.2203408728726" cy="277" r="5.6" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<circle cx="496.63870031266526" cy="277" r="5.4" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="801" y="283" font-size="16" text-anchor="end" font-weight="700" fill="#007566">1.86</text>
+<text x="873" y="283" font-size="16" text-anchor="end" font-weight="400" fill="#142e46">2.04</text>
+<path d="M18 293 L882 293" stroke="#d7e2e5" stroke-width="1" stroke-dasharray="none"/>
+<text x="20" y="314" font-size="16" text-anchor="start" font-weight="400" fill="#142e46">TPE</text>
+<text x="148" y="314" font-size="16" text-anchor="start" font-weight="400" fill="#496376">DZ</text>
+<text x="232" y="314" font-size="16" text-anchor="start" font-weight="400" fill="#496376">10,10</text>
+<path d="M647.5958918571789 308 L676.0243992618194 308" stroke="#8ca3b4" stroke-width="2" stroke-dasharray="none"/>
+<circle cx="676.0243992618194" cy="308" r="5.6" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<circle cx="647.5958918571789" cy="308" r="5.4" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="801" y="314" font-size="16" text-anchor="end" font-weight="700" fill="#007566">2.60</text>
+<text x="873" y="314" font-size="16" text-anchor="end" font-weight="400" fill="#142e46">2.74</text>
+<text x="20" y="345" font-size="16" text-anchor="start" font-weight="400" fill="#b34c1c">TPE *</text>
+<text x="148" y="345" font-size="16" text-anchor="start" font-weight="400" fill="#496376">aug-DZ</text>
+<text x="232" y="345" font-size="16" text-anchor="start" font-weight="400" fill="#496376">10,10</text>
+<path d="M584.1272311096791 339 L597.807929489896 339" stroke="#8ca3b4" stroke-width="2" stroke-dasharray="none"/>
+<circle cx="597.807929489896" cy="339" r="5.6" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<circle cx="584.1272311096791" cy="339" r="5.4" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="801" y="345" font-size="16" text-anchor="end" font-weight="700" fill="#007566">2.29</text>
+<text x="873" y="345" font-size="16" text-anchor="end" font-weight="400" fill="#142e46">2.36</text>
+<path d="M18 355 L882 355" stroke="#d7e2e5" stroke-width="1" stroke-dasharray="none"/>
+<text x="20" y="376" font-size="16" text-anchor="start" font-weight="400" fill="#142e46">RPSB6⁺</text>
+<text x="148" y="376" font-size="16" text-anchor="start" font-weight="400" fill="#496376">DZ</text>
+<text x="232" y="376" font-size="16" text-anchor="start" font-weight="400" fill="#496376">12,12</text>
+<path d="M520.7756075092021 370 L535.2682095648313 370" stroke="#8ca3b4" stroke-width="2" stroke-dasharray="none"/>
+<circle cx="535.2682095648313" cy="370" r="5.6" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<circle cx="520.7756075092021" cy="370" r="5.4" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="801" y="376" font-size="16" text-anchor="end" font-weight="700" fill="#007566">1.98</text>
+<text x="873" y="376" font-size="16" text-anchor="end" font-weight="400" fill="#142e46">2.05</text>
+<path d="M18 386 L882 386" stroke="#d7e2e5" stroke-width="1" stroke-dasharray="none"/>
+<text x="20" y="407" font-size="16" text-anchor="start" font-weight="400" fill="#142e46">富烯</text>
+<text x="148" y="407" font-size="16" text-anchor="start" font-weight="400" fill="#496376">DZ</text>
+<text x="232" y="407" font-size="16" text-anchor="start" font-weight="400" fill="#496376">6,6</text>
+<path d="M502.90032608260776 401 L529.6435529201472 401" stroke="#8ca3b4" stroke-width="2" stroke-dasharray="none"/>
+<circle cx="529.6435529201472" cy="401" r="5.6" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<circle cx="502.90032608260776" cy="401" r="5.4" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="801" y="407" font-size="16" text-anchor="end" font-weight="700" fill="#007566">1.89</text>
+<text x="873" y="407" font-size="16" text-anchor="end" font-weight="400" fill="#142e46">2.02</text>
+<text x="20" y="438" font-size="16" text-anchor="start" font-weight="400" fill="#142e46">富烯</text>
+<text x="148" y="438" font-size="16" text-anchor="start" font-weight="400" fill="#496376">aug-DZ</text>
+<text x="232" y="438" font-size="16" text-anchor="start" font-weight="400" fill="#496376">6,6</text>
+<path d="M497.81933097639956 432 L548.2951166127406 432" stroke="#8ca3b4" stroke-width="2" stroke-dasharray="none"/>
+<circle cx="548.2951166127406" cy="432" r="5.6" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<circle cx="497.81933097639956" cy="432" r="5.4" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="801" y="438" font-size="16" text-anchor="end" font-weight="700" fill="#007566">1.87</text>
+<text x="873" y="438" font-size="16" text-anchor="end" font-weight="400" fill="#142e46">2.11</text>
+<path d="M18 448 L882 448" stroke="#d7e2e5" stroke-width="1" stroke-dasharray="none"/>
+<text x="20" y="469" font-size="16" text-anchor="start" font-weight="400" fill="#142e46">硝基甲烷</text>
+<text x="148" y="469" font-size="16" text-anchor="start" font-weight="400" fill="#496376">aug-DZ</text>
+<text x="232" y="469" font-size="16" text-anchor="start" font-weight="400" fill="#496376">10,7</text>
+<path d="M417.71089319715065 463 L439.8298383535047 463" stroke="#8ca3b4" stroke-width="2" stroke-dasharray="none"/>
+<circle cx="439.8298383535047" cy="463" r="5.6" fill="white" stroke="#142e46" stroke-width="2.5"/>
+<circle cx="417.71089319715065" cy="463" r="5.4" fill="#007566" stroke="none" stroke-width="2.5"/>
+<text x="801" y="469" font-size="16" text-anchor="end" font-weight="700" fill="#007566">1.48</text>
+<text x="873" y="469" font-size="16" text-anchor="end" font-weight="400" fill="#142e46">1.58</text>
+<path d="M18 481 L882 481" stroke="#d7e2e5" stroke-width="1" stroke-dasharray="none"/>
+<text x="20" y="512" font-size="15" text-anchor="start" font-weight="400" fill="#496376">DZ、aug-DZ、aug-TZ 分别代表 cc-pVDZ、aug-cc-pVDZ、aug-cc-pVTZ。</text>
+<text x="875" y="512" font-size="15" text-anchor="end" font-weight="700" fill="#b34c1c">* 梯度复跑超限</text>
+</g>
+</svg>

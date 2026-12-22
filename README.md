@@ -4,6 +4,11 @@ A standalone, self-contained **BAGEL 1.2.0** acceleration fork targeting multi-c
 
 ---
 
+For fixed-orbital CPU energies and single-target gradients, see the
+[separate xms-cpu driver](docs/xms_opt/XMS_CPU.md) and the
+[matched timings and gradient checks](docs/xms_opt/XMS_CPU_ACCELERATION_CN.md).
+The historical median speedup of 1.99× excludes the initial RHF and CASSCF optimization.
+
 ## Core Design Guarantees
 
 1. **Exact Mathematical Equivalence to Upstream BAGEL `main`**
