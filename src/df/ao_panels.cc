@@ -6,6 +6,9 @@
 #include <src/wfn/geometry.h>
 #include <src/integral/rys/eribatch.h>
 #include <src/integral/libint/libint.h>
+#ifdef HAVE_MKL_H
+#include <mkl_cblas.h>
+#endif
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -22,6 +25,8 @@ using namespace bagel::xms_memory::sizing;
 namespace {
 
 constexpr size_t kPersistentPanelLimitBytes = 64 * mib;
+// Match the Term-1 allowance in CPCASSCF's z_problem.
+constexpr size_t kResponseCapBytes = 2048 * mib;
 constexpr size_t kBatchWorkspaceCapBytes = 16 * mib;
 
 // Keep positioning independent of other readers. A short read, including EOF,
@@ -72,9 +77,63 @@ void parallel_zero(double* dst, size_t count) {
   }
 }
 
+// Pair order for a symmetric AO matrix split into two halves A and B.
+// Put AA (upper) and BB (lower, shifted down one row) in the same
+// rectangle, then AB. This is a permutation of n*(n+1)/2 entries even
+// for odd n. Each block is directly usable by column-major BLAS.
+struct FoldedPairs {
+  size_t a, b, ld, ab;
+  explicit FoldedPairs(size_t n)
+      : a((n+1)/2), b(n/2), ld(b+1), ab(a*ld) {}
+
+  // Map an upper triangle entry, i <= j.
+  size_t index(size_t i, size_t j) const {
+    if (j < a) return i + ld*j;
+    if (i < a) return ab + i + a*(j-a);
+    return 1 + (j-a) + ld*(i-a);
+  }
+
+#ifdef HAVE_MKL_H
+  void pack(const double* upper, double* folded) const {
+    for (size_t j = 0; j < a; ++j)
+      copy_n(upper + j*(j+1)/2, j+1, folded + ld*j);
+    for (size_t j = a; j < a+b; ++j)
+      copy_n(upper + j*(j+1)/2, a, folded + ab + a*(j-a));
+    for (size_t lo = 0; lo < b; lo += 16) {
+      const size_t hi = min(b, lo+16);
+      for (size_t i = 0; i < hi; ++i)
+        for (size_t j = max(i,lo); j < hi; ++j)
+          folded[1+j+ld*i] = upper[(a+j)*(a+j+1)/2+a+i];
+    }
+  }
+
+  void multiply(const double* l, const double* t, size_t k, double* u) const {
+    const size_t n = a+b;
+    cblas_dsymm(CblasColMajor, CblasLeft, CblasUpper, a, k, 1.0, l, ld, t, n, 0.0, u, n);
+    cblas_dsymm(CblasColMajor, CblasLeft, CblasLower, b, k, 1.0, l+1, ld, t+a, n, 0.0, u+a, n);
+    cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, a, k, b, 1.0, l+ab, a, t+a, n, 1.0, u, n);
+    cblas_dgemm(CblasColMajor, CblasTrans, CblasNoTrans, b, k, a, 1.0, l+ab, a, t, n, 1.0, u+a, n);
+  }
+#endif
+};
+
 } // namespace
 
+// A reference-stage cache of L_Q = (V^(-1/2) A)_Q. The file layout is
+// [auxiliary tile][AO panel][Q in tile][packed pair in panel]. A whole
+// read tile is contiguous and setup never needs a full transposed tensor.
+struct PanelDF::QCache {
+  unique_ptr<Workspace> charge;
+  unique_ptr<double[]> memory;
+  File disk;
+  bool folded = false;
+  size_t width = 0;
+  atomic<uint64_t> focks{0}, saved{0}, active_halves{0}, projections{0}, sources{0}, reads{0};
+};
+
 struct PanelDF::ScratchPool {
+  shared_ptr<QCache> q_cache;
+  atomic<uint64_t> z_direct_calls{0}, z_direct_rhs{0}, k_direct_calls{0};
   mutex mu;
   // Member order: charge outlives buf so reservation releases after buffer frees.
   unique_ptr<Workspace> charge;
@@ -280,21 +339,12 @@ void PanelDF::ensure_schwarz() const {
   });
 }
 
-void PanelDF::generate_panel(size_t panel_idx, double* dest) const {
+vector<PanelDF::ShellPairTask> PanelDF::active_pairs(size_t lo, size_t hi) const {
   ensure_schwarz();
-  const Panel& panel = panels_[panel_idx];
-  const size_t q = naux_;
-  const size_t A = aux_.size();
-  const bool screen = (schwarz_thresh_ > 0.0);
-
-  // Zero panel buffer so screened-out (ia, ir, is) triples stay exact zero.
-  parallel_zero(dest, q * panel.pair_count);
-
-  // Build active upper-triangular orbital shell pairs (ir <= is) for this panel.
-  struct ShellPairTask { size_t ir, is; double q_orb; };
+  const bool screen = schwarz_thresh_ > 0.0;
   vector<ShellPairTask> pairs;
-  pairs.reserve((panel.shell_hi - panel.shell_lo) * panel.shell_hi);
-  for (size_t is = panel.shell_lo; is < panel.shell_hi; ++is) {
+  pairs.reserve((hi - lo) * (hi + lo + 1) / 2);
+  for (size_t is = lo; is < hi; ++is) {
     const size_t row_base = is * (is + 1) / 2;
     for (size_t ir = 0; ir <= is; ++ir) {
       const double qo = screen ? q_orb_[row_base + ir] : 1.0;
@@ -303,7 +353,15 @@ void PanelDF::generate_panel(size_t panel_idx, double* dest) const {
     }
   }
 
-  const size_t jobs = pairs.size() * A;
+  return pairs;
+}
+
+template<class Fn>
+void PanelDF::visit_triples(const vector<ShellPairTask>& pairs, size_t aux_lo, size_t aux_hi,
+                            Fn store) const {
+  const bool screen = schwarz_thresh_ > 0.0;
+  const size_t A = aux_hi - aux_lo;
+  const size_t jobs = product({pairs.size(), A});
   thread_budget::ParallelExceptionSlot errors;
   const int nthreads = thread_budget::worker_threads();
 #ifdef _OPENMP
@@ -313,15 +371,12 @@ void PanelDF::generate_panel(size_t panel_idx, double* dest) const {
     if (errors.has_exception()) continue;
     errors.run([&] {
       const auto& sp = pairs[task / A];
-      const size_t ia = task % A;
+      const size_t ia = aux_lo + task % A;
       if (screen && q_aux_[ia] * sp.q_orb < schwarz_thresh_) return;
 
       const auto& aux = aux_[ia];
       const auto& left = orbital_[sp.ir];
       const auto& right = orbital_[sp.is];
-      const size_t p = aux.shell->nbasis();
-      const size_t nr = left.shell->nbasis();
-      const size_t ns = right.shell->nbasis();
       const ShellPtr& dummy = aux.shell->spherical() ? dummy_sph_ : dummy_cart_;
       const array<ShellPtr, 4> input{{dummy, aux.shell, left.shell, right.shell}};
 #ifdef LIBINT_INTERFACE
@@ -330,35 +385,174 @@ void PanelDF::generate_panel(size_t panel_idx, double* dest) const {
       ERIBatch batch(input, 2.0);
 #endif
       batch.compute();
-      const double* base = batch.data(0);
+      store(aux, left, right, sp.ir == sp.is, batch.data(0));
+    });
+  }
+  errors.rethrow_if_any();
+}
 
-      if (sp.ir < sp.is) {
-        // Every (r in left, s in right) satisfies r < s strictly.
-        for (size_t y = 0; y < ns; ++y) {
-          const size_t s = right.offset + y;
-          const size_t col_base = s * (s + 1) / 2 - panel.pair_offset;
-          const double* src_y = base + p * nr * y;
-          for (size_t x = 0; x < nr; ++x) {
-            const size_t r = left.offset + x;
-            copy_n(src_y + p * x, p, dest + aux.offset + q * (col_base + r));
-          }
-        }
-      } else {
-        // Diagonal shell (sp.ir == sp.is): only store upper triangle x <= y (r <= s).
-        for (size_t y = 0; y < ns; ++y) {
-          const size_t s = right.offset + y;
-          const size_t col_base = s * (s + 1) / 2 - panel.pair_offset;
-          const double* src_y = base + p * nr * y;
-          for (size_t x = 0; x <= y; ++x) {
-            const size_t r = left.offset + x;
-            copy_n(src_y + p * x, p, dest + aux.offset + q * (col_base + r));
+void PanelDF::generate_panel(size_t panel_idx, double* dest) const {
+  const Panel& panel = panels_[panel_idx];
+  const size_t q = naux_;
+  parallel_zero(dest, q * panel.pair_count);
+  const auto pairs = active_pairs(panel.shell_lo, panel.shell_hi);
+  visit_triples(pairs, 0, aux_.size(), [&](const Entry& aux, const Entry& left, const Entry& right,
+                                           bool diagonal, const double* raw) {
+    const size_t p = aux.shell->nbasis(), nr = left.shell->nbasis(), ns = right.shell->nbasis();
+    for (size_t y = 0; y < ns; ++y) {
+      const size_t s = right.offset + y;
+      const size_t col = s * (s + 1) / 2 - panel.pair_offset;
+      for (size_t x = 0; x < (diagonal ? y + 1 : nr); ++x)
+        copy_n(raw + p * (x + nr * y), p, dest + aux.offset + q * (col + left.offset + x));
+    }
+  });
+  ++generated_;
+}
+
+// Stream symmetric AO matrices by whole auxiliary shells. Both projected
+// exchange and Z Term 1 have the form sum_P (A_P X_v) W_P. The callers
+// supply the occupied weights and scatter the result into existing targets.
+template<class Prepare, class Add>
+bool PanelDF::try_direct(size_t nvec, size_t m, const double* x, double scale,
+                         bool z_response, Prepare prepare, Add add) const {
+  const size_t n = nindex1_, q = naux_;
+  if (!m || !nvec || m > lp64 / m || m > lp64 / nvec) return false;
+  const size_t half = fp64({q, n, m});
+
+  // Stay within one half transform and the Z Term-1 cap. Include the task list
+  // and both thread-local arrays. Decline before writing any output if a
+  // complete auxiliary shell cannot fit alongside the RHS group.
+  const size_t budget = min(kResponseCapBytes, half);
+  const int threads = thread_budget::worker_threads();
+  const size_t nt = threads, nm = n*m, mm = m*m, nn = n*n, stride = nm*nvec;
+  const size_t shells = orbital_.size();
+  const size_t tasks = product({sizeof(ShellPairTask), shells, shells + 1}) / 2;
+  const size_t fixed = sum({tasks, fp64({2, nt, stride})});
+  if (fixed >= budget) return false;
+  size_t max_shell = 0;
+  for (const auto& a : aux_) max_shell = max<size_t>(max_shell, a.shell->nbasis());
+  const size_t capacity = (budget - fixed) / sizeof(double);
+  const size_t width = min({q, max<size_t>(80, max_shell), capacity / (nn + mm)});
+  if (width < max_shell || !width) return false;
+  const bool full_weights = z_response && mm <= (capacity - width*nn) / q;
+  // The Z solver already reserves Term 1. Projected exchange runs outside
+  // that reservation and must charge its own temporary storage.
+  unique_ptr<Workspace> charge;
+  if (!z_response)
+    charge.reset(new Workspace(sum({fixed, fp64({width, nn}), fp64({width, mm})})));
+  const auto pairs = active_pairs(0, shells);
+  vector<double> weights(mm * (full_weights ? q : width));
+  unique_ptr<double[]> ao(new double[width*nn]);
+  vector<double> h(nt * stride), partial(nt * stride);
+  if (charge) charge->materialized();
+  if (full_weights) prepare(0, q, weights.data(), threads);
+  for (size_t lo = 0; lo < aux_.size();) {
+    const size_t first = aux_[lo].offset;
+    size_t hi = lo + 1;
+    while (hi < aux_.size() && aux_[hi].offset + aux_[hi].shell->nbasis() - first <= width) ++hi;
+    const size_t count = (hi == aux_.size() ? q : aux_[hi].offset) - first;
+    if (!full_weights) prepare(first, count, weights.data(), threads);
+    const double* w = weights.data() + (full_weights ? first*mm : 0);
+    parallel_zero(ao.get(), count*nn);
+    visit_triples(pairs, lo, hi, [&](const Entry& aux, const Entry& left, const Entry& right,
+                                     bool diagonal, const double* raw) {
+      const size_t p = aux.shell->nbasis(), nr = left.shell->nbasis(), ns = right.shell->nbasis();
+      for (size_t a = 0; a < p; ++a) {
+        double* tile = ao.get() + nn*(aux.offset - first + a);
+        for (size_t j = 0; j < ns; ++j) {
+          const size_t s = right.offset + j;
+          for (size_t i = 0; i < (diagonal ? j + 1 : nr); ++i) {
+            const size_t r = left.offset + i;
+            tile[r + n*s] = tile[s + n*r] = raw[a + p*(i + nr*j)];
           }
         }
       }
     });
+    ++generated_;
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(threads)
+#endif
+    {
+      thread_budget::ScopedMklLocalThreads one(1);
+      size_t tid = 0;
+#ifdef _OPENMP
+      tid = omp_get_thread_num();
+#endif
+      double* local = h.data() + tid*stride;
+      double* y = partial.data() + tid*stride;
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t a = 0; a < count; ++a) {
+        dgemm_("N", "N", n, m*nvec, n, 1.0, ao.get() + a*nn, n, x, n, 0.0, local, n);
+        for (size_t v = 0; v < nvec; ++v)
+          dgemm_("N", "N", n, m, m, scale, local + v*nm, n, w + a*mm, m, 1.0, y + v*nm, n);
+      }
+    }
+    lo = hi;
   }
-  errors.rethrow_if_any();
-  ++generated_;
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(static) num_threads(threads)
+#endif
+  for (size_t i = 0; i < stride; ++i) {
+    double value = 0.0;
+    for (size_t t = 0; t < nt; ++t) value += partial[i + t*stride];
+    add(i, value);
+  }
+  return true;
+}
+
+// In 2 (J^(-1/2) A X)^T D, move the metric onto the smaller occupied pair
+// D. A_P is symmetric. All RHS share A_P and W_P = (D^T J^(-1/2))_{:,P}
+// while the tile is hot. There is no q*n*occupied half transform.
+bool PanelDF::try_add_z_response(size_t nvec, size_t occupied, const double* x,
+                                 const double* fulld, double* out, PanelMode mode) const {
+  if (!occupied || !nvec || mode == PanelMode::half) return false;
+  const size_t n = nindex1_, q = naux_, m = occupied;
+  const size_t half = fp64({q, n, m});
+  // Prefer an existing file when one half transform fits in one pass.
+  if (mode == PanelMode::automatic && file_.fd >= 0 && half <= kResponseCapBytes) return false;
+  auto prepare = [&](size_t first, size_t count, double* w, int) {
+    dgemm_("T", "N", m*m, count, q, 1.0, fulld, q, data2_->data() + first*q, q, 0.0, w, m*m);
+  };
+  if (!try_direct(nvec, m, x, 2.0, true, prepare, [&](size_t i, double v) { out[i] += v; }))
+    return false;
+  ++scratch_->z_direct_calls;
+  scratch_->z_direct_rhs += nvec;
+  return true;
+}
+
+bool PanelDF::try_add_projected_k(size_t c, size_t a, const double* x,
+                                  const double* rhs_c, const double* rhs_a, double* yc, double* ya,
+                                  PanelMode mode) const {
+  if (!c || mode == PanelMode::half) return false;
+  const size_t m = sum({c, a}), q = naux_, nc = nindex1_*c;
+  // For small problems the cached half is competitive. A changed reduction
+  // order can also increase the number of subsequent Z iterations.
+  if (mode == PanelMode::automatic &&
+      (file_.fd >= 0 || fp64({q, nindex1_, m}) <= kResponseCapBytes)) return false;
+  // MacroDFCache has already applied the metric. Repack just this tile,
+  // padding the missing active-active block with exact zeros.
+  auto prepare = [&](size_t first, size_t count, double* w, int threads) {
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(threads)
+#endif
+    for (size_t p = 0; p < count; ++p) {
+      double* dst = w + m*m*p;
+      for (size_t i = 0; i < m*c; ++i) dst[i] = rhs_c[q*i + first + p];
+      for (size_t j = 0; j < a; ++j) {
+        double* col = dst + (c+j)*m;
+        for (size_t i = 0; i < c; ++i) col[i] = rhs_a[q*(i + c*j) + first + p];
+        fill_n(col + c, a, 0.0);
+      }
+    }
+  };
+  const bool used = try_direct(1, m, x, -0.25, false, prepare, [&](size_t i, double v) {
+    if (i < nc) yc[i] += v;
+    else ya[i-nc] += v;
+  });
+  if (used) ++scratch_->k_direct_calls;
+  return used;
 }
 
 void PanelDF::generate_rect(size_t first, size_t count, double* dest) const {
@@ -476,6 +670,388 @@ void PanelDF::visit_triangular(const function<void(size_t, const Panel&, const d
     }
     fn(pi, p, lease.data);
   }
+}
+
+bool PanelDF::has_q_cache() const noexcept {
+  return bool(atomic_load(&scratch_->q_cache));
+}
+
+size_t PanelDF::q_tile_width(size_t q, size_t tri, bool file) {
+  const size_t workers = thread_budget::worker_threads();
+  // The 128 MiB cap bounds the file read buffer. In-memory Q matrices
+  // are accessed in place, so keep at least one Q per worker up to 64.
+  const size_t max_width = min<size_t>(64, max<size_t>(file ? 1 : workers, (128*mib) / fp64({tri})));
+  return min(q, max_width >= workers ? (max_width/workers)*workers : max_width);
+}
+
+void PanelDF::prepare_q_cache(const string& directory) const {
+  if (has_q_cache()) throw Refused("duplicate reference Q cache");
+  const size_t q = naux_, tri = total_tri_pairs_, bytes = fp64({q, tri});
+  if (tri > lp64) throw Refused("Q cache packed dimension exceeds LP64");
+  auto cache = make_shared<QCache>();
+  const bool disk = !directory.empty();
+  cache->width = q_tile_width(q, tri, disk);
+  if (disk) {
+    if (bytes > static_cast<size_t>(numeric_limits<off_t>::max()) ||
+        thread_budget::is_tmpfs_path(directory))
+      throw Refused("reference Q cache requires a disk directory and addressable file size");
+    string name = directory + "/bagel-q-XXXXXX";
+    cache->disk.fd = mkstemp(&name[0]);
+    if (cache->disk.fd < 0) throw Refused(string("cannot create Q scratch: ") + strerror(errno));
+    if (unlink(name.c_str())) throw Refused("cannot unlink Q scratch file");
+    const int err = posix_fallocate(cache->disk.fd, 0, static_cast<off_t>(bytes));
+    if (err) throw Refused(string("cannot reserve Q scratch: ") + strerror(err));
+  } else {
+    cache->charge.reset(new Workspace(bytes));
+    cache->memory.reset(new double[q*tri]);
+  }
+
+  // Keep the full metric inner dimension. Only output Q rows are tiled.
+  // Group several file tiles into one BLAS call for better metric reuse.
+  const size_t width = cache->width;
+  const size_t tiles = max<size_t>(1, (64*mib) / fp64({max_panel_pairs_, width}));
+  const size_t slab = min(q, tiles*width);
+  unique_ptr<Workspace> white_charge;
+  unique_ptr<double[]> white;
+  if (disk) {
+    white_charge.reset(new Workspace(fp64({max_panel_pairs_, slab})));
+    white.reset(new double[max_panel_pairs_*slab]);
+  }
+  visit_triangular([&](size_t, const Panel& panel, const double* raw) {
+    const size_t pairs = panel.pair_count;
+    if (!disk) {
+      dgemm_("T", "T", pairs, q, q, 1.0, raw, q, data2_->data(), q, 0.0,
+             cache->memory.get() + panel.pair_offset, tri);
+      return;
+    }
+    for (size_t first = 0; first < q; first += slab) {
+      const size_t rows = min(slab, q-first);
+      dgemm_("T", "T", pairs, rows, q, 1.0, raw, q, data2_->data()+first, q,
+             0.0, white.get(), pairs);
+      for (size_t a = 0; a < rows; a += width) {
+        const size_t count = min(width, rows-a);
+        const size_t off = (first+a)*tri + count*panel.pair_offset;
+        transfer(cache->disk.fd, white.get() + a*pairs, fp64({count, pairs}), fp64({off}), true);
+      }
+    }
+  });
+  if (white_charge) white_charge->materialized();
+  if (disk && fdatasync(cache->disk.fd)) throw Refused("Q scratch synchronization failed");
+  if (cache->charge) cache->charge->materialized();
+#ifdef HAVE_MKL_H
+  // Amortize this one-time permutation over RHF and micro iterations.
+  // Smaller AO matrices benefit more from a single DSYMM call.
+  if (!disk && nindex1_ >= 512) {
+    const FoldedPairs order(nindex1_);
+    const int workers = min<size_t>(thread_budget::worker_threads(), width);
+    Workspace charge(fp64({size_t(workers), tri}));
+    unique_ptr<double[]> permuted(new double[size_t(workers)*tri]);
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(workers)
+#endif
+    {
+      size_t thread = 0;
+#ifdef _OPENMP
+      thread = omp_get_thread_num();
+#endif
+      double* tmp = permuted.get() + thread*tri;
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t Q = 0; Q < q; ++Q) {
+        double* l = cache->memory.get() + Q*tri;
+        order.pack(l, tmp);
+        copy_n(tmp, tri, l);
+      }
+    }
+    charge.materialized();
+    cache->folded = true;
+  }
+#endif
+  atomic_store(&scratch_->q_cache, cache);
+  event("reference", disk ? "q_cache_file" : "q_cache_memory", "allocated", {q, tri});
+}
+
+void PanelDF::release_q_cache() const noexcept {
+  auto cache = atomic_exchange(&scratch_->q_cache, shared_ptr<QCache>{});
+  if (!cache) return;
+  fprintf(stderr, "XMS_MEMORY {\"kind\":\"q_cache\",\"stage\":\"reference\",\"storage\":\"%s\","
+          "\"folded\":%s,\"width\":%zu,\"focks\":%llu,\"saved_halves\":%llu,\"active_halves\":%llu,\"projections\":%llu,\"sources\":%llu,\"read_bytes\":%llu}\n",
+          cache->memory ? "memory" : "file", cache->folded ? "true" : "false", cache->width,
+          (unsigned long long)cache->focks.load(), (unsigned long long)cache->saved.load(),
+          (unsigned long long)cache->active_halves.load(), (unsigned long long)cache->projections.load(), (unsigned long long)cache->sources.load(),
+          (unsigned long long)cache->reads.load());
+}
+
+// Contract sources already expressed in the whitened auxiliary basis.
+// Each result is a full symmetric AO matrix. Form a bounded group of
+// packed results, then scatter once after summing over all Q tiles.
+void PanelDF::contract_q_sources(const double* weights, size_t nvec, double* out) const {
+  if (!nvec) return;
+  auto cache = atomic_load(&scratch_->q_cache);
+  if (!cache) throw Refused("no Q cache for whitened sources");
+  const size_t n = nindex1_, q = naux_, tri = total_tri_pairs_;
+  const FoldedPairs order(n);
+  const size_t cap = max<size_t>(1, (128*mib) / fp64({tri}));
+  const size_t group = min({nvec, cap, size_t(lp64)});
+  const int workers = thread_budget::worker_threads();
+  const size_t input = cache->memory ? 0 : cache->width*tri;
+  Workspace charge(fp64({sum({input, product({group, tri})})}));
+  unique_ptr<double[]> buffer(input ? new double[input] : nullptr);
+  unique_ptr<double[]> packed(new double[group*tri]);
+  for (size_t v = 0; v < nvec; v += group) {
+    const size_t cols = min(group, nvec-v);
+    const double* w = weights + v*q;
+    if (cache->memory) {
+      dgemm_("N", "N", tri, cols, q, 1.0, cache->memory.get(), tri, w, q, 0.0, packed.get(), tri);
+    } else {
+      for (size_t first = 0; first < q; first += cache->width) {
+        const size_t count = min(cache->width, q-first);
+        const size_t bytes = fp64({count, tri});
+        transfer(cache->disk.fd, buffer.get(), bytes, fp64({first, tri}), false);
+        cache->reads += bytes;
+#ifdef _OPENMP
+        #pragma omp parallel num_threads(workers)
+#endif
+        {
+          thread_budget::ScopedMklLocalThreads one(1);
+#ifdef _OPENMP
+          #pragma omp for schedule(dynamic)
+#endif
+          for (size_t pi = 0; pi < panels_.size(); ++pi) {
+            const Panel& p = panels_[pi];
+            dgemm_("N", "N", p.pair_count, cols, count, 1.0,
+                   buffer.get()+p.pair_offset*count, p.pair_count, w+first, q,
+                   first ? 1.0 : 0.0, packed.get()+p.pair_offset, tri);
+          }
+        }
+      }
+    }
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(workers)
+#endif
+    for (size_t idx = 0; idx < n*cols; ++idx) {
+      const size_t j = idx/n, s = idx%n;
+      const double* src = packed.get() + j*tri;
+      double* result = out + (v+j)*n*n;
+      for (size_t r = 0; r <= s; ++r) {
+        const size_t p = cache->folded ? order.index(r,s) : r+s*(s+1)/2;
+        result[r+n*s] = result[s+n*r] = src[p];
+      }
+    }
+  }
+  cache->sources += nvec;
+}
+
+// Stream one symmetric L_Q per worker and form B_Q = L_Q C once. A saved
+// half must have the original unscaled layout (Q, occupied, AO). Transpose
+// only a short tile to avoid scatter writes across a multi-GiB result.
+template<class Consume>
+void PanelDF::visit_q_products(QCache& cache, const double* coeff, size_t k, double* half,
+                               int workers, Consume consume, size_t active, double* active_half) const {
+  const size_t n = nindex1_, q = naux_, tri = total_tri_pairs_, width = cache.width;
+  const size_t cols = k + active;
+  const size_t nk = n*cols, nn = n*n, nt = workers;
+  const bool disk = !cache.memory;
+  const size_t input = disk ? width*tri : 0;
+  const size_t output = (half ? width : nt)*nk;
+  const size_t expanded = cache.folded ? 0 : product({nt, nn});
+  Workspace charge(fp64({sum({input, output, expanded})}));
+  unique_ptr<double[]> buffer(input ? new double[input] : nullptr);
+  unique_ptr<double[]> l(expanded ? new double[expanded] : nullptr), products(new double[output]);
+#ifdef HAVE_MKL_H
+  const FoldedPairs order(n);
+#endif
+  // Without file I/O or a transpose into a saved half there is no
+  // inter-tile dependency. One OpenMP region can visit every Q row.
+  const size_t step = !disk && !half ? q : width;
+  for (size_t first = 0; first < q; first += step) {
+    const size_t count = min(step, q-first);
+    if (disk) {
+      const size_t bytes = fp64({count, tri});
+      transfer(cache.disk.fd, buffer.get(), bytes, fp64({first, tri}), false);
+      cache.reads += bytes;
+    }
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(workers)
+#endif
+    {
+      thread_budget::ScopedMklLocalThreads one(1);
+      size_t tid = 0;
+#ifdef _OPENMP
+      tid = omp_get_thread_num();
+#endif
+      double* matrix = l ? l.get() + tid*nn : nullptr;
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (size_t a = 0; a < count; ++a) {
+        const size_t index = first+a;
+        double* b = products.get() + (half ? a : tid)*nk;
+#ifdef HAVE_MKL_H
+        if (cache.folded) {
+          const double* folded = cache.memory.get() + index*tri;
+          order.multiply(folded, coeff, cols, b);
+          consume(tid, index, folded, b);
+          continue;
+        }
+#endif
+        for (const auto& panel : panels_) {
+          const double* src = disk
+              ? buffer.get() + panel.pair_offset*count + a*panel.pair_count
+              : cache.memory.get() + index*tri + panel.pair_offset;
+          for (size_t s = panel.col_lo; s < panel.col_hi; ++s) {
+            copy_n(src, s+1, matrix + s*n);
+            src += s+1;
+          }
+        }
+#ifdef HAVE_MKL_H
+        cblas_dsymm(CblasColMajor, CblasLeft, CblasUpper, n, cols, 1.0, matrix, n, coeff, n, 0.0, b, n);
+#else
+        for (size_t s = 0; s < n; ++s)
+          for (size_t r = 0; r < s; ++r) matrix[s+n*r] = matrix[r+n*s];
+        dgemm_("N", "N", n, cols, n, 1.0, matrix, n, coeff, n, 0.0, b, n);
+#endif
+        consume(tid, index, matrix, b);
+      }
+      if (half) {
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (size_t mu = 0; mu < n; ++mu) {
+          for (size_t i = 0; i < k; ++i) {
+            double* dst = half + first + q*(i + k*mu);
+            for (size_t a = 0; a < count; ++a)
+              dst[a] = products[a*nk + mu + n*i];
+          }
+          for (size_t i = 0; i < active; ++i) {
+            double* dst = active_half + first + q*(i + active*mu);
+            for (size_t a = 0; a < count; ++a)
+              dst[a] = products[a*nk + mu + n*(k+i)];
+          }
+        }
+      }
+    }
+  }
+}
+
+bool PanelDF::try_add_cached_fock(const double* coeff, size_t k, double scale_ex,
+                                   double scale_coulomb, double* fock, double* half,
+                                   const double* j_density, size_t active, double* active_half) const {
+  auto cache = atomic_load(&scratch_->q_cache);
+  const size_t n = nindex1_, nn = n*n;
+  const size_t max_cols = min(lp64/n, lp64/naux_);
+  if (!cache || !k || k > max_cols || active > max_cols-k ||
+      (active && (!half || !active_half)) || (!active && active_half)) return false;
+  const int workers = min<size_t>(thread_budget::worker_threads(), cache->width);
+  const size_t nt = workers;
+  const size_t pairs = j_density && scale_coulomb != 0.0 ? total_tri_pairs_ : 0;
+  // K accumulates in the upper triangle. For folded Q matrices keep J
+  // in pair order so its contraction and update are contiguous.
+  const FoldedPairs order(n);
+  const size_t jstride = cache->folded && scale_coulomb != 0.0 ? total_tri_pairs_ : 0;
+  Workspace charge(fp64({sum({product({nt, nn}), pairs, product({nt, jstride})})}));
+  vector<double> partial(nt*nn), packed(pairs), coulomb(nt*jstride);
+  if (pairs && jstride) {
+    for (size_t s = 0; s < n; ++s) {
+      for (size_t r = 0; r < s; ++r) packed[order.index(r,s)] = j_density[r+s*n] + j_density[s+r*n];
+      packed[order.index(s,s)] = j_density[s+s*n];
+    }
+  } else if (pairs) {
+    // Match density_batch even when D is asymmetric. The diagonal occurs once.
+    for (size_t s = 0; s < n; ++s) {
+      double* d = packed.data() + s*(s+1)/2;
+      for (size_t r = 0; r < s; ++r) d[r] = j_density[r+s*n] + j_density[s+r*n];
+      d[s] = j_density[s+s*n];
+    }
+  }
+  charge.materialized();
+  visit_q_products(*cache, coeff, k, half, workers,
+                   [&](size_t t, size_t, const double* l, const double* b) {
+    double* y = partial.data() + t*nn;
+#ifdef HAVE_MKL_H
+    cblas_dsyrk(CblasColMajor, CblasUpper, CblasNoTrans, n, k, -scale_ex, b, n, 1.0, y, n);
+#else
+    dgemm_("N", "T", n, n, k, -scale_ex, b, n, b, n, 1.0, y, n);
+#endif
+    if (scale_coulomb != 0.0) {
+      double rho = 0.0;
+      if (pairs && jstride) {
+        rho = ddot_(pairs, packed.data(), 1, l, 1);
+      } else if (pairs) {
+        for (size_t s = 0; s < n; ++s)
+          rho += ddot_(s+1, packed.data()+s*(s+1)/2, 1, l+s*n, 1);
+      } else {
+        rho = 2.0 * ddot_(n*k, coeff, 1, b, 1);
+      }
+      rho *= scale_coulomb;
+      if (jstride)
+        daxpy_(jstride, rho, l, 1, coulomb.data()+t*jstride, 1);
+      else
+        for (size_t s = 0; s < n; ++s)
+          daxpy_(s+1, rho, l + s*n, 1, y + s*n, 1);
+    }
+  }, active, active_half);
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(static) num_threads(workers)
+#endif
+  for (size_t s = 0; s < n; ++s) {
+    for (size_t r = 0; r <= s; ++r) {
+      double sum = 0.0;
+      for (size_t t = 0; t < nt; ++t) sum += partial[t*nn + s*n+r];
+      if (jstride) {
+        const size_t p = order.index(r,s);
+        for (size_t t = 0; t < nt; ++t) sum += coulomb[t*jstride+p];
+      }
+      fock[s*n+r] += sum;
+      if (s != r) fock[r*n+s] += sum;
+    }
+  }
+  ++cache->focks;
+  if (half) ++cache->saved;
+  if (active_half) ++cache->active_halves;
+  return true;
+}
+
+// L_Q already contains the metric. Use the unweighted pair blocks here,
+// never the ML blocks prepared for the raw AO contraction.
+bool PanelDF::try_add_cached_projected_k(size_t c, size_t a, const double* x, const double* cc,
+                                        const double* ac, const double* ca, double* yc, double* ya,
+                                        const double* packed) const {
+  auto cache = atomic_load(&scratch_->q_cache);
+  const size_t n = nindex1_, q = naux_, k = sum({c, a});
+  if (!cache || !c || k > lp64/n || k > lp64/q || k > lp64/k) return false;
+  const int workers = min<size_t>(thread_budget::worker_threads(), cache->width);
+  const size_t nt = workers, nk = n*k, kk = k*k;
+  const size_t scratch = packed ? 0 : kk;
+  Workspace charge(fp64({nt, sum({nk, scratch})}));
+  vector<double> partial(nt*nk), weights(nt*scratch);
+  charge.materialized();
+  visit_q_products(*cache, x, k, nullptr, workers,
+                   [&](size_t t, size_t Q, const double*, const double* b) {
+    if (!packed) {
+      double* w = weights.data() + t*kk;
+      for (size_t j = 0; j < c; ++j) {
+        for (size_t i = 0; i < c; ++i) w[i + k*j] = 2.0 * cc[Q + q*(i + c*j)];
+        for (size_t i = 0; i < a; ++i) w[c+i + k*j] = ac[Q + q*(i + a*j)];
+      }
+      for (size_t j = 0; j < a; ++j)
+        for (size_t i = 0; i < c; ++i) w[i + k*(c+j)] = ca[Q + q*(i + c*j)];
+    }
+    const double* w = packed ? packed + Q*kk : weights.data() + t*kk;
+    dgemm_("N", "N", n, k, k, -0.25, b, n, w, k, 1.0, partial.data()+t*nk, n);
+  });
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(static) num_threads(workers)
+#endif
+  for (size_t i = 0; i < nk; ++i) {
+    double value = 0.0;
+    for (size_t t = 0; t < nt; ++t) value += partial[t*nk + i];
+    if (i < n*c) yc[i] += value;
+    else ya[i-n*c] += value;
+  }
+  ++cache->projections;
+  return true;
 }
 
 void PanelDF::visit(Metric metric, const function<void(const AOView&)>& fn, bool first_only) const {
@@ -692,10 +1268,30 @@ void PanelDF::half_batch(const double* coeff, size_t ldc, size_t ncols, double* 
   ++transforms_;
 
   if (apply_j) {
-    // Apply J^{-1/2} in-place using tiny L2-resident thread-local slabs (no full copy).
-    const size_t k_tile = max<size_t>(1, min<size_t>(ncols, (256 * 1024) / max<size_t>(1, q * sizeof(double))));
     const double* jhalf = data2_->data();
     const int tj = (nthreads > 1 && n >= 2) ? min<int>(nthreads, static_cast<int>(n)) : 1;
+#if defined(HAVE_MKL_H) && defined(_OPENMP)
+    // For a large metric, share one wide DGEMM across the worker threads.
+    // Each of the n AO columns contributes ncols consecutive q-vectors.
+    // Reuse the aggregate per-worker scratch budget, capped at 256 columns.
+    if (q >= 2048 && tj >= 8) {
+      const size_t columns = n * ncols;
+      const size_t cap = (size_t(256) * 1024 * tj) / (sizeof(double) * q);
+      const size_t block = min(columns, max<size_t>(1, min<size_t>(256, cap)));
+      vector<double> tmp(q * block);
+      thread_budget::ScopedMklLocalThreads mkl_local(tj);
+      for (size_t j = 0; j < columns; j += block) {
+        const size_t count = min(block, columns - j);
+        double* slice = out + j * q;
+        dgemm_("N", "N", q, count, q, 1.0, jhalf, q, slice, q, 0.0, tmp.data(), q);
+        copy_n(tmp.data(), count * q, slice);
+      }
+      ++whitened_;
+      return;
+    }
+#endif
+    // Small metrics benefit from independent thread-local slabs.
+    const size_t k_tile = max<size_t>(1, min<size_t>(ncols, (256 * 1024) / max<size_t>(1, q * sizeof(double))));
 #ifdef _OPENMP
     #pragma omp parallel num_threads(tj) if (tj > 1)
 #endif
@@ -918,8 +1514,11 @@ void PanelDF::probe() const {
 void PanelDF::print_stats() const {
   fprintf(stderr, "XMS_MEMORY {\"kind\":\"ao_panels\",\"source\":\"%s\",\"width\":%zu,"
           "\"generated\":%llu,\"read_bytes\":%llu,\"write_bytes\":%llu,\"half_transforms\":%llu,"
-          "\"metric_gemms\":%llu,\"dense_ao_blocks\":%zu}\n",
+          "\"metric_gemms\":%llu,\"z_direct_calls\":%llu,\"z_direct_rhs\":%llu,"
+          "\"k_direct_calls\":%llu,\"dense_ao_blocks\":%zu}\n",
           file_.fd < 0 ? "computed" : "file", options_.width,
           (unsigned long long)generated_.load(), (unsigned long long)reads_.load(), (unsigned long long)writes_.load(),
-          (unsigned long long)transforms_.load(), (unsigned long long)whitened_.load(), block_.size());
+          (unsigned long long)transforms_.load(), (unsigned long long)whitened_.load(),
+          (unsigned long long)scratch_->z_direct_calls.load(), (unsigned long long)scratch_->z_direct_rhs.load(),
+          (unsigned long long)scratch_->k_direct_calls.load(), block_.size());
 }

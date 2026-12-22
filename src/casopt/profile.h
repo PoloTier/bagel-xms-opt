@@ -30,6 +30,7 @@ struct CasMacroProfile {
   double micro_half_active = 0.0;
   double micro_coulomb = 0.0;
   double micro_exchange = 0.0;
+  double micro_jk1 = 0.0;
   double micro_q_resp = 0.0;
   double micro_fock_1e = 0.0;
   double micro_aughess = 0.0;
@@ -55,7 +56,7 @@ struct CasMacroProfile {
        << ",vc=" << denom_vc << ",act=" << denom_active << ")"
        << " micro=" << micro_total << "s(hc=" << micro_half_closed
        << ",ha=" << micro_half_active << ",J=" << micro_coulomb
-       << ",K=" << micro_exchange << ",Q=" << micro_q_resp
+       << ",K=" << micro_exchange << ",JK1=" << micro_jk1 << ",Q=" << micro_q_resp
        << ",1e=" << micro_fock_1e << ",ah=" << micro_aughess << ")"
        << " upd=" << orbital_update << "s"
        << " total=" << macro_total << "s"

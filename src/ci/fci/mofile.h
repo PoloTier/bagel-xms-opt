@@ -51,7 +51,8 @@ class MOFile {
     // mo2e is a matrix of sizeij_*sizeij_
     std::shared_ptr<Matrix> mo2e_;
 
-    std::shared_ptr<DFHalfDist> mo2e_1ext_;
+    struct ActiveIntegrals;
+    std::shared_ptr<ActiveIntegrals> active_;
 
     std::shared_ptr<const Matrix> coeff_;
 
@@ -62,7 +63,7 @@ class MOFile {
 
     // this sets mo1e_
     virtual std::shared_ptr<const Matrix> compute_mo1e(const int, const int) = 0;
-    // this sets mo2e_1ext_ (half transformed DF integrals) and returns mo2e IN UNCOMPRESSED FORMAT
+    // Set the active half and return uncompressed two-electron integrals.
     virtual std::shared_ptr<const Matrix> compute_mo2e(const int, const int) = 0;
 
     void compress_and_set(std::shared_ptr<const Matrix> buf1e, std::shared_ptr<const Matrix> buf2e);
@@ -109,8 +110,13 @@ class MOFile {
     std::shared_ptr<const Matrix> core_fock() const { return core_fock_; }
     double core_energy() const { return core_energy_; }
 
-    std::shared_ptr<DFHalfDist> mo2e_1ext() { return mo2e_1ext_; }
-    std::shared_ptr<const DFHalfDist> mo2e_1ext() const { return mo2e_1ext_; }
+    // The original accessor always returns a raw integral. Only consumers
+    // explicitly requesting the white representation can skip the metric.
+    std::shared_ptr<DFHalfDist> mo2e_1ext();
+    std::shared_ptr<const DFHalfDist> mo2e_1ext() const;
+    std::shared_ptr<const DFHalfDist> white_1ext() const;
+    bool has_1ext(size_t norb) const;
+    void release_white_1ext() const;
     void update_1ext_ints(const std::shared_ptr<const Matrix>& coeff);
 
 };

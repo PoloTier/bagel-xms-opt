@@ -386,7 +386,8 @@ inline std::shared_ptr<RotFile> compute_denom_exact_batched(
 
   // Apply auxiliary metric M once to all nw columns ONLY if not using prewhitened L_tri!
   std::vector<double> W_raw;
-  if (!L_tri_packed) {
+  const bool use_q_cache = panel_df && panel_df->has_q_cache();
+  if (!L_tri_packed && !use_q_cache) {
     W_raw.resize(static_cast<size_t>(q) * static_cast<size_t>(nw));
     dgemm_("N", "N", q, nw, q, 1.0, M_ptr, q, W_white.data(), q, 0.0, W_raw.data(), q);
   }
@@ -443,6 +444,8 @@ inline std::shared_ptr<RotFile> compute_denom_exact_batched(
         }
       }
       flush_p();
+    } else if (use_q_cache) {
+      panel_df->contract_q_sources(W_white.data() + static_cast<size_t>(w0)*q, cur, S_chunk.data());
     } else if (panel_df) {
       panel_df->coulomb_batch(W_raw.data() + static_cast<size_t>(w0) * q, static_cast<size_t>(cur), S_chunk.data());
     } else {

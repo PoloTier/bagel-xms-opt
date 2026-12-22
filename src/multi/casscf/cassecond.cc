@@ -271,7 +271,11 @@ void CASSecond::compute() {
     bool fci_exact_this_iter = true;
     {
       const double tx0 = do_prof ? casopt::now_sec() : 0.0;
-      if (iter) fci_->update(coeff_);
+      if (iter) {
+        // update constructs the new Jop before replacing the previous one.
+        if (panel_df && panel_df->has_q_cache()) release_reference_halves();
+        fci_->update(coeff_);
+      }
       const double tx1 = casopt::now_sec();
       if (do_prof) casopt_prof.fci_transform += tx1 - tx0;
       // Adaptive early-macro FCI tolerance (opt-in) & endgame FCI tightening:
@@ -427,8 +431,9 @@ void CASSecond::compute() {
       macro_cache_ptr.reset(new casopt::MacroDFCache());
       macro_cache_ptr->micro_scratch = &micro_scratch;
       if (use_macro_cache) {
+        const auto white = fci_->jop()->white_1ext();
         macro_cache_ptr->build(*geom_, *coeff_, nclosed_, nact_, nvirt_,
-                               half_1j, fci_->jop()->mo2e_1ext(),
+                               half_1j, white ? white : fci_->jop()->mo2e_1ext(), bool(white),
                                fci_->rdm1_av(), fci_->rdm2_av(),
                                casopt_cfg, packed_df.ready ? &packed_df : nullptr,
                                /*need_pair_caches=*/false, /*need_s_qpp=*/false);
@@ -467,6 +472,11 @@ void CASSecond::compute() {
         basin_locked = true;
         fci_exact_this_iter = true;
         fci_->set_thresh(base_fci_thresh);
+        if (panel_df && panel_df->has_q_cache()) {
+          half_1j.reset();
+          macro_cache_ptr.reset();
+          release_reference_halves();
+        }
         const double tx0 = do_prof ? casopt::now_sec() : 0.0;
         fci_->update(coeff_);
         const double tx1 = casopt::now_sec();
@@ -982,12 +992,12 @@ void CASSecond::compute() {
               trot, *coeff_, cfock, afock, qxr_mat,
               /*include_G_terms=*/true,
               [&](const Matrix& Tc, const Matrix& Ta_g, Matrix& Yc, Matrix& Ya) {
-                macro_cache.add_exact_projected_K(*geom_->df(), casopt_cfg,
+                macro_cache.add_exact_projected_JK(*geom_->df(), casopt_cfg,
                                                   packed_df.ready ? &packed_df : nullptr,
                                                   Tc, Ta_g, Yc, Ya,
                                                   do_prof ? &casopt_prof : nullptr);
               },
-              do_prof ? &casopt_prof : nullptr);
+              do_prof ? &casopt_prof : nullptr, /*callback_includes_j=*/true);
         } else {
           sigma = compute_hess_trial(trot, half, halfa, cfock, afock, qxr_mat);
         }
@@ -1199,6 +1209,7 @@ void CASSecond::compute() {
   // this is not needed for energy, but for consistency we want to have this...
   // update construct Jop from scratch
   if (nact_ && external_rdm_.empty()) {
+    if (panel_df && panel_df->has_q_cache()) release_reference_halves();
     fci_->update(coeff_);
     // A3 exact post-semicanonical Givens CI transport verification:
     // verifies orthonormality + 1 exact H'*C audit + ordering + energy invariance,

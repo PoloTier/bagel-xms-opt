@@ -22,9 +22,10 @@ multi-method inputs are outside this cold-start model.
 | `reserve_mib` | Larger of 64 MiB and the sampled cold-process high-water RSS | Node reserve before division among local MPI ranks. Explicit zero removes the reserve. |
 | `dry_run` | `false` | Emit both the resident estimate and projected panel model, then stop before three-index integrals. A valid dry run returns success even if the model refuses the budget. Inspect `plan.feasible`. |
 | `ao_storage` | `resident` | Select dense AO DF, regenerated strips (`computed`), or temporary disk panels (`file`). Panel modes use triangular shell-aligned `PanelDF` (natural Linux OS page cache management, zero `POSIX_FADV_DONTNEED` eviction), require one rank, and support both native CASSCF and `casopt` / batched `Yrs` / Z-CASSCF paths. |
+| `q_cache` | `off` | `memory` or `file` keeps [whitened AO triangles](Q_CACHE.md) for RHF and CASSCF. Requires `ao_storage=computed` or `file` and no `ao_probe`. Check `q_cache_plan.fits_allowance` as well as `plan.feasible` in a dry run. |
 | `ao_tile` | 16 for panels | Positive upper bound on right-hand AO columns. The panel path reserves space for the complete auxiliary dimension and both raw and transformed strips. |
 | `ao_probe` | `false` | With `computed` or `resident`, evaluate the first strip at metric powers 0, −½ and −1, print norms, then stop. The resident reference builds the entire AO DF. Incompatible with `dry_run`. |
-| `scratch_dir`, `scratch_mib` | Omitted | Required together for `file` only. Use an existing writable disk directory and a positive MiB ceiling. The raw file needs exactly `8 q n²` bytes. The file is unlinked on creation. |
+| `scratch_dir`, `scratch_mib` | Omitted | Required together whenever AO or Q storage uses a file. Use an existing writable disk directory and a positive combined MiB ceiling. Each triangular file needs `8 q n(n+1)/2` bytes and is unlinked on creation. |
 | `direct_df` | `false` | Materialize requested MO integral blocks from ordered, whitened pair factors. Uses the generated block consumers on one rank. |
 | `factor_cache_mib` | 256 when direct | Maximum retained factors in MiB. Zero selects recomputation. Valid only with `direct_df=true`. Live input and output work is separate. |
 
@@ -223,6 +224,7 @@ Place `casscf_opt` (`"casscf_opt": { ... }`) inside a `"casscf"` or `"caspt2"` m
 | `active_cache` | `bool` | `true` | `true` / `false` | Caches active-space DF intermediates across micro-iterations within a macro-iteration. |
 | `denominator` | `string` | `"exact_batched"` | `"native"`, `"exact_batched"`, `"fock_diagonal"` | Preconditioner / orbital Hessian diagonal denominator formulation. |
 | `hessian` | `string` | `"df_projected"` | `"native"`, `"df_projected"`, `"thc"` | Micro-Hessian exchange contraction backend (`"df_projected"` is exact). |
+| `k_panel_mode` | `string` | `"auto"` | `"auto"`, `"half"`, `"direct"` | [Projected exchange term 2](CASSCF_DIRECT_DF.md) on cold PanelDF. Auto prefers a Q cache, then direct contraction for computed panels with a half transform above 2 GiB. |
 
 ### 3.2 Macro-Optimizer & Coupled CI Schur Complement
 
@@ -264,6 +266,7 @@ Place `casscf_opt` (`"casscf_opt": { ... }`) inside a `"casscf"` or `"caspt2"` m
 | Key | Type | Default (`enabled: true`) | Allowed Values / Bounds | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `z_operator` | `string` | `"df_cached"` | `"native"`, `"df_cached"` | Cached DF-projected Z-CASSCF sigma operator (`"df_cached"` avoids redundant AO/MO half-transformations). |
+| `z_panel_mode` | `string` | `"auto"` | `"auto"`, `"half"`, `"direct"` | [Z orbital term 1](CASSCF_DIRECT_DF.md) on cold PanelDF. Auto tries direct contraction with computed panels or a file-backed half transform above 2 GiB. |
 | `z_solver` | `string` | `"linear_rm"` | `"linear_rm"`, `"fgmres"` | Single-RHS Z-CASSCF linear solver backend. |
 | `z_batch` | `string` | `"auto"` | `"auto"`, `"on"`, `"off"`, `"check"` | Multi-RHS Exact Block-FGMRES `CPCASSCF::solve_batch` + multi-lane (`L = 1..8`) SIMD Native CSF Z-action across multiple gradient/NACME targets. `"check"` compares batched vs sequential solutions. |
 | `z_preconditioner` | `string` | `"diagonal"` | `"diagonal"`, `"thc"` | Preconditioner for Z-CASSCF linear solves. |

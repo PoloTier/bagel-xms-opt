@@ -25,6 +25,7 @@
 
 #include <fstream>
 #include <src/scf/hf/fock.h>
+#include <src/df/ao_panels.h>
 #include <src/ci/fci/native_csf/native_context.h>
 #include <src/multi/casscf/casscf.h>
 #include <src/multi/casscf/qvec.h>
@@ -48,6 +49,14 @@ CASSCF::CASSCF(shared_ptr<const PTree> idat, const shared_ptr<const Geometry> ge
     ref_ = nullptr;
 
   if (!ref_) {
+    // Only conv_to_ref() is consumed here. A standalone RHF gradient
+    // still needs the saved half, but the CASSCF initializer does not.
+    const auto* panels = dynamic_cast<const xms_memory::PanelDF*>(geom->df().get());
+    if (panels && panels->has_q_cache() && idat->get<bool>("_gradient", false)) {
+      auto init = make_shared<PTree>(*idat);
+      init->erase("_gradient");
+      idat = init;
+    }
     auto scf = make_shared<RHF>(idat, geom);
     scf->compute();
     ref_ = scf->conv_to_ref();
@@ -184,8 +193,22 @@ void CASSCF::common_init() {
 }
 
 
-CASSCF::~CASSCF() {
+void CASSCF::release_reference_halves() const {
+  if (fci_ && fci_->jop()) {
+    fci_->jop()->release_white_1ext();
+    if (auto core = dynamic_pointer_cast<const Fock<1>>(fci_->jop()->core_fock()))
+      core->release_half();
+  }
+}
 
+CASSCF::~CASSCF() {
+  // CASPT2 may retain fci_ and the core Fock matrix after the reference.
+  // Neither the last closed half nor the Q cache is needed by that driver.
+  const auto* panels = geom_ ? dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get()) : nullptr;
+  if (panels && panels->has_q_cache()) {
+    release_reference_halves();
+    panels->release_q_cache();
+  }
 }
 
 

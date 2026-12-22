@@ -27,12 +27,25 @@
 #include <algorithm>
 #include <cmath>
 #include <src/ci/fci/mofile.h>
+#include <src/df/ao_panels.h>
+#include <src/util/parallel/xms_memory_budget.h>
+#include <src/util/parallel/xms_memory_plan.h>
 #include <src/scf/hf/fock.h>
 #include <src/util/f77.h>
 #include <src/util/prim_op.h>
 
 using namespace std;
 using namespace bagel;
+
+
+// A raw consumer can run long after the reference Q cache has been
+// released. Keep the current active orbitals so its raw half is always
+// reproducible without inverting the (possibly rank deficient) metric.
+struct MOFile::ActiveIntegrals {
+  shared_ptr<DFHalfDist> raw, white;
+  shared_ptr<const Matrix> orbitals;
+  mutex raw_mutex;
+};
 
 
 MOFile::MOFile(const shared_ptr<const Reference> ref, const string method)
@@ -60,10 +73,18 @@ void MOFile::init(const int nstart, const int nfence, const bool store) {
   // first compute all the AO integrals in core
   nocc_ = nfence - nstart;
 
+  active_ = make_shared<ActiveIntegrals>();
   // core energy is set here
   if (nstart != 0) {
     shared_ptr<const Matrix> hcore = ref_->hcore() ? ref_->hcore() : make_shared<Hcore>(geom_);
-    core_fock_ = make_shared<Fock<1>>(geom_, hcore, nullptr, coeff_->slice(0,nstart), /*grad*/store, /*rhf*/true);
+    const auto* panels = dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get());
+    if (store && nocc_ > 0 && panels && panels->has_q_cache() &&
+        static_cast<size_t>(nfence) <= xms_memory::sizing::lp64 / max(panels->naux(), panels->nbasis0())) {
+      active_->orbitals = make_shared<Matrix>(coeff_->slice(nstart, nfence));
+      core_fock_ = make_shared<Fock<1>>(geom_, hcore, coeff_->slice(0,nfence), nstart, active_->white);
+    } else {
+      core_fock_ = make_shared<Fock<1>>(geom_, hcore, nullptr, coeff_->slice(0,nstart), store, true);
+    }
     shared_ptr<const Matrix> den = coeff_->form_density_rhf(nstart);
     core_energy_ = (*den * (*hcore+*core_fock_)).trace() * 0.5;
   } else {
@@ -75,7 +96,7 @@ void MOFile::init(const int nstart, const int nfence, const bool store) {
   shared_ptr<const Matrix> buf1e = compute_mo1e(nstart, nfence);
 
   // two electron part.
-  // this fills mo2e_1ext_ and returns buf2e which is an ii/ii quantity
+  // Return the active ii/ii quantity.
   shared_ptr<const Matrix> buf2e = compute_mo2e(nstart, nfence);
 
   compress_and_set(buf1e, buf2e);
@@ -121,10 +142,50 @@ void MOFile::compress_and_set(shared_ptr<const Matrix> buf1e, shared_ptr<const M
 }
 
 
+shared_ptr<DFHalfDist> MOFile::mo2e_1ext() {
+  return const_pointer_cast<DFHalfDist>(static_cast<const MOFile&>(*this).mo2e_1ext());
+}
+
+
+shared_ptr<const DFHalfDist> MOFile::mo2e_1ext() const {
+  if (!active_) return nullptr;
+  lock_guard<mutex> lock(active_->raw_mutex);
+  if (!active_->raw && active_->orbitals)
+    active_->raw = geom_->df()->compute_half_transform(*active_->orbitals);
+  return active_->raw;
+}
+
+
+shared_ptr<const DFHalfDist> MOFile::white_1ext() const {
+  return active_ ? active_->white : nullptr;
+}
+
+
+bool MOFile::has_1ext(size_t norb) const {
+  if (!active_) return false;
+  if (active_->orbitals) return active_->orbitals->mdim() == norb;
+  return active_->raw && active_->raw->nocc() == norb;
+}
+
+
+void MOFile::release_white_1ext() const {
+  if (active_) active_->white.reset();
+}
+
+
 void MOFile::update_1ext_ints(const shared_ptr<const Matrix>& coeff) {
-  assert(mo2e_1ext_->nocc() == nocc_);
-  assert(coeff->ndim() == nocc_);
-  mo2e_1ext_ = mo2e_1ext_->transform_occ(coeff);
+  assert(has_1ext(nocc_) && coeff->ndim() == nocc_);
+  if (active_->white) {
+    // transform_occ allocates a fresh block. Keep the old reservation alive
+    // until the new, already materialized half replaces the previous one.
+    auto charge = make_shared<xms_memory::Workspace>(xms_memory::sizing::fp64(
+        {geom_->df()->naux(), static_cast<size_t>(coeff->mdim()), geom_->df()->nbasis0()}));
+    auto rotated = active_->white->transform_occ(coeff);
+    charge->materialized();
+    active_->white = shared_ptr<DFHalfDist>(rotated.get(), [charge,rotated](DFHalfDist*) {});
+  }
+  if (active_->orbitals) active_->orbitals = make_shared<Matrix>(*active_->orbitals * *coeff);
+  if (active_->raw) active_->raw = active_->raw->transform_occ(coeff);
 }
 
 
@@ -139,6 +200,11 @@ shared_ptr<const Matrix> Jop::compute_mo2e(const int nstart, const int nfence) {
   assert(nfence-nstart > 0);
   const MatView cdata = coeff_->slice(nstart, nfence);
 
+  if (active_->white) {
+    auto full = active_->white->compute_second_transform(cdata);
+    return full->form_4index(full, 1.0);
+  }
+
   // first half transformation
   shared_ptr<DFHalfDist> half = geom_->df()->compute_half_transform(cdata);
 
@@ -152,7 +218,7 @@ shared_ptr<const Matrix> Jop::compute_mo2e(const int nstart, const int nfence) {
   }
 
   // we want to store half-transformed quantity for latter convenience
-  mo2e_1ext_ = half;
+  active_->raw = half;
 
   // assembles (ii|ii) = (ii|D)(D|ii)
   return buf->form_4index(buf, 1.0);

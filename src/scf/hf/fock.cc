@@ -9,6 +9,8 @@
 #include <src/casopt/df_store.h>
 #include <src/df/ao_panels.h>
 #include <src/util/f77.h>
+#include <src/util/parallel/xms_memory_budget.h>
+#include <src/util/parallel/xms_memory_plan.h>
 #include <vector>
 
 using namespace std;
@@ -195,10 +197,59 @@ void Fock<DF>::fock_two_electron_part(shared_ptr<const Matrix> den_ex) {
   }
   if (nocc == 0) return;
 
+  // The exchange density may differ from the Coulomb density. Only use
+  // its retained eigenvectors for K, keeping the original J contraction.
+  const auto* panels = dynamic_cast<const xms_memory::PanelDF*>(df.get());
+  if (panels && density_ && panels->try_add_cached_fock(coeff->data(), nocc, 0.5, 1.0,
+                                                        this->data(), nullptr, density_->data()))
+    return;
   shared_ptr<DFHalfDist> half = build_whitened_half_fock(df, coeff->slice(0, nocc));
   *this += *half->form_2index(half, -0.5);
   half.reset();
   *this += *df->compute_Jop(density_);
+}
+
+
+namespace {
+// The block owns its reservation, including when a consumer retains a
+// reference beyond the lifetime of the Fock or the active-space integrals.
+struct SavedHalf {
+  shared_ptr<xms_memory::Workspace> charge;
+  shared_ptr<DFBlock> block;
+
+  SavedHalf(const xms_memory::PanelDF& panels, size_t cols) {
+    if (!cols) return;
+    const size_t q = panels.naux(), n = panels.nbasis0();
+    charge = make_shared<xms_memory::Workspace>(xms_memory::sizing::fp64({q, cols, n}));
+    block = shared_ptr<DFBlock>(new DFBlock(panels.aux_dist(), panels.aux_dist(), q, cols, n, 0, 0, 0),
+                                [owner=charge](DFBlock* b) { delete b; });
+  }
+  double* data() const { return block ? block->data() : nullptr; }
+  shared_ptr<DFHalfDist> finish(const shared_ptr<const DFDist>& df) const {
+    charge->materialized();
+    auto h = make_shared<DFHalfDist>(df, static_cast<int>(block->b1size()));
+    h->add_block(block);
+    return h;
+  }
+};
+}
+
+template<int DF>
+bool Fock<DF>::cached_fock(const MatView coeff, size_t closed, double scale_ex, double scale_coulomb,
+                           shared_ptr<DFHalfDist>* active) {
+  const auto df = geom_->df();
+  const auto* panels = dynamic_cast<const xms_memory::PanelDF*>(df.get());
+  if (!panels || !panels->has_q_cache()) return false;
+  const size_t q = panels->naux(), n = panels->nbasis0(), cols = coeff.extent(1);
+  if (coeff.extent(0) != n || !closed || closed > cols || cols > xms_memory::sizing::lp64/q ||
+      cols > xms_memory::sizing::lp64/n || (cols > closed) != bool(active)) return false;
+  const Matrix oc(coeff);
+  SavedHalf core(*panels, store_half_ ? closed : 0), extra(*panels, cols-closed);
+  if (!panels->try_add_cached_fock(oc.data(), closed, scale_ex, scale_coulomb, this->data(),
+                                    core.data(), nullptr, cols-closed, extra.data())) return false;
+  if (store_half_) half_ = core.finish(df);
+  if (active) *active = extra.finish(df);
+  return true;
 }
 
 
@@ -208,6 +259,10 @@ void Fock<DF>::fock_two_electron_part_with_coeff(const MatView ocoeff, const boo
 
   Timer pdebug(3);
   shared_ptr<const DFDist> df = geom_->df();
+
+  if (rhf && scale_exchange != 0.0 &&
+      cached_fock(ocoeff, ocoeff.extent(1), scale_exchange, scale_coulomb, nullptr))
+    return;
 
   // Fast exact path using geometry-lifetime PackedWhitenedDF (eliminates 237.7 GF apply_J per macro!)
   if (scale_exchange != 0.0 && rhf && mpi__->size() == 1 && df && df->block().size() == 1) {

@@ -39,9 +39,12 @@ class Fock : public Fock_base {
     void fock_two_electron_part(std::shared_ptr<const Matrix> den = nullptr);
     void fock_two_electron_part_with_coeff(const MatView coeff, const bool rhf, const double scale_ex, const double scale_coulomb);
 
+    bool cached_fock(const MatView coeff, size_t closed, double scale_ex, double scale_coulomb,
+                     std::shared_ptr<DFHalfDist>* active);
+
     // when DF gradients are requested
     bool store_half_;
-    std::shared_ptr<DFHalfDist> half_;
+    mutable std::shared_ptr<DFHalfDist> half_;
 
   private:
     // serialization
@@ -53,6 +56,16 @@ class Fock : public Fock_base {
 
   public:
     Fock() { }
+    // A single Q pass computes the core operator and two disjoint halves.
+    template<int DF1 = DF, class = typename std::enable_if<DF1==1>::type>
+    Fock(std::shared_ptr<const Geometry> a, std::shared_ptr<const Matrix> prev,
+         const MatView occupied, size_t closed, std::shared_ptr<DFHalfDist>& active)
+     : Fock_base(a,prev,nullptr), store_half_(true) {
+      if (!cached_fock(occupied, closed, 1.0, 1.0, &active))
+        throw std::logic_error("invalid joint core and active Q transform");
+      fock_one_electron_part();
+    }
+
     // Fock operator for DF cases
     template<int DF1 = DF, class = typename std::enable_if<DF1==1>::type>
     Fock(std::shared_ptr<const Geometry> a, std::shared_ptr<const Matrix> prev, std::shared_ptr<const Matrix> den,
@@ -83,6 +96,9 @@ class Fock : public Fock_base {
     }
 
     std::shared_ptr<DFHalfDist> half() const { return half_; }
+    // Drop our reference after the last orbital step. Existing borrowers
+    // retain both the block and its memory reservation.
+    void release_half() const noexcept { half_.reset(); }
 };
 
 // specialized for non-DF cases

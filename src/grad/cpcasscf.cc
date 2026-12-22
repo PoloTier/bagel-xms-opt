@@ -321,7 +321,7 @@ bool can_reuse_native_kh(const shared_ptr<KnowlesHandy>& kh,
   if (nact <= 0 || nstate <= 0)
     return false;
   if (!kh->jop() || kh->jop()->hz() || !kh->jop()->coeff() || !kh->jop()->core_fock() ||
-      !kh->jop()->mo2e_1ext() || kh->jop()->mo2e_1ext()->nocc() != static_cast<size_t>(nact) ||
+      !kh->jop()->has_1ext(static_cast<size_t>(nact)) ||
       !kh->denom() || !kh->det() || !kh->det()->compress())
     return false;
   if (kh->norb() != nact || kh->ncore() != nclosed || static_cast<int>(kh->energy().size()) != nstate)
@@ -891,7 +891,7 @@ z_memory::Problem z_problem(size_t n, size_t m, size_t q, size_t occupied,
       : product({ci,a,a});
   // Per-state reference pairs, occupied DF caches (fullb + fulld on PanelDF;
   // + fulld_J on dense DFDist), bounded Term-1 buffer (<= 2 GiB chunked
-  // PanelDF::half_batch on PanelDF; <= 32 MiB P_slab on dense DFDist),
+  // direct tiles or half_batch on PanelDF; <= 32 MiB P_slab on dense DFDist),
   // and all retained results across target tiles.
   const auto output = sum({2*mm,z,product({a,a}),product({a,a,a,a})});
   const auto p_slab_fixed = std::min<z_memory::Bytes>(product({q,occupied,n}), 4ULL * 1024ULL * 1024ULL);
@@ -6257,22 +6257,26 @@ shared_ptr<Htilde> CPCASSCF::complete_orbital_sigma(const shared_ptr<const Matri
                1.0, buf.data(), static_cast<int>(nbas));
       }
     } else if (const auto* panel_df = dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get())) {
-      // Bounded <= 2 GiB j-chunked PanelDF::half_batch(..., apply_j=true) contracted directly
-      // with zc->fulld (1 pass when half <= 2 GiB; strictly <= 2 GiB on 2TPE).
-      const size_t naux = zc->naux, nbas = zc->nbasis, nocc = zc->nocca;
-      const size_t kTerm1PanelCap = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-      const size_t col_bytes = std::max<size_t>(1, sizeof(double) * naux * nbas);
-      const size_t bj = std::max<size_t>(1, std::min<size_t>(nocc, kTerm1PanelCap / col_bytes));
-      const double* fd_ptr = zc->fulld->block(0)->data();
-      vector<double> H_buf(naux * bj * nbas);
-      for (size_t j0 = 0; j0 < nocc; j0 += bj) {
-        const size_t cur_bj = std::min<size_t>(bj, nocc - j0);
-        panel_df->half_batch(ocz0.element_ptr(0, static_cast<int>(j0)), ocz0.ndim(), cur_bj, H_buf.data(), /*apply_j=*/true);
-        dgemm_("T", "N",
-               static_cast<int>(nbas), static_cast<int>(nocc), static_cast<int>(naux * cur_bj),
-               2.0, H_buf.data(), static_cast<int>(naux * cur_bj),
-               fd_ptr + naux * j0, static_cast<int>(naux * nocc),
-               1.0, buf.data(), static_cast<int>(nbas));
+      if (ocz0.ndim() != zc->nbasis ||
+          !panel_df->try_add_z_response(1, zc->nocca, ocz0.data(), zc->fulld->block(0)->data(),
+                                        buf.data(), xms_memory::z_panel_mode())) {
+        // Bounded <= 2 GiB j-chunked PanelDF::half_batch(..., apply_j=true) contracted directly
+        // with zc->fulld (1 pass when half <= 2 GiB; strictly <= 2 GiB on 2TPE).
+        const size_t naux = zc->naux, nbas = zc->nbasis, nocc = zc->nocca;
+        const size_t kTerm1PanelCap = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        const size_t col_bytes = std::max<size_t>(1, sizeof(double) * naux * nbas);
+        const size_t bj = std::max<size_t>(1, std::min<size_t>(nocc, kTerm1PanelCap / col_bytes));
+        const double* fd_ptr = zc->fulld->block(0)->data();
+        vector<double> H_buf(naux * bj * nbas);
+        for (size_t j0 = 0; j0 < nocc; j0 += bj) {
+          const size_t cur_bj = std::min<size_t>(bj, nocc - j0);
+          panel_df->half_batch(ocz0.element_ptr(0, static_cast<int>(j0)), ocz0.ndim(), cur_bj, H_buf.data(), /*apply_j=*/true);
+          dgemm_("T", "N",
+                 static_cast<int>(nbas), static_cast<int>(nocc), static_cast<int>(naux * cur_bj),
+                 2.0, H_buf.data(), static_cast<int>(naux * cur_bj),
+                 fd_ptr + naux * j0, static_cast<int>(naux * nocc),
+                 1.0, buf.data(), static_cast<int>(nbas));
+        }
       }
     } else {
       shared_ptr<const DFHalfDist> tmp1 = apply_J_half_fast(geom_->df()->compute_half_transform(ocz0));
@@ -6840,56 +6844,59 @@ vector<shared_ptr<Htilde>> CPCASSCF::complete_orbital_sigma_batch(
                1.0, buf_batch.data(), static_cast<int>(nbas));
       }
     } else if (const auto* panel_df = dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get())) {
-      // Single batched triangular PanelDF::half_batch pass across chunks of B vectors when
-      // one_half_bytes <= 2 GiB; otherwise bounded <= 2 GiB j-chunked half_batch per target.
-      const size_t qnocc = naux * nocc;
-      const size_t one_half_bytes = sizeof(double) * qnocc * nbas;
-      const size_t kTerm1PanelCap = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-      const double* fd_ptr = zc->fulld->block(0)->data();
-      if (one_half_bytes > kTerm1PanelCap) {
-        const size_t col_bytes = std::max<size_t>(1, sizeof(double) * naux * nbas);
-        const size_t bj = std::max<size_t>(1, std::min<size_t>(nocc, kTerm1PanelCap / col_bytes));
-        vector<double> H_buf(naux * bj * nbas);
-        for (size_t b = 0; b < B; ++b) {
-          const double* ocz_b = ocz0_batch.data() + b * nbas * nocc;
-          double* out_b = buf_batch.data() + b * nbas * nocc;
-          for (size_t j0 = 0; j0 < nocc; j0 += bj) {
-            const size_t cur_bj = std::min<size_t>(bj, nocc - j0);
-            panel_df->half_batch(ocz_b + j0 * nbas, nbas, cur_bj, H_buf.data(), /*apply_j=*/true);
-            dgemm_("T", "N",
-                   static_cast<int>(nbas), static_cast<int>(nocc), static_cast<int>(naux * cur_bj),
-                   2.0, H_buf.data(), static_cast<int>(naux * cur_bj),
-                   fd_ptr + naux * j0, static_cast<int>(qnocc),
-                   1.0, out_b, static_cast<int>(nbas));
+      if (!panel_df->try_add_z_response(B, nocc, ocz0_batch.data(), zc->fulld->block(0)->data(),
+                                        buf_batch.data(), xms_memory::z_panel_mode())) {
+        // Single batched triangular PanelDF::half_batch pass across chunks of B vectors when
+        // one_half_bytes <= 2 GiB; otherwise bounded <= 2 GiB j-chunked half_batch per target.
+        const size_t qnocc = naux * nocc;
+        const size_t one_half_bytes = sizeof(double) * qnocc * nbas;
+        const size_t kTerm1PanelCap = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        const double* fd_ptr = zc->fulld->block(0)->data();
+        if (one_half_bytes > kTerm1PanelCap) {
+          const size_t col_bytes = std::max<size_t>(1, sizeof(double) * naux * nbas);
+          const size_t bj = std::max<size_t>(1, std::min<size_t>(nocc, kTerm1PanelCap / col_bytes));
+          vector<double> H_buf(naux * bj * nbas);
+          for (size_t b = 0; b < B; ++b) {
+            const double* ocz_b = ocz0_batch.data() + b * nbas * nocc;
+            double* out_b = buf_batch.data() + b * nbas * nocc;
+            for (size_t j0 = 0; j0 < nocc; j0 += bj) {
+              const size_t cur_bj = std::min<size_t>(bj, nocc - j0);
+              panel_df->half_batch(ocz_b + j0 * nbas, nbas, cur_bj, H_buf.data(), /*apply_j=*/true);
+              dgemm_("T", "N",
+                     static_cast<int>(nbas), static_cast<int>(nocc), static_cast<int>(naux * cur_bj),
+                     2.0, H_buf.data(), static_cast<int>(naux * cur_bj),
+                     fd_ptr + naux * j0, static_cast<int>(qnocc),
+                     1.0, out_b, static_cast<int>(nbas));
+            }
           }
-        }
-      } else {
-        size_t half_cap = kTerm1PanelCap;
-        if (auto* ledger = xms_memory::ledger()) {
-          const size_t avail = ledger->available();
-          half_cap = std::min<size_t>(half_cap, avail / 4);
-        }
-        const size_t lp64_b = std::max<size_t>(1, imax / std::max<size_t>(1, qnocc));
-        const size_t b_chunk = std::max<size_t>(1, std::min<size_t>({B, lp64_b, half_cap / std::max<size_t>(1, one_half_bytes)}));
-        for (size_t b0 = 0; b0 < B; b0 += b_chunk) {
-          const size_t cur_b = std::min<size_t>(b_chunk, B - b0);
-          const size_t cur_cols = cur_b * nocc;
-          const size_t h_elems = naux * cur_cols * nbas;
-          unique_ptr<xms_memory::Workspace> h_work;
-          if (xms_memory::enabled() && cur_b > 1)
-            h_work.reset(new xms_memory::Workspace(sizeof(double) * (cur_b - 1) * qnocc * nbas));
-          vector<double> H_chunk(h_elems);
-          if (h_work) h_work->materialized();
-          panel_df->half_batch(ocz0_batch.data() + b0 * nbas * nocc, nbas, cur_cols, H_chunk.data(), /*apply_j=*/true);
-          const int ld_h = static_cast<int>(naux * cur_cols);
-          const int i_nbas = static_cast<int>(nbas);
-          const int i_nocc = static_cast<int>(nocc);
-          const int i_qnocc = static_cast<int>(qnocc);
-          for (size_t db = 0; db < cur_b; ++db) {
-            dgemm_("T", "N", i_nbas, i_nocc, i_qnocc,
-                   2.0, H_chunk.data() + db * qnocc, ld_h,
-                   fd_ptr, i_qnocc,
-                   1.0, buf_batch.data() + (b0 + db) * nbas * nocc, i_nbas);
+        } else {
+          size_t half_cap = kTerm1PanelCap;
+          if (auto* ledger = xms_memory::ledger()) {
+            const size_t avail = ledger->available();
+            half_cap = std::min<size_t>(half_cap, avail / 4);
+          }
+          const size_t lp64_b = std::max<size_t>(1, imax / std::max<size_t>(1, qnocc));
+          const size_t b_chunk = std::max<size_t>(1, std::min<size_t>({B, lp64_b, half_cap / std::max<size_t>(1, one_half_bytes)}));
+          for (size_t b0 = 0; b0 < B; b0 += b_chunk) {
+            const size_t cur_b = std::min<size_t>(b_chunk, B - b0);
+            const size_t cur_cols = cur_b * nocc;
+            const size_t h_elems = naux * cur_cols * nbas;
+            unique_ptr<xms_memory::Workspace> h_work;
+            if (xms_memory::enabled() && cur_b > 1)
+              h_work.reset(new xms_memory::Workspace(sizeof(double) * (cur_b - 1) * qnocc * nbas));
+            vector<double> H_chunk(h_elems);
+            if (h_work) h_work->materialized();
+            panel_df->half_batch(ocz0_batch.data() + b0 * nbas * nocc, nbas, cur_cols, H_chunk.data(), /*apply_j=*/true);
+            const int ld_h = static_cast<int>(naux * cur_cols);
+            const int i_nbas = static_cast<int>(nbas);
+            const int i_nocc = static_cast<int>(nocc);
+            const int i_qnocc = static_cast<int>(qnocc);
+            for (size_t db = 0; db < cur_b; ++db) {
+              dgemm_("T", "N", i_nbas, i_nocc, i_qnocc,
+                     2.0, H_chunk.data() + db * qnocc, ld_h,
+                     fd_ptr, i_qnocc,
+                     1.0, buf_batch.data() + (b0 + db) * nbas * nocc, i_nbas);
+            }
           }
         }
       }

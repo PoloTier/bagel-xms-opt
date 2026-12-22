@@ -11,6 +11,9 @@
 #include <src/util/f77.h>
 #include <src/util/math/matrix.h>
 #include <src/util/parallel/thread_budget.h>
+#include <src/util/parallel/xms_memory_trace.h>
+#include <src/util/parallel/xms_memory_budget.h>
+#include <src/util/parallel/xms_memory_plan.h>
 #include <src/wfn/geometry.h>
 #include <src/wfn/rdm.h>
 
@@ -26,6 +29,8 @@ namespace casopt {
 // Geometry-lifetime reusable micro-Hessian scratch buffers (freed right after CASSCF!).
 // Eliminates hundreds of GiB of per-micro std::vector mmap / serial page-fault zeroing / munmap.
 struct CasMicroScratch {
+  std::shared_ptr<xms_memory::Workspace> joint_charge;
+  std::vector<double> joint_pairs;  // q * (c+a)^2, transposed in place
   std::vector<double> ht_qno;   // (q * n * o)
   std::vector<double> m_cc;     // (q * c * c)
   std::vector<double> m_cc_sw;  // (q * c * c)
@@ -42,7 +47,20 @@ struct CasMicroScratch {
     return buf.data();
   }
 
+  double* joint_workspace(size_t count) {
+    if (joint_pairs.size() < count) {
+      std::vector<double>().swap(joint_pairs);
+      joint_charge.reset();
+      joint_charge = std::make_shared<xms_memory::Workspace>(xms_memory::sizing::fp64({count}));
+      joint_pairs.resize(count);
+      joint_charge->materialized();
+    }
+    return joint_pairs.data();
+  }
+
   void release() {
+    std::vector<double>().swap(joint_pairs);
+    joint_charge.reset();
     std::vector<double>().swap(ht_qno);
     std::vector<double>().swap(m_cc);
     std::vector<double>().swap(m_cc_sw);
@@ -88,6 +106,10 @@ struct MacroDFCache {
   //   rhs_a_qc((Q, s), u) = ML_CA(Q, s, u)   for 0 <= s < c                               [(q*c) x a]
   std::vector<double> rhs_c_qo;
   std::vector<double> rhs_a_qc;
+  // For automatic Q contraction, the occupied weights are column-major
+  // within Q and fixed for the lifetime of this macro iteration.
+  std::shared_ptr<xms_memory::Workspace> weights_charge;
+  std::unique_ptr<double[]> q_weights;
   // Precomputed Q'' kernel S_Qpp(mu, nu, t + a*u) = sum_Q L(Q, mu, nu) * L_AA_G(Q, t, u)
   std::vector<double> S_Qpp;    // (n * n * a * a)
 
@@ -111,7 +133,7 @@ struct MacroDFCache {
   void build(const Geometry& geom, const Matrix& coeff,
              const int nclosed, const int nact, const int nvirt,
              const std::shared_ptr<const DFHalfDist>& half_1j,
-             const std::shared_ptr<const DFHalfDist>& mo2e_1ext_raw,
+             const std::shared_ptr<const DFHalfDist>& active_half, bool white_active,
              const std::shared_ptr<const RDM<1>>& rdm1_av,
              const std::shared_ptr<const RDM<2>>& rdm2_av,
              const CasOptConfig& cfg,
@@ -142,9 +164,11 @@ struct MacroDFCache {
     LA.resize(static_cast<size_t>(q) * static_cast<size_t>(a) * static_cast<size_t>(n));
     if (packed_df && packed_df->ready) {
       packed_df->half_transform(A_ptr, ldC, a, cfg.df_aux_tile, LA.data());
+    } else if (white_active) {
+      std::copy_n(active_half->block(0)->data(), LA.size(), LA.data());
     } else {
       // Apply M once to raw mo2e_1ext (q x a*n)
-      const double* BA_raw = mo2e_1ext_raw->block(0)->data();
+      const double* BA_raw = active_half->block(0)->data();
       dgemm_("N", "N", q, a * n, q, 1.0, M_ptr, q, BA_raw, q, 0.0, LA.data(), q);
     }
 
@@ -185,6 +209,8 @@ struct MacroDFCache {
       std::vector<double> Ja(static_cast<size_t>(n) * static_cast<size_t>(n));
       if (packed_df && packed_df->ready) {
         packed_df->contract_sources_white(rho_a.data(), 1, cfg.df_pair_tile, Ja.data());
+      } else if (panel_df && panel_df->has_q_cache()) {
+        panel_df->contract_q_sources(rho_a.data(), 1, Ja.data());
       } else {
         std::vector<double> rho_raw(static_cast<size_t>(q));
         dgemv_("N", q, q, 1.0, M_ptr, q, rho_a.data(), 1, 0.0, rho_raw.data(), 1);
@@ -217,19 +243,52 @@ struct MacroDFCache {
 
   void build_pair_caches(const Geometry& geom, const Matrix& coeff,
                          const PackedWhitenedDF* packed_df = nullptr) {
-    if (c == 0 || !L_CC.empty()) return;
+    if (c == 0 || !L_CC.empty() || q_weights) return;
     const int ldC = coeff.ndim();
     const double* C_ptr = coeff.element_ptr(0, 0);
     const double* A_ptr = coeff.element_ptr(0, c);
     const double* M_ptr = geom.df()->data2()->data();
     const int qc = q * c;
     const int qa = q * a;
-    L_CC.resize(static_cast<size_t>(q) * static_cast<size_t>(c) * static_cast<size_t>(c));
-    dgemm_("N", "N", qc, c, n, 1.0, LC, qc, C_ptr, ldC, 0.0, L_CC.data(), qc);
+    const auto* panels = dynamic_cast<const xms_memory::PanelDF*>(geom.df().get());
+    const bool white = panels && panels->has_q_cache() &&
+                       xms_memory::k_panel_mode() == xms_memory::PanelMode::automatic;
+    const bool pack = white && a > 0 && a <= c && o <= std::numeric_limits<int>::max()/q &&
+                      o <= std::numeric_limits<int>::max()/n;
+    // L_CC is dead as soon as W has been packed. Use the joint J/K1
+    // workspace for this product instead of holding another q*c*c array.
+    if (!pack) L_CC.resize(size_t(qc)*c);
+    const size_t count = pack ? xms_memory::sizing::product({size_t(q), size_t(o), size_t(o)}) : 0;
+    double* cc = pack ? get_scratch().joint_workspace(count) : L_CC.data();
+    dgemm_("N", "N", qc, c, n, 1.0, LC, qc, C_ptr, ldC, 0.0, cc, qc);
     L_CA.resize(static_cast<size_t>(q) * static_cast<size_t>(c) * static_cast<size_t>(a));
     dgemm_("N", "N", qc, a, n, 1.0, LC, qc, A_ptr, ldC, 0.0, L_CA.data(), qc);
     L_AC.resize(static_cast<size_t>(q) * static_cast<size_t>(a) * static_cast<size_t>(c));
     dgemm_("N", "N", qa, c, n, 1.0, LA.data(), qa, C_ptr, ldC, 0.0, L_AC.data(), qa);
+    if (pack) {
+      weights_charge = std::make_shared<xms_memory::Workspace>(xms_memory::sizing::fp64({count}));
+      q_weights.reset(new double[count]);
+      const int workers = thread_budget::worker_threads();
+#ifdef _OPENMP
+      #pragma omp parallel for schedule(static) num_threads(workers) if(workers > 1 && !omp_in_parallel())
+#endif
+      for (int first = 0; first < q; first += 32) {
+        const int width = std::min(32, q-first);
+        for (int j = 0; j < o; ++j) {
+          for (int i = 0; i < o; ++i) {
+            const double* src = j < c ?
+                (i < c ? cc + size_t(qc)*j + size_t(q)*i : L_AC.data() + size_t(qa)*j + size_t(q)*(i-c)) :
+                (i < c ? L_CA.data() + size_t(qc)*(j-c) + size_t(q)*i : nullptr);
+            const double scale = i < c && j < c ? 2.0 : 1.0;
+            for (int p = 0; p < width; ++p)
+              q_weights[i + size_t(o)*(j + size_t(o)*(first+p))] = src ? scale*src[first+p] : 0.0;
+          }
+        }
+      }
+      weights_charge->materialized();
+      std::vector<double>().swap(L_AC);
+    }
+    if (white) return;
     std::vector<double> ML_CC(L_CC.size());
     dgemm_("N", "N", q, c * c, q, 1.0, M_ptr, q, L_CC.data(), q, 0.0, ML_CC.data(), q);
     std::vector<double> ML_CA(L_CA.size());
@@ -272,6 +331,8 @@ struct MacroDFCache {
     S_Qpp.resize(static_cast<size_t>(n) * static_cast<size_t>(n) * static_cast<size_t>(na2));
     if (packed_df && packed_df->ready) {
       packed_df->contract_sources_white(L_AA_G.data(), na2, cfg.df_pair_tile, S_Qpp.data());
+    } else if (panel_df && panel_df->has_q_cache()) {
+      panel_df->contract_q_sources(L_AA_G.data(), na2, S_Qpp.data());
     } else {
       std::vector<double> W_raw(static_cast<size_t>(q) * static_cast<size_t>(na2));
       dgemm_("N", "N", q, na2, q, 1.0, M_ptr, q, L_AA_G.data(), q, 0.0, W_raw.data(), q);
@@ -487,15 +548,91 @@ struct MacroDFCache {
     if (prof) prof->micro_exchange += now_sec() - t0;
   }
 
-  // Exact projected exchange (Term 1 + Term 2):
+  // For each auxiliary row let U=[LC,LA], T=[Tc,Ta_g]. Both J and the
+  // first exchange term use M=U^T T. J needs only the two diagonal traces,
+  // K needs the transposed occupied pairs. Keep Q contiguous and replace M
+  // by the combined weights in place, so LC is read only twice.
+  void add_projected_JK1(const Matrix& T, Matrix& Yc, Matrix& Ya, CasMacroProfile* prof) const {
+    const double t0 = prof ? now_sec() : 0.0;
+    const int qc = q*c, qa = q*a;
+    const size_t count = xms_memory::sizing::product({size_t(q), size_t(o), size_t(o)});
+    double* mc = get_scratch().joint_workspace(count);
+    double* ma = mc + size_t(qc)*o;
+    dgemm_("N", "N", qc, o, n, 1.0, LC, qc, T.data(), n, 0.0, mc, qc);
+    dgemm_("N", "N", qa, o, n, 1.0, LA.data(), qa, T.data(), n, 0.0, ma, qa);
+
+    const int wt = thread_budget::worker_threads();
+    // Each nondiagonal CC pair has a single owner. The two mixed blocks
+    // are exchanged in pairs. No active-active exchange appears in K1.
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(wt) if(wt > 1 && !omp_in_parallel() && count >= 16384)
+#endif
+    {
+#ifdef _OPENMP
+      #pragma omp for schedule(static,1)
+#endif
+      for (int j = 0; j < c; ++j) {
+        for (int i = 0; i < j; ++i) {
+          double* x = mc + size_t(qc)*j + size_t(q)*i;
+          double* y = mc + size_t(qc)*i + size_t(q)*j;
+          for (int Q = 0; Q < q; ++Q) {
+            const double old = x[Q];
+            x[Q] = -0.5*y[Q];
+            y[Q] = -0.5*old;
+          }
+        }
+        for (int i = 0; i < a; ++i) {
+          double* x = mc + size_t(qc)*(c+i) + size_t(q)*j;
+          double* y = ma + size_t(qa)*j + size_t(q)*i;
+          for (int Q = 0; Q < q; ++Q) {
+            const double old = x[Q];
+            x[Q] = -0.25*y[Q];
+            y[Q] = -0.25*old;
+          }
+        }
+      }
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (int Q = 0; Q < q; ++Q) {
+        double rc = 0.0, ra = 0.0;
+        for (int i = 0; i < c; ++i) rc += mc[Q + size_t(q)*(c+1)*i];
+        double* aa = ma + size_t(qa)*c;
+        for (int i = 0; i < a; ++i) ra += aa[Q + size_t(q)*(a+1)*i];
+        for (int i = 0; i < c; ++i) {
+          double& d = mc[Q + size_t(q)*(c+1)*i];
+          d = 2.0*rc + ra - 0.5*d;
+        }
+        for (int j = 0; j < a; ++j)
+          for (int i = 0; i < a; ++i)
+            aa[Q + size_t(qa)*j + size_t(q)*i] = i == j ? rc : 0.0;
+      }
+    }
+
+    Matrix out(n, o);
+    dgemm_("T", "N", n, o, qc, 1.0, LC, qc, mc, qc, 0.0, out.data(), n);
+    dgemm_("T", "N", n, o, qa, 1.0, LA.data(), qa, ma, qa, 1.0, out.data(), n);
+    daxpy_(n*c, 1.0, out.data(), 1, Yc.data(), 1);
+    daxpy_(n*a, 1.0, out.element_ptr(0,c), 1, Ya.data(), 1);
+    if (prof) prof->micro_jk1 += now_sec() - t0;
+  }
+
+  // Exact projected Coulomb and exchange (Term 1 + Term 2):
   //   Yc -= 0.5 * [2 K(sym(Tc C^T)) + K(sym(Ta_g A^T))] C
   //   Ya -= 0.5 * K(sym(Tc C^T)) A
-  void add_exact_projected_K(const DFDist& df, const CasOptConfig& cfg,
+  void add_exact_projected_JK(const DFDist& df, const CasOptConfig& cfg,
                              const PackedWhitenedDF* packed_df,
                              const Matrix& Tc, const Matrix& Ta_g,
                              Matrix& Yc, Matrix& Ya,
                              CasMacroProfile* prof = nullptr) const {
     if (c == 0) return;
+    const auto* panel_df = dynamic_cast<const xms_memory::PanelDF*>(&df);
+    const bool joint = bool(q_weights);
+    if (!joint) {
+      const double tj = prof ? now_sec() : 0.0;
+      add_projected_J(Tc, Ta_g, Yc, Ya);
+      if (prof) prof->micro_coulomb += now_sec() - tj;
+    }
     const double th0 = prof ? now_sec() : 0.0;
     CasMicroScratch& sc = get_scratch();
 
@@ -508,9 +645,24 @@ struct MacroDFCache {
 
     (void)packed_df;
     (void)cfg;
+    if (panel_df && rhs_c_qo.empty()) {
+      if (!panel_df->try_add_cached_projected_k(c, a, T_all.data(), L_CC.data(), L_AC.data(),
+                                                L_CA.data(), Yc.data(), a ? Ya.data() : nullptr, q_weights.get()))
+        throw xms_memory::Refused("missing Q cache for prewhitened projected exchange");
+      if (prof) prof->micro_exchange += now_sec() - th0;
+      if (joint) add_projected_JK1(T_all, Yc, Ya, prof);
+      else add_projected_K_term1(Tc, Ta_g, Yc, Ya, prof);
+      return;
+    }
+    if (panel_df && panel_df->try_add_projected_k(c, a, T_all.data(), rhs_c_qo.data(), rhs_a_qc.data(),
+                                                  Yc.data(), a ? Ya.data() : nullptr, xms_memory::k_panel_mode())) {
+      if (prof) prof->micro_exchange += now_sec() - th0;
+      add_projected_K_term1(Tc, Ta_g, Yc, Ya, prof);
+      return;
+    }
     const size_t qo_sz = static_cast<size_t>(q) * static_cast<size_t>(o);
     double* HT_qon = CasMicroScratch::ensure(sc.ht_qno, qo_sz * static_cast<size_t>(n));
-    if (const auto* panel_df = dynamic_cast<const xms_memory::PanelDF*>(&df)) {
+    if (panel_df) {
       panel_df->half_batch(T_all.data(), static_cast<size_t>(n), static_cast<size_t>(o), HT_qon, /*apply_j=*/false);
     } else {
       const double* B_raw = df.block(0)->data();
@@ -557,7 +709,7 @@ struct MacroDFCache {
       const std::shared_ptr<const Matrix>& qxr_in,
       bool include_G_terms,
       ExchFn&& add_K_fn,
-      CasMacroProfile* prof = nullptr) const {
+      CasMacroProfile* prof = nullptr, bool callback_includes_j = false) const {
 
     auto sigma = trot->clone();
     const int nocc = c + a;
@@ -578,9 +730,11 @@ struct MacroDFCache {
       const Matrix Ta_g = Ta * rdm1;
       Matrix Yc(n, c);
       Matrix Ya(n, a);
-      const double tj0 = prof ? now_sec() : 0.0;
-      add_projected_J(Tc, Ta_g, Yc, Ya);
-      if (prof) prof->micro_coulomb += now_sec() - tj0;
+      if (!callback_includes_j) {
+        const double tj0 = prof ? now_sec() : 0.0;
+        add_projected_J(Tc, Ta_g, Yc, Ya);
+        if (prof) prof->micro_coulomb += now_sec() - tj0;
+      }
 
       add_K_fn(Tc, Ta_g, Yc, Ya);
 

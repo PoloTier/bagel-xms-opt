@@ -96,6 +96,7 @@ class CASSCF : public Method, public std::enable_shared_from_this<CASSCF> {
     void print_header() const;
     void print_iteration(const int iter, const std::vector<double>& energy, const double error, const double time) const;
     void common_init();
+    void release_reference_halves() const;
 
     void mute_stdcout();
     void resume_stdcout();

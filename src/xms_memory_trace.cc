@@ -123,6 +123,14 @@ struct Trace {
   Tree method;
   Dimensions dims;
   PanelOptions panels;
+  std::string q_cache = "off", q_directory;
+  std::weak_ptr<const PanelDF> reference_panels;
+  void finish_reference() noexcept {
+    if (auto df = reference_panels.lock()) df->release_q_cache();
+    reference_panels.reset();
+  }
+  PanelMode z_mode = PanelMode::automatic;
+  PanelMode k_mode = PanelMode::automatic;
   const Geometry* owner = nullptr;
   std::string storage = "resident";
   std::vector<std::pair<int,int>> requests;
@@ -190,6 +198,7 @@ void configure(Trace& t, Tree config, Tree blocks) {
     else if (key == "reserve_mib") t.reserve.intersect(mib_option(config, key));
     else if (key == "dry_run") t.dry = config->get<bool>(key);
     else if (key == "ao_storage") t.storage = config->get<std::string>(key);
+    else if (key == "q_cache") t.q_cache = config->get<std::string>(key);
     else if (key == "ao_probe") t.panels.probe = config->get<bool>(key);
     else if (key == "ao_tile") {
       const int width = config->get<int>(key);
@@ -203,10 +212,18 @@ void configure(Trace& t, Tree config, Tree blocks) {
   }
   if (t.storage != "computed" && t.storage != "file" && t.storage != "resident")
     throw Refused("ao_storage must be resident, computed or file");
-  if (t.storage == "file" && (t.panels.directory.empty() || !t.panels.file_limit))
-    throw Refused("ao_storage=file needs scratch_dir and positive scratch_mib");
-  if (t.storage != "file" && (!t.panels.directory.empty() || t.panels.file_limit))
-    throw Refused("scratch_dir and scratch_mib are only valid with ao_storage=file");
+  if (t.q_cache != "off" && t.q_cache != "memory" && t.q_cache != "file")
+    throw Refused("q_cache must be off, memory or file");
+  if (t.q_cache != "off" && (t.storage == "resident" || t.panels.probe))
+    throw Refused("q_cache requires computed or file AO storage without ao_probe");
+  const bool uses_disk = t.storage == "file" || t.q_cache == "file";
+  if (uses_disk && (t.panels.directory.empty() || !t.panels.file_limit))
+    throw Refused("file storage needs scratch_dir and positive scratch_mib");
+  if (!uses_disk && (!t.panels.directory.empty() || t.panels.file_limit))
+    throw Refused("scratch_dir and scratch_mib require ao_storage=file or q_cache=file");
+  if (t.q_cache == "file") t.q_directory = t.panels.directory;
+  // PanelDF uses a non-empty directory to request the raw AO file.
+  if (t.storage != "file") t.panels.directory.clear();
   if (t.storage == "resident" && t.panels.width && !t.panels.probe)
     throw Refused("ao_tile requires a panel AO source or a sample comparison");
   if (t.panels.probe && (t.dry || t.storage == "file"))
@@ -300,6 +317,15 @@ void configure(Trace& t, Tree config, Tree blocks) {
   d.stream_grad = grad.effective_density_storage == "streamed";
   if (grad.response_group != SIZE_MAX) d.response_group = grad.response_group;
   const z_memory::ScopedLimits limits(m->get_child_optional("casscf_opt"));
+  auto panel_mode = [&](const std::string& key) {
+    const auto mode = to_lower(m->get<std::string>(key, "auto"));
+    if (mode == "direct") return PanelMode::direct;
+    if (mode == "half") return PanelMode::half;
+    if (mode == "auto") return PanelMode::automatic;
+    throw Refused(key + " must be auto, direct or half");
+  };
+  t.z_mode = panel_mode("casscf_opt.z_panel_mode");
+  t.k_mode = panel_mode("casscf_opt.k_panel_mode");
   d.z_columns = z_memory::current_limits().columns;
   d.z_targets = z_memory::current_limits().targets;
   d.davidson_subspace = subspace;
@@ -386,6 +412,7 @@ Session::Session(Tree config, Tree blocks) {
 Session::~Session() {
   if (!active_) return;
   std::unique_ptr<Trace> t(current.exchange(nullptr));
+  t->finish_reference();
   if (!t->finished) {
     try { t->record("summary", "aborted", "\"complete\":false"); } catch (...) {}
   }
@@ -395,6 +422,7 @@ void Session::finish() {
   if (!active_) return;
   auto& t = *current.load();
   if (!t.preflighted) throw Refused("no real DF preflight was performed");
+  t.finish_reference();
   if (t.pool && t.ao.expired()) {
     t.pool->release(&t);
     event("ao", t.dims.ao_width ? "metric" : "ao_df", "released");
@@ -420,6 +448,16 @@ const PanelOptions* panel_options(const Geometry& g) {
 bool direct_integrals() {
   const auto* t = current.load();
   return t && t->dims.direct;
+}
+
+PanelMode z_panel_mode() noexcept {
+  const auto* t = current.load();
+  return t ? t->z_mode : PanelMode::automatic;
+}
+
+PanelMode k_panel_mode() noexcept {
+  const auto* t = current.load();
+  return t ? t->k_mode : PanelMode::automatic;
 }
 
 size_t factor_cache_bytes() {
@@ -477,6 +515,61 @@ void before_ao(const Geometry& g) {
     const Count safe = remaining(t.allowance,fp64({5,d.q,d.q})) / row / 2;
     t.panels.width = d.ao_width = std::min({cap,d.n-1,safe ? safe : 1});
     d.packed_limit = 0;
+  }
+  if (t.q_cache != "off") {
+    const Count pairs = triangular(d.n);
+    const Count bytes = fp64({pairs, d.q});
+    const Count files = (t.storage == "file") + (t.q_cache == "file");
+    const Count disk = product({files, bytes});
+    const Count live = t.q_cache == "memory" ? bytes : 0;
+    if (pairs > lp64) throw Refused("Q cache packed dimension exceeds LP64");
+    if (disk > t.panels.file_limit)
+      throw Refused("combined AO and Q scratch needs " + std::to_string(disk) + " bytes");
+    // This store is absent in SMITH. Keep its checks separate from the
+    // persistent AO objects shared by the MO and PT2 plans.
+    const bool file = t.q_cache == "file";
+    const Count width = PanelDF::q_tile_width(d.q, pairs, file);
+    const Count nt = std::min<Count>(thread_budget::worker_threads(), width);
+    Count cols = d.ao_width;
+    for (const auto& atom : g.atoms())
+      for (const auto& sh : atom->shells()) cols = std::max<Count>(cols, sh->nbasis());
+    const Count panel_pairs = std::min(pairs, product({cols, d.n}));
+    const Count slab = file ? std::min(fp64({panel_pairs, d.q}),
+        std::max<Count>(64*mib, fp64({panel_pairs, width}))) : 0;
+    const Count build = sum({fp64({panel_pairs, d.q}), slab});
+    // Size the core Fock including its saved half and worker scratch.
+    // Further reference objects are checked against live headroom at allocation.
+    const Count half = fp64({d.q, d.closed, d.n});
+    const Count active_half = d.closed ? fp64({d.q, d.a, d.n}) : 0;
+    const Count fock = sum({half, active_half, fp64({2, nt, d.n, d.n}), fp64({width, d.n, sum({d.closed, d.a})}),
+                            file ? fp64({width, pairs}) : 0});
+    // The atomic guess may retain up to n density eigenvectors. In this
+    // branch the K products are private to workers and J uses packed D.
+    const Count guess = sum({fp64({3, nt, d.n, d.n}), fp64({pairs}),
+                             file ? fp64({width, pairs}) : 0});
+    const Count rotate = sum({half, active_half, active_half});
+    const auto cas = casopt::parse_config(m);
+    const Count occ = sum({d.closed, d.a});
+    const bool joint = cas.enabled && cas.hessian == "df_projected" &&
+        t.k_mode == PanelMode::automatic && m->get<std::string>("algorithm", "") != "noopt" &&
+        d.a <= d.closed && occ <= lp64/d.q && occ <= lp64/d.n;
+    // Packed K2 weights and the reusable J/K1 scratch coexist with the
+    // stored halves and LA. Include per-worker K2 products as well.
+    const Count joint_bytes = joint ? fp64({2, d.q, occ, occ}) : 0;
+    const Count micro = joint ? sum({rotate, joint_bytes, fp64({2, nt, d.n, occ}),
+        fp64({nt, d.n, d.n}), file ? fp64({width, pairs}) : 0}) : 0;
+    const Count estimate = sum({live, fp64({d.q,d.q}), std::max({build, fock, guess, rotate, micro})});
+    t.record("q_cache_plan", "reference", "\"storage\":\"" + t.q_cache +
+             "\",\"tensor_bytes\":" + std::to_string(bytes) +
+             ",\"width\":" + std::to_string(width) +
+             ",\"joint_pair_bytes\":" + std::to_string(joint_bytes) +
+             ",\"scratch_bytes\":" + std::to_string(disk) +
+             ",\"core_half_bytes\":" + std::to_string(half) +
+             ",\"active_half_bytes\":" + std::to_string(active_half) +
+             ",\"estimate_bytes\":" + std::to_string(estimate) +
+             ",\"fits_allowance\":" + (estimate <= t.allowance ? "true" : "false"));
+    if (estimate > t.allowance && !t.dry)
+      throw Refused("reference Q cache and workspace exceed available memory");
   }
   const auto scratch = thread_budget::query_memory_snapshot(t.scratch);
   std::ostringstream data;
@@ -553,6 +646,12 @@ void after_ao(const Geometry& g) {
     }
     throw DryRunComplete{};
   }
+  if (t.q_cache != "off") {
+    const auto df = std::dynamic_pointer_cast<const PanelDF>(g.df());
+    if (!df) throw Refused("reference Q cache requires PanelDF");
+    t.reference_panels = df;
+    df->prepare_q_cache(t.q_directory);
+  }
 }
 
 void event(const char* stage, const char* object, const char* action,
@@ -588,6 +687,9 @@ void replan(const char* stage, long long nmo, long long closed, long long frozen
             long long nact, long long states, long long targets, long long ci_size, bool native_csf) {
   auto* t = current.load();
   if (!t) return;
+  // Covers reference drivers without a CASSecond optimization loop.
+  if (std::string(stage) == "mo_reference" || std::string(stage) == "csf_table")
+    t->finish_reference();
   auto d = t->dims;
   if (nmo >= 0) d.m = nmo;
   if (closed >= 0) d.closed = closed;
