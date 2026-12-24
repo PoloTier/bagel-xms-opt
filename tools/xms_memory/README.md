@@ -134,7 +134,7 @@ Read `efn/summary.json` for elapsed times, maximum RSS in KiB, input hashes,
 Z residuals and componentwise maximum errors. Limits are 1e−9 Eh for energies,
 5e−8 Eh/bohr for the force and 1.4e−7 for the full NACME. Traced runs include
 reservation peaks, cgroup peaks and three-center derivative counts. Each run
-keeps its inputs and logs. See [memory lifetimes](../../docs/xms_opt/MEMORY_LIFETIMES.md)
+keeps its inputs and logs. See [memory lifetimes](../../docs/xms_opt/dev/streaming/MEMORY_LIFETIMES.md)
 for how to read the per-run `trace.jsonl`.
 
 ## Matched time and peak RSS
@@ -169,7 +169,7 @@ and `z_batch="off"` in both builds and checks all 24 ordered requests.
 Each group writes its own `summary.json` with launch order, library
 hashes, input hashes, whole-process seconds, peak RSS in KiB, solver
 diagnostics and maximum signed-component differences. See the
-[measured comparisons](../../docs/xms_opt/PERFORMANCE.md) for the tests
+[measured comparisons](../../docs/xms_opt/dev/streaming/PERFORMANCE.md) for the tests
 using archived wavefunctions and the additional 1TPE configurations.
 
 ## PT2 diagram inventory and orthogonal residual scratch
@@ -221,12 +221,12 @@ shared workspace once. With the job ledger active the operator reduces
 cross-tile reduction arrays stay unchanged. The standalone test checks
 the width transitions, tails, diagonal-only storage and LP64 bounds.
 
-See [Z-CASSCF workspace limits](../../docs/xms_opt/STREAM_Z.md) for the
+See [Z-CASSCF workspace limits](../../docs/xms_opt/dev/streaming/STREAM_Z.md) for the
 separate response solver and its restart tests.
 
 ## Streaming and exactness checks
 
-The [qualification report](../../docs/xms_opt/STREAMING.md) lists runs and
+The [qualification report](../../docs/xms_opt/dev/streaming/STREAMING.md) lists runs and
 limitations. Submit these commands inside a Slurm job through `hpcr -H ikkem`
 using the same runtime setup as the cold comparison above. Use absolute
 paths and a fresh directory for each invocation. Run the six-thread wave
@@ -256,7 +256,7 @@ the cc-pVDZ monomer. The last test takes the six-thread nitromethane input
 and original archive from issue 3 or the SA8 oxazole 1F3N input and
 archive from issue 2 at six or eight threads. It copies the archive
 separately for every process. The other tests
-start from the shipped geometries. Use the [CSF instructions](../../docs/xms_opt/STREAM_CSF.md)
+start from the shipped geometries. Use the [CSF instructions](../../docs/xms_opt/dev/streaming/STREAM_CSF.md)
 for the small reference kernels and the large row-index samples.
 
 ### SA8-CAS(12,12) molecular comparison

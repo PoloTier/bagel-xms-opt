@@ -22,7 +22,7 @@ multi-method inputs are outside this cold-start model.
 | `reserve_mib` | Larger of 64 MiB and the sampled cold-process high-water RSS | Node reserve before division among local MPI ranks. Explicit zero removes the reserve. |
 | `dry_run` | `false` | Emit both the resident estimate and projected panel model, then stop before three-index integrals. A valid dry run returns success even if the model refuses the budget. Inspect `plan.feasible`. |
 | `ao_storage` | `resident` | Select dense AO DF, regenerated strips (`computed`), or temporary disk panels (`file`). Panel modes use triangular shell-aligned `PanelDF` (natural Linux OS page cache management, zero `POSIX_FADV_DONTNEED` eviction), require one rank, and support both native CASSCF and `casopt` / batched `Yrs` / Z-CASSCF paths. |
-| `q_cache` | `off` | `memory` or `file` keeps [whitened AO triangles](Q_CACHE.md) for RHF and CASSCF. Requires `ao_storage=computed` or `file` and no `ao_probe`. Check `q_cache_plan.fits_allowance` as well as `plan.feasible` in a dry run. |
+| `q_cache` | `off` | `memory` or `file` keeps [whitened AO triangles](dev/streaming/Q_CACHE.md) for RHF and CASSCF. Requires `ao_storage=computed` or `file` and no `ao_probe`. Check `q_cache_plan.fits_allowance` as well as `plan.feasible` in a dry run. |
 | `ao_tile` | 16 for panels | Positive upper bound on right-hand AO columns. The panel path reserves space for the complete auxiliary dimension and both raw and transformed strips. |
 | `ao_probe` | `false` | With `computed` or `resident`, evaluate the first strip at metric powers 0, −½ and −1, print norms, then stop. The resident reference builds the entire AO DF. Incompatible with `dry_run`. |
 | `scratch_dir`, `scratch_mib` | Omitted | Required together whenever AO or Q storage uses a file. Use an existing writable disk directory and a positive combined MiB ceiling. Each triangular file needs `8 q n(n+1)/2` bytes and is unlinked on creation. |
@@ -68,9 +68,9 @@ top-level memory object. An active job ceiling also constrains their work.
 | `smith_opt.lambda_rhs_tile` | Up to 4 | Positive bound on lambda solver RHS width. Width one under the direct policy uses the sequential solver. |
 | `smith_opt.canonical_target_tile` | Up to 4 | Positive upper bound on reconstructed targets per canonical chunk. The selected solver width can further narrow it. |
 | `smith_opt.fock_factor_reuse` | `true` | Boolean. Reuse one active half transform for all Fock corrections, hoisted across targets in batched gradient evaluation. |
-| `smith.cimaxchunk` | 317520001 doubles | Also bounds the [native CSF row workspaces](STREAM_CSF.md). |
-| `casscf_opt.z_memory_mib`, `z_block_max_columns`, `z_target_tile` | Automatic | [Z solver limits, restarts and true residuals](STREAM_Z.md). Includes automatic wide-block `z_target_tile` capping, automatic `FGMRES` fallback on `LinearRM` stagnation, `K=1` bounded Block-FGMRES under memory caps, and propagation of `xms_memory` available headroom into `z_memory::choose()` when `z_memory_mib` is omitted (matching `xms_memory_plan.h`'s `columns=96`). |
-| `grad_opt` | Automatic (`effective_density_storage="auto"`) | [Effective densities, response groups, target and shell tiles, and tuple auditing](STREAM_GRAD.md). In `"auto"` mode, automatically switches to `"streamed"` when resident `qrs > 512 MiB`. |
+| `smith.cimaxchunk` | 317520001 doubles | Also bounds the [native CSF row workspaces](dev/streaming/STREAM_CSF.md). |
+| `casscf_opt.z_memory_mib`, `z_block_max_columns`, `z_target_tile` | Automatic | [Z solver limits, restarts and true residuals](dev/streaming/STREAM_Z.md). Includes automatic wide-block `z_target_tile` capping, automatic `FGMRES` fallback on `LinearRM` stagnation, `K=1` bounded Block-FGMRES under memory caps, and propagation of `xms_memory` available headroom into `z_memory::choose()` when `z_memory_mib` is omitted (matching `xms_memory_plan.h`'s `columns=96`). |
+| `grad_opt` | Automatic (`effective_density_storage="auto"`) | [Effective densities, response groups, target and shell tiles, and tuple auditing](dev/streaming/STREAM_GRAD.md). In `"auto"` mode, automatically switches to `"streamed"` when resident `qrs > 512 MiB`. |
 
 For the two new lambda widths the accepted input range is 1 to 2147483647.
 An inner `smith.smith_opt` block takes precedence for these gradient
@@ -92,7 +92,7 @@ measurements without per-rank allocation interception.
 `rss_hwm`, `cgroup_peak`, live and mapped RMA bytes and the sampled peak
 stage are separate observations. The cgroup may contain earlier processes
 and cached pages. The derivative counter covers the batched GradInt path
-when `derivative_counter_active` is true. See the [lifetime inventory](MEMORY_LIFETIMES.md),
+when `derivative_counter_active` is true. See the [lifetime inventory](dev/streaming/MEMORY_LIFETIMES.md),
 [input examples](../../examples/xms_opt/README.md) and [validation guide](../../tools/xms_memory/README.md).
 
 ## 1. Recommended Production Presets
@@ -224,7 +224,7 @@ Place `casscf_opt` (`"casscf_opt": { ... }`) inside a `"casscf"` or `"caspt2"` m
 | `active_cache` | `bool` | `true` | `true` / `false` | Caches active-space DF intermediates across micro-iterations within a macro-iteration. |
 | `denominator` | `string` | `"exact_batched"` | `"native"`, `"exact_batched"`, `"fock_diagonal"` | Preconditioner / orbital Hessian diagonal denominator formulation. |
 | `hessian` | `string` | `"df_projected"` | `"native"`, `"df_projected"`, `"thc"` | Micro-Hessian exchange contraction backend (`"df_projected"` is exact). |
-| `k_panel_mode` | `string` | `"auto"` | `"auto"`, `"half"`, `"direct"` | [Projected exchange term 2](CASSCF_DIRECT_DF.md) on cold PanelDF. Auto prefers a Q cache, then direct contraction for computed panels with a half transform above 2 GiB. |
+| `k_panel_mode` | `string` | `"auto"` | `"auto"`, `"half"`, `"direct"` | [Projected exchange term 2](dev/streaming/CASSCF_DIRECT_DF.md) on cold PanelDF. Auto prefers a Q cache, then direct contraction for computed panels with a half transform above 2 GiB. |
 
 ### 3.2 Macro-Optimizer & Coupled CI Schur Complement
 
@@ -266,7 +266,7 @@ Place `casscf_opt` (`"casscf_opt": { ... }`) inside a `"casscf"` or `"caspt2"` m
 | Key | Type | Default (`enabled: true`) | Allowed Values / Bounds | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `z_operator` | `string` | `"df_cached"` | `"native"`, `"df_cached"` | Cached DF-projected Z-CASSCF sigma operator (`"df_cached"` avoids redundant AO/MO half-transformations). |
-| `z_panel_mode` | `string` | `"auto"` | `"auto"`, `"half"`, `"direct"` | [Z orbital term 1](CASSCF_DIRECT_DF.md) on cold PanelDF. Auto tries direct contraction with computed panels or a file-backed half transform above 2 GiB. |
+| `z_panel_mode` | `string` | `"auto"` | `"auto"`, `"half"`, `"direct"` | [Z orbital term 1](dev/streaming/CASSCF_DIRECT_DF.md) on cold PanelDF. Auto tries direct contraction with computed panels or a file-backed half transform above 2 GiB. |
 | `z_solver` | `string` | `"linear_rm"` | `"linear_rm"`, `"fgmres"` | Single-RHS Z-CASSCF linear solver backend. |
 | `z_batch` | `string` | `"auto"` | `"auto"`, `"on"`, `"off"`, `"check"` | Multi-RHS Exact Block-FGMRES `CPCASSCF::solve_batch` + multi-lane (`L = 1..8`) SIMD Native CSF Z-action across multiple gradient/NACME targets. `"check"` compares batched vs sequential solutions. |
 | `z_preconditioner` | `string` | `"diagonal"` | `"diagonal"`, `"thc"` | Preconditioner for Z-CASSCF linear solves. |

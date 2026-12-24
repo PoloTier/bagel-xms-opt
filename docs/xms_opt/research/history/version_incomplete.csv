@@ -1,0 +1,12 @@
+run,storage,smith_thresh,z_thresh,slurm,elapsed_job_s,reason,last_lambda_index,iterations,audits,orbital_rms,scaled_ci_rms
+4825746-0-tpe-R-force,computed,1e-10,1e-12,TIMEOUT,1647,TIMEOUT,,,25,3.2442146732697002e-10,5.2861670111375733e-13
+4825746-2-stilbene-R-force,computed,1e-10,1e-12,FAILED,291,native CSF Block-FGMRES response exceeded the Hessian action budget,,343,57,2.8857284592440552e-11,6.0136488538156043e-13
+4825746-3-naphthalene-R-force,computed,1e-10,1e-12,FAILED,349,native CSF Block-FGMRES response exceeded the Hessian action budget,,308,92,5.2609378543562699e-12,4.3855038073232837e-13
+4825746-4-nitro-R-force,computed,1e-10,1e-12,FAILED,10,native CSF Block-FGMRES response exceeded the Hessian action budget,,327,73,6.5177251486328540e-13,1.1272860548947767e-12
+4825762-0-tpe-R-force,resident,1e-10,1e-12,TIMEOUT,1624,TIMEOUT,658,,0,,
+4825790-0-tpe-F-force,resident,1e-10,1e-12,TIMEOUT,724,TIMEOUT,280,,0,,
+4825852-0-tpe-C-force,resident,1e-10,1e-12,FAILED,408,native CSF Block-FGMRES response exceeded the Hessian action budget,,274,125,1.0535581855639563e-12,5.6219222655127073e-13
+4825854-0-tpe-R-force,resident,1e-08,1e-12,FAILED,492,native CSF Block-FGMRES response exceeded the Hessian action budget,,274,125,8.5035192571387889e-13,6.3112507306628674e-13
+4825858-0-tpe-C-force,file,1e-10,1e-09,FAILED,988,response threshold not eligible,,,0,,
+4825870-0-tpe-C-force,resident,1e-08,1e-09,FAILED,458,response threshold not eligible,,,0,,
+4825912-0-tpe-D-force,file,1e-10,1e-09,FAILED,213,direct comparison unavailable,,,0,,

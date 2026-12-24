@@ -8,17 +8,31 @@ All optimizations are **strictly JSON-controlled** (`"casscf_opt"`, `"smith_opt"
 
 ---
 
-## Release Documentation Index
+## Documentation Index
+
+> Full categorized catalog and code-status matrix: **[docs/xms_opt/README.md](docs/xms_opt/README.md)**
+
+### Core Manual, Timeline & Changelogs
 
 | Document | Contents |
 | :--- | :--- |
 | [README.md](README.md) | Top-level overview, headline speedups, build & runtime quickstart, citation & GPLv3+ license |
-| [Fixed CPU XMS driver](docs/xms_opt/XMS_CPU.md) | Build and verify the separate single-target, full-virtual driver with OpenMP settings only |
-| [CPU acceleration and accuracy](docs/xms_opt/XMS_CPU_ACCELERATION_CN.md) | Derivation, 14 historical matched configurations and the TPE gradient reproducibility limit |
-| [docs/xms_opt/JSON_REFERENCE.md](docs/xms_opt/JSON_REFERENCE.md) | Complete source-verified manual for every `"casscf_opt"`, `"smith_opt"`, `"rma_scratch"`, `"namd"`, `"namd_session"`, and method-level JSON option |
-| [docs/xms_opt/BENCHMARKS.md](docs/xms_opt/BENCHMARKS.md) | Verified multi-architecture benchmarks (`2–32 cores`), stage breakdowns, strong scaling, and atom-following NAMD trajectory audits |
-| [docs/xms_opt/CHANGELOG_AND_COMMITS.md](docs/xms_opt/CHANGELOG_AND_COMMITS.md) | Release notes (`v1.0.0`), Git tag/branch lineage (`v0.1.0-wave1` → `v1.0.0`), complete Wave 1–6 commit index, and scope boundaries |
-| [examples/xms_opt/README.md](examples/xms_opt/README.md) | Validated pure-JSON templates for `E+F+N` (Det & Native CSF), `SPEC`, persistent `namd_session`, and `namd_self_test` |
+| [docs/xms_opt/README.md](docs/xms_opt/README.md) | Full documentation catalog, directory map, reading guide, and code-placement status |
+| [docs/xms_opt/QUICKSTART.md](docs/xms_opt/QUICKSTART.md) | Concise quick start: build, pure-JSON runtime, Native CSF, streaming, orbital transfer & `xms-cpu` |
+| [docs/xms_opt/TIMELINE.md](docs/xms_opt/TIMELINE.md) | Chronological evolution & research timeline (`main` → `v1.0.0` Waves 1–6 → Post-`v1.0.0`) |
+| [docs/xms_opt/JSON_REFERENCE.md](docs/xms_opt/JSON_REFERENCE.md) | Complete source-verified manual for `xms_memory`, `casscf_opt`, `smith_opt`, `grad_opt`, `rma_scratch`, `namd`, and `namd_session` |
+| [docs/xms_opt/BENCHMARKS.md](docs/xms_opt/BENCHMARKS.md) | Verified `v1.0.0` multi-architecture benchmarks (`2–32 cores`), stage breakdowns, strong scaling, and atom-following NAMD audits |
+| [docs/xms_opt/CHANGELOG_AND_COMMITS.md](docs/xms_opt/CHANGELOG_AND_COMMITS.md) | `v1.0.0` release notes, Git tag/branch lineage (`v0.1.0-wave1` → `v1.0.0`), and Wave 1–6 commit index |
+| [docs/xms_opt/CHANGELOG_POST_V1.md](docs/xms_opt/CHANGELOG_POST_V1.md) | Separate Post-`v1.0.0` changelog covering streaming/PanelDF/Q-cache, `xms-cpu`, AO/Z/CI stability fixes, and experimental `hh` studies |
+| [examples/xms_opt/README.md](examples/xms_opt/README.md) | Validated pure-JSON templates for `E+F+N` (Det & Native CSF), `SPEC`, `namd_session`, streamed E+F+N, and `CAS(12,12)` |
+
+### Developer Docs & Research Archive
+
+| Hub | Contents |
+| :--- | :--- |
+| [docs/xms_opt/dev/README.md](docs/xms_opt/dev/README.md) | Developer specs for [Streaming / PanelDF / Q-Cache](docs/xms_opt/dev/streaming/README.md) and [`xms-cpu` / Stability / CI Fixes](docs/xms_opt/dev/xms_cpu/README.md) |
+| [docs/xms_opt/dev/DOC_STANDARD.md](docs/xms_opt/dev/DOC_STANDARD.md) | Three-tier User/Dev/Research documentation rules, mandatory Feature Card template, and Dev → User Promotion Gates |
+| [docs/xms_opt/research/README.md](docs/xms_opt/research/README.md) | Experimental `feat/hh-spectral-response` studies (`research/hh/`) and historical 2026-12-22 CPU article & comparison archives |
 
 ---
 

@@ -21,7 +21,7 @@ For [example 07](07_cas12_row_efn.json), generate the larger singlet table
 in the run directory. The case uses the native RDM and CI row kernels
 for SA8-CAS(12,12). The explicit Z workspace admits a longer restart.
 The input sets `zthresh=1e-11` for derivative comparisons across restart
-lengths. See the [qualification report](../../docs/xms_opt/STREAMING.md)
+lengths. See the [qualification report](../../docs/xms_opt/dev/streaming/STREAMING.md)
 for memory measurements and the limits of the reference comparison.
 
 ```bash
@@ -97,7 +97,7 @@ and checks the release outputs, shell visits, storage and cleanup.
 For a separate lambda factorization experiment, keep resident integrals and
 use `"smith_opt": {"enabled":true, "lambda_batch":"on", "gradient_factorization":"canonical", "lambda_rhs_tile":3, "canonical_target_tile":2}`.
 See the [JSON reference](../../docs/xms_opt/JSON_REFERENCE.md) and
-[qualification results](../../docs/xms_opt/STREAMING.md).
+[qualification results](../../docs/xms_opt/dev/streaming/STREAMING.md).
 
 ## Included Examples
 

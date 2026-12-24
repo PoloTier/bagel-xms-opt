@@ -32,7 +32,7 @@ Zeros indicate agreement at the precision exported by BAGEL. The largest absolut
 
 ## Interpreting the traces
 
-Read the [16 GiB](high-0.jsonl) and [4 GiB](low-0.jsonl) logs with the [lifetime inventory](../MEMORY_LIFETIMES.md). Each line is a single JSON record stripped of its stderr prefix. The model estimates named simultaneous objects. The reservation ledger captures managed allocations. Process RSS also includes untracked heap, library work, mapped storage and allocator caches. The cgroup peak can include previous processes in this job. These counters overlap and should never be added.
+Read the [16 GiB](high-0.jsonl) and [4 GiB](low-0.jsonl) logs with the [lifetime inventory](../dev/streaming/MEMORY_LIFETIMES.md). Each line is a single JSON record stripped of its stderr prefix. The model estimates named simultaneous objects. The reservation ledger captures managed allocations. Process RSS also includes untracked heap, library work, mapped storage and allocator caches. The cgroup peak can include previous processes in this job. These counters overlap and should never be added.
 
 | First repetition, bytes unless specified | 16 GiB | 4 GiB |
 |---|---:|---:|

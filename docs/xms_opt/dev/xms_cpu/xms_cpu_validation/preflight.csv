@@ -1,0 +1,25 @@
+case,threads,n,q,closed,a,e,states,k,native_csf,allowance,plan_peak,plan_ok,q_est,q_ok,first_refusal,eligible
+cc-small-energy-memory,32,928,4560,175,2,2,2,0,False,123505057792,23565666496,True,24541363456,True,,True
+cc-small-energy-off,32,928,4560,175,2,2,2,0,False,123500937216,23565666496,True,0,True,,True
+cc-small-force-memory,32,928,4560,175,2,2,2,1,False,123505025024,27001834368,True,24541363456,True,,True
+cc-small-force-off,32,928,4560,175,2,2,2,1,False,123505139712,27001834368,True,0,True,,True
+cc-small-efn-memory,32,928,4560,175,2,2,2,2,False,123505098752,35314236544,True,24541363456,True,,True
+cc-small-efn-off,32,928,4560,175,2,2,2,2,False,123500961792,35314236544,True,0,True,,True
+cc-cas10-energy-memory,32,928,4560,171,10,10,3,0,True,123505057792,110675038944,True,25053984000,True,,True
+cc-cas10-energy-off,32,928,4560,171,10,10,3,0,True,123505123328,110675038944,True,0,True,,True
+cc-cas10-force-memory,32,928,4560,171,10,10,3,1,True,123505147904,110768643840,True,25053984000,True,,True
+cc-cas10-force-off,32,928,4560,171,10,10,3,1,True,123505319936,110768643840,True,0,True,,True
+cc-cas10-efn-memory,32,928,4560,171,10,10,3,2,True,123505393664,110768643840,True,25053984000,True,,True
+cc-cas10-efn-off,32,928,4560,171,10,10,3,2,True,123505401856,110768643840,True,0,True,,True
+aug-small-energy-memory,32,1556,5752,175,2,2,2,0,False,123504861184,68992835840,True,72466634240,True,,True
+aug-small-energy-off,32,1556,5752,175,2,2,2,0,False,123504852992,68992835840,True,0,True,,True
+aug-small-force-memory,32,1556,5752,175,2,2,2,1,False,123504820224,78761514560,True,72466634240,True,,True
+aug-small-force-off,32,1556,5752,175,2,2,2,1,False,123504803840,78761514560,True,0,True,,True
+aug-small-efn-memory,32,1556,5752,175,2,2,2,2,False,123500601344,96827241280,True,72466634240,True,,True
+aug-small-efn-off,32,1556,5752,175,2,2,2,2,False,123504869376,96827241280,True,0,True,,True
+aug-cas10-energy-memory,32,1556,5752,171,10,10,3,0,True,123504566272,50680704864,False,73460821504,True,"pt2: no fitting live set among 12 candidates, minimum_bytes=226180995008, allowance=123504566272",False
+aug-cas10-energy-off,32,1556,5752,171,10,10,3,0,True,123504590848,50680704864,False,0,True,"pt2: no fitting live set among 12 candidates, minimum_bytes=226180995008, allowance=123504590848",False
+aug-cas10-force-memory,32,1556,5752,171,10,10,3,1,True,123500937216,71040916640,False,73460821504,True,"pt2: no fitting live set among 12 candidates, minimum_bytes=226274599904, allowance=123500937216",False
+aug-cas10-force-off,32,1556,5752,171,10,10,3,1,True,123505115136,71040916640,False,0,True,"pt2: no fitting live set among 12 candidates, minimum_bytes=226274599904, allowance=123505115136",False
+aug-cas10-efn-memory,32,1556,5752,171,10,10,3,2,True,123504599040,113000767840,False,73460821504,True,"pt2: no fitting live set among 12 candidates, minimum_bytes=226274599904, allowance=123504599040",False
+aug-cas10-efn-off,32,1556,5752,171,10,10,3,2,True,123504607232,113000767840,False,0,True,"pt2: no fitting live set among 12 candidates, minimum_bytes=226274599904, allowance=123504607232",False

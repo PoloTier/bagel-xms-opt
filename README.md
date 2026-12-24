@@ -5,8 +5,8 @@ A standalone, self-contained **BAGEL 1.2.0** acceleration fork targeting multi-c
 ---
 
 For fixed-orbital CPU energies and single-target gradients, see the
-[separate xms-cpu driver](docs/xms_opt/XMS_CPU.md) and the
-[matched timings and gradient checks](docs/xms_opt/XMS_CPU_ACCELERATION_CN.md).
+[separate xms-cpu driver](docs/xms_opt/dev/xms_cpu/XMS_CPU.md) and the
+[matched timings and gradient checks](docs/xms_opt/research/XMS_CPU_ACCELERATION_CN.md).
 The historical median speedup of 1.99× excludes the initial RHF and CASSCF optimization.
 
 ## Core Design Guarantees
@@ -176,11 +176,21 @@ Always use **Atomic-Following Orbital Transfer (`load_ref` with `continue_geom: 
 
 ## Documentation & Examples
 
+### User Documentation
+- **Feature Summary & Documentation Map**: [docs/xms_opt/README.md](docs/xms_opt/README.md)
+- **Quick Start Guide (Build, Runtime, CSF, Streaming & Orbital Transfer)**: [docs/xms_opt/QUICKSTART.md](docs/xms_opt/QUICKSTART.md)
 - **Complete JSON Parameter Reference Manual**: [docs/xms_opt/JSON_REFERENCE.md](docs/xms_opt/JSON_REFERENCE.md)
-- **Multi-Architecture Benchmark & Scaling Compendium**: [docs/xms_opt/BENCHMARKS.md](docs/xms_opt/BENCHMARKS.md)
-- **Release Notes (`v1.0.0`) & Wave 1–6 Commit History**: [docs/xms_opt/CHANGELOG_AND_COMMITS.md](docs/xms_opt/CHANGELOG_AND_COMMITS.md)
+- **Multi-Architecture Benchmark & Scaling Compendium (`v1.0.0`)**: [docs/xms_opt/BENCHMARKS.md](docs/xms_opt/BENCHMARKS.md)
+- **Evolution & Research Timeline (`v1.0.0` → Post-`v1.0.0`)**: [docs/xms_opt/TIMELINE.md](docs/xms_opt/TIMELINE.md)
+- **Release Notes (`v1.0.0`, Waves 1–6)**: [docs/xms_opt/CHANGELOG_AND_COMMITS.md](docs/xms_opt/CHANGELOG_AND_COMMITS.md)
+- **Post-`v1.0.0` Changelog**: [docs/xms_opt/CHANGELOG_POST_V1.md](docs/xms_opt/CHANGELOG_POST_V1.md)
 - **Validated Example JSON Templates**: [examples/xms_opt/README.md](examples/xms_opt/README.md)
 - **Concise Quick Reference**: [README_XMS_OPT.md](README_XMS_OPT.md)
+
+### Developer Docs & Research Archive
+- **Developer Documentation Hub**: [docs/xms_opt/dev/README.md](docs/xms_opt/dev/README.md) ([Streaming & PanelDF](docs/xms_opt/dev/streaming/README.md) · [`xms-cpu` & Stability](docs/xms_opt/dev/xms_cpu/README.md))
+- **Documentation Standard & Promotion Policy**: [docs/xms_opt/dev/DOC_STANDARD.md](docs/xms_opt/dev/DOC_STANDARD.md)
+- **Research & Historical Notes (`hh` Spectral/Projector Branch & 12-22 Article)**: [docs/xms_opt/research/README.md](docs/xms_opt/research/README.md)
 
 ---
 

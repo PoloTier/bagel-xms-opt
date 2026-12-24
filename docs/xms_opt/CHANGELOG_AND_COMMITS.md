@@ -1,5 +1,7 @@
 # Release Notes (`v1.0.0`) & Wave 1–6 Commit History
 
+> **Post-`v1.0.0` Changes**: All features, fixes, and research studies added after `tag: v1.0.0` (`3929227da`, 2026-12-18) are documented separately in **[CHANGELOG_POST_V1.md](CHANGELOG_POST_V1.md)**. See also the full documentation catalog ([README.md](README.md)) and chronological evolution timeline ([TIMELINE.md](TIMELINE.md)).
+
 ---
 
 ## GitHub Release Summary: `v1.0.0`

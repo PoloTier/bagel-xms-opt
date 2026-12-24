@@ -1,6 +1,8 @@
 # Multi-Architecture Benchmark, Strong-Scaling & NAMD Compendium (`v1.0.0`)
 
-This document summarizes the verified single-point (`E+F`, `E+F+N`, `SPEC4`), strong-scaling (`2–32 cores`), stage-by-stage breakdown, and consecutive-step atom-following NAMD trajectory benchmarks for **`release/v1.0.0`** (certified code at **`feat/wave6-universal-opt @ 8f56344`**) compared against upstream **BAGEL 1.2.0 (`main @ 72f14df`)** and prior milestone branches.
+This document summarizes the historical single-point (`E+F`, `E+F+N`, `SPEC4`), strong-scaling (`2–32 cores`), stage-by-stage breakdown, and consecutive-step atom-following NAMD trajectory benchmarks for **`release/v1.0.0`** (certified code at **`feat/wave6-universal-opt @ 8f56344`**) compared against upstream **BAGEL 1.2.0 (`main @ 72f14df`)** and prior milestone branches.
+
+The [2026-12-23 IKKEM validation report](dev/xms_cpu/XMS_CPU_VALIDATION_CN.md) covers the separate [`xms-cpu` driver](dev/xms_cpu/XMS_CPU.md) at `abcb7db64`. Across 14 configurations, fixed-orbital CI, all-state XMS energies and one S₁ gradient together ran 2.02× faster at the median than the same executable in reference mode. This timing excludes the initial RHF and CASSCF optimizations. The report lists numerical discrepancies across versions and thread counts, finite differences, and separate ordinary BAGEL measurements for ten frames and a 2TPE cold start.
 
 ---
 
@@ -10,13 +12,13 @@ The [M0 report](memory_m0/README.md) compares the cold Fulvene SA3-CAS(6,6)
 calculation against release commit `18f5a95` on ikkem. It includes the
 16 GiB and 4 GiB traces, measured solver residuals and a separate 64 GiB
 2TPE sizing run. See [reproduction commands](../../tools/xms_memory/README.md)
-and the [object inventory](MEMORY_LIFETIMES.md) for scope and assumptions.
+and the [object inventory](dev/streaming/MEMORY_LIFETIMES.md) for scope and assumptions.
 
-The [streaming qualification report](STREAMING.md) covers subsequent
+The [streaming qualification report](dev/streaming/STREAMING.md) covers subsequent
 AO and MO panels, lambda source directions, CSF rows, Z restarts, streamed
 gradients, LiF finite differences and compatibility checks. It separates
 real BAGEL measurements from projected memory sizes.
-The [final performance report](PERFORMANCE.md) compares whole-process
+The [final performance report](dev/streaming/PERFORMANCE.md) compares whole-process
 elapsed time and peak RSS against the pinned release, with separate
 measurements for identical inputs and optional JSON settings.
 
