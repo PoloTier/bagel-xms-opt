@@ -19,15 +19,43 @@ The historical median speedup of 1.99× excludes the initial RHF and CASSCF opti
    - Across reaction paths and NAMD trajectories, atomic orbital centers move strictly with their nuclei via the atomic-following Löwdin symmetric orthogonal mapping $C_{\text{new}} = S_{\text{new}}^{-1/2} S_{\text{old}}^{1/2} C_{\text{old}}$ and multi-step block-Procrustes Cayley Grassmann extrapolation.
    - Fixed-geometry cross-geometry AO overlaps (`MixedBasis<OverlapBatch>` / `intor_cross`) are **hard-forbidden** (`allow_cross_overlap: false`, runtime invariant `cross_ovlp_calls == 0`).
 4. **Universal Multi-System & Multi-Architecture Generalization**
-   - Validated across small, medium, and large molecules (`Fulvene`, `Nitromethane`, `Oxirane`, `Oxazole`, `trans-Stilbene`, `TPE`), active spaces from `CAS(6,6)` to `CAS(12,10)`, `2–8` electronic states, basis sets up to `cc-pVTZ` and `aug-cc-pVDZ` (`778` AOs), and both single-socket Ice Lake (`32 cores`) and dual-socket Haswell (`24 cores`) CPUs.
+   - The benchmarks span 2–8 states, active spaces from `CAS(6,6)` to `CAS(12,12)`, and basis sets up to aug-cc-pVTZ. The largest orbital basis in the four cases below has 778 AOs. The performance tables cover single-socket Ice Lake (32 cores) and dual-socket Haswell (24 cores).
 
 ---
 
+## Benchmark active spaces
+
+The four IKKEM cases match the geometries, orbital and JKFIT bases, and `active_guess` targets in [issue #5](https://github.com/PoloTier/bagel-xms-opt/issues/5). Each uses equal weights over singlet states. TPE is one C₂₆H₂₀ molecule. Only 11-cis RPSB6 carries a charge (+1).
+
+| System | Atoms | Basis | AO / auxiliary | State average | `nclosed` |
+| :--- | ---: | :--- | ---: | :--- | ---: |
+| trans-Stilbene | 26 | cc-pVDZ | 256 / 1256 | SA5-CAS(10,10) | 43 |
+| Tetraphenylethylene (TPE) | 46 | aug-cc-pVDZ | 778 / 2876 | SA3-CAS(10,10) | 83 |
+| Naphthalene | 18 | aug-cc-pVTZ | 644 / 1408 | SA3-CAS(10,10) | 29 |
+| 11-cis RPSB6 (+1) | 54 | cc-pVDZ | 468 / 2276 | SA3-CAS(12,12) | 76 |
+
+For cold-start DF-RHF and SA-CASSCF, follow the instructions in issue #5 for the [pinned inputs](https://github.com/whoswq/bagel-xms-opt/tree/6cb76406205ccc25468785f5ea242fefa6bdfd15/tools/gpu/research/casscf/stable/inputs). Setting only `nclosed` and `nact` can select a different CASSCF solution.
+
+The [IKKEM records](docs/xms_opt/dev/xms_cpu/xms_cpu_validation/systems.csv) label trans-stilbene/cc-pVDZ as `stildz`. To reproduce this case with the `xms-cpu` example [stilbene.json](examples/xms_cpu/stilbene.json), set `basis` to `cc-pvdz` and `df_basis` to `cc-pvdz-jkfit`.
+
 ## Headline Performance Summary
 
-Full scaling curves (`2–32 cores`), stage-by-stage breakdowns, and NAMD trajectory tables are documented in [docs/xms_opt/BENCHMARKS.md](docs/xms_opt/BENCHMARKS.md).
+### IKKEM fixed-orbital XMS-CASPT2
 
-### Single-Socket Intel Xeon Gold 6338 (`32 cores`, AVX-512, 250 GiB RAM)
+The [32-core `xms-cpu` runs](docs/xms_opt/dev/xms_cpu/XMS_CPU_VALIDATION_CN.md) at `abcb7db64` reused converged orbitals. Each cell shows mean seconds over two runs per mode (`--reference` → optimized). The gradient task includes fixed-orbital CI and all state energies. Both tasks exclude the initial RHF and CASSCF optimization. The [paired timings](docs/xms_opt/dev/xms_cpu/xms_cpu_validation/paired.csv) use the `repeat` group.
+
+| System | XMS energy (s) | CI + XMS energy + S₁ gradient (s) |
+| :--- | ---: | ---: |
+| trans-Stilbene | 8.57 → 5.30 | 41.40 → 19.92 |
+| TPE | 129.86 → 57.81 | 501.21 → 220.38 |
+| Naphthalene | 16.34 → 10.51 | 69.93 → 37.76 |
+| 11-cis RPSB6 (+1) | 47.09 → 27.15 | 203.33 → 108.13 |
+
+### Historical Wave 1–6 benchmarks
+
+The [full benchmark tables](docs/xms_opt/BENCHMARKS.md) retain the original timings for smaller active spaces on trans-stilbene and TPE, along with scaling curves, stage breakdowns and NAMD trajectories.
+
+#### Single-Socket Intel Xeon Gold 6338 (`32 cores`, AVX-512, 250 GiB RAM)
 
 | System & Method Specification | Task | `feat/general-opt` (`32 cores`) | `feat/wave5-universal` (`32 cores`) | **`feat/wave6-universal-opt` (`v1.0.0`, `32 cores`)** | Separate `E / F / N` (`32 cores`) | Speedup vs `feat/general-opt` (`feat/xms-caspt2-opt`) |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -36,11 +64,8 @@ Full scaling curves (`2–32 cores`), stage-by-stage breakdowns, and NAMD trajec
 | `Oxazole \| SA8-CAS(12,10)-XMSCASPT2 / aug-cc-pvdz (DF:aug-cc-pvdz-jkfit)` | `SPEC4` | `48.41 s` | `21.73 s` | **`18.46 s`** (`8.8 GiB`) | `E 7.25 / 4×TDM [1.67, 1.43, 1.35, 1.50] s` | **`2.62×`** |
 | `trans-Stilbene \| SA5-CAS(10,10)-XMSCASPT2 / cc-pvdz (DF:cc-pvdz-jkfit)` | `E+F` | `121.79 s` | `41.25 s` | **`37.72 s`** (`23.0 GiB`) | `E 24.31 / F 10.86 s` | **`3.23×`** |
 | `trans-Stilbene \| SA5-CAS(10,10)-XMSCASPT2 / cc-pvdz (DF:cc-pvdz-jkfit)` | `E+F+N` | `155.48 s` | `53.31 s` | **`49.64 s`** (`34.1 GiB`) | `E 24.39 / LamBatch 9.68 / F+N rest 11.93 s` | **`3.13×`** |
-| `trans-Stilbene \| SA2-CAS(6,6)-XMSCASPT2 / cc-pvtz (DF:cc-pvtz-jkfit)` | `E+F+N` | `348.68 s` | `112.44 s` | **`93.28 s`** (`59.5 GiB`) | `E 46.01 / F+N 44.68 s` | **`3.74×`** |
-| `TPE \| SA2-CAS(8,8)-XMSCASPT2 / 6-31g (DF:cc-pvdz-jkfit)` | `E+F+N` | `352.18 s` | `98.27 s` | **`95.88 s`** (`29.0 GiB`) | `E 58.43 / LamBatch 9.36 / F+N rest 25.85 s` | **`3.67×`** |
-| `TPE \| SA2-CAS(8,8)-XMSCASPT2 / aug-cc-pvdz (DF:aug-cc-pvdz-jkfit)` | `E+F` | OOM/ENOSPC | `914.15 s` | **`887.86 s`** (`185.1 GiB`) | `E 699.04 / F 180.89 s` (`PT2_Den 6.08×`) | **Unlocked** (`SMITH+Grad 1.315×` vs Wave 5) |
 
-### Dual-Socket Intel Xeon E5-2678 v3 (`24 cores`, AVX2, 64 GiB RAM) vs Upstream BAGEL 1.2.0 (`main`)
+#### Dual-Socket Intel Xeon E5-2678 v3 (`24 cores`, AVX2, 64 GiB RAM) vs Upstream BAGEL 1.2.0 (`main`)
 
 | System & Method Specification (`E+F+N`) | Upstream `main` (`24 cores`) | `feat/xms-caspt2-opt` (`24 cores`) | `feat/wave5-universal` (`24 cores`) | Speedup vs `main` |
 | :--- | ---: | ---: | ---: | :--- |
@@ -48,7 +73,6 @@ Full scaling curves (`2–32 cores`), stage-by-stage breakdowns, and NAMD trajec
 | `Oxirane \| SA3-CAS(6,6)-XMSCASPT2 / aug-cc-pvtz (DF:aug-cc-pvtz-jkfit)` | `209.53 s` (`E 96.41 / F 53.31 / N 57.29`) | `87.41 s` | **`24.18 s`** (`E 16.89 / F 3.06 / N 3.10 s`) | **`8.66×`** (`N: 18.5×`) |
 | `Oxazole \| SA8-CAS(12,10)-XMSCASPT2 / aug-cc-pvdz (DF:aug-cc-pvdz-jkfit)` | **OOM** (`>37 GiB` @ 4-RDM) | `193.60 s` | **`39.55 s`** (`E 23.16 / F 7.44 / N 7.74 s`, `8.96 GiB`) | **OOM → PASS** (`4.90×` vs Wave 1) |
 | `trans-Stilbene \| SA5-CAS(10,10)-XMSCASPT2 / cc-pvdz (DF:cc-pvdz-jkfit)` | `>900 s` (timeout) | `398.08 s` | **`104.74 s`** (`E 53.12 / F 24.57 / N 25.26 s`) | **`>8.6×`** (`3.80×` vs Wave 1) |
-| `TPE \| SA2-CAS(8,8)-XMSCASPT2 / 6-31g (DF:cc-pvdz-jkfit)` | `>900 s` (timeout) | `>900 s` | **`245.57 s`** (`E 153.10 / F 44.93 / N 44.36 s`) | **`>3.7×`** |
 
 ---
 
