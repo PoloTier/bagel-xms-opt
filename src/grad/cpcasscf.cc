@@ -808,6 +808,11 @@ inline void purify_orb_mat(Matrix& mat, const int nc, const int na, const int nv
       mat(h + nc + na, g + nc + na) = 0.0;
 }
 
+inline void subtract_ci_references(double* ci, const double* refs, double* overlap, int n, int ns) {
+  dgemm_("T", "N", ns, ns, n, 1.0, refs, n, ci, n, 0.0, overlap, ns);
+  dgemm_("N", "N", n, ns, ns, -1.0, refs, n, overlap, ns, 1.0, ci, n);
+}
+
 inline void project_native_ci_fast(Matrix& ci, const Matrix& refs, const bool project_all) {
   const int n = ci.ndim();
   const int ns = ci.mdim();
@@ -815,8 +820,7 @@ inline void project_native_ci_fast(Matrix& ci, const Matrix& refs, const bool pr
   if (project_all) {
     // Exact BLAS-3 projection: ci <- ci - refs * (refs^T * ci)
     Matrix ovlp(ns, ns);
-    dgemm_("T", "N", ns, ns, n, 1.0, refs.data(), n, ci.data(), n, 0.0, ovlp.data(), ns);
-    dgemm_("N", "N", n, ns, ns, -1.0, refs.data(), n, ovlp.data(), ns, 1.0, ci.data(), n);
+    subtract_ci_references(ci.data(), refs.data(), ovlp.data(), n, ns);
   } else {
     for (int s = 0; s < ns; ++s) {
       double* out = ci.element_ptr(0, s);
@@ -826,6 +830,53 @@ inline void project_native_ci_fast(Matrix& ci, const Matrix& refs, const bool pr
     }
   }
 }
+
+// All-root CI response is restricted to the complement of C. For P = I - C C^T
+// a large unprojected source can leave C^T P b = (I - C^T C) C^T b plus roundoff.
+// Krylov must not try to invert that near-null component. Reapply P only to
+// the correction RHS and Arnoldi images, never to the source or audited image.
+class NativeCiComplement {
+  const Matrix* refs_;
+  vector<double> overlap_;
+ public:
+  NativeCiComplement(const Matrix* refs, size_t ci_size) : refs_(refs) {
+    if (!refs_) return;
+    if (!ci_size || refs_->size() != ci_size || ci_size > static_cast<size_t>(numeric_limits<int>::max()))
+      throw logic_error("invalid native CI projection dimensions");
+    const size_t states = refs_->mdim();
+    overlap_.resize(states * states);
+  }
+
+  void project(double* ci) {
+    if (refs_)
+      subtract_ci_references(ci, refs_->data(), overlap_.data(), refs_->ndim(), refs_->mdim());
+  }
+
+  double assess(size_t target, int cycle, const double* residual, double* scratch,
+                double orbital, double ci, double scale, double tol, double& inner_tol) {
+    const double original = orbital + ci;
+    if (!refs_) return original;
+    const int size = static_cast<int>(refs_->size());
+    std::copy_n(residual, size, scratch);
+    project(scratch);
+    double norm2 = 0.0;
+    for (const double x : overlap_) norm2 += x * x;
+    const double reference = scale * std::sqrt(norm2);
+    const double tangent = scale * std::sqrt(ddot_(size, scratch, 1, scratch, 1));
+    if (!std::isfinite(reference) || !std::isfinite(orbital + tangent))
+      throw runtime_error("nonfinite native CI projection residual");
+    // Reserve the reference contribution by the triangle inequality. It can
+    // change on the next exact action, so even an exhausted estimate merely
+    // requests a normal inner solve and never determines acceptance.
+    inner_tol = reference < tol ? tol - reference : tol;
+    const double joint = std::max(original, orbital + tangent);
+    if (mpi__->rank() == 0 && zprof().enabled)
+      std::printf("Z_NATIVE_PROJECTION target=%zu cycle=%d reference_rms=%.16e tangent_ci=%.16e "
+                  "original=%.16e joint=%.16e threshold=%.16e inner_budget=%.16e\n",
+                  target, cycle, reference, tangent, original, joint, tol, inner_tol);
+    return joint;
+  }
+};
 
 inline void precondition_native_fast(native_csf::Vector& v, const Matrix& orb_denom,
                                      const Matrix& ci_denom, const Matrix& refs, const bool project_all) {
@@ -1040,12 +1091,18 @@ shared_ptr<native_csf::Vector> solve_native_fgmres(
   vector<double> sol_flat(n_dim, 0.0);
   auto defect = source->copy();
   double orb_rms = 0.0, ci_rms = 0.0;
-  double cur_rms = measure_vec(*defect, orb_rms, ci_rms);
-
   auto trial_vec = source->clone();
   vector<double> w_buf(n_dim), r_est(n_dim);
   int steps = 0, cycles = 0;
   double audits_s = 0.0;
+  NativeCiComplement complement(project_all ? &refs : nullptr, ci_size);
+  double inner_tol = tolerance;
+  auto assess_defect = [&]() {
+    measure_vec(*defect, orb_rms, ci_rms);
+    return complement.assess(0, cycles, defect->second()->data(), r_est.data() + orb_size,
+                             orb_rms, ci_rms, c_ci, tolerance, inner_tol);
+  };
+  double cur_rms = assess_defect();
 
   while (cur_rms >= tolerance && budget - steps - cycles >= 2) {
     const double start_rms = cur_rms;
@@ -1074,6 +1131,7 @@ shared_ptr<native_csf::Vector> solve_native_fgmres(
     double* v0 = V_mat.data();
     pack_zsub_part(*defect->first(), v0);
     pack_zsub_part(*defect->second(), v0 + orb_size);
+    complement.project(v0 + orb_size);
     dscal_(i_n, -1.0, v0, 1);
     const double beta = std::sqrt(std::max(0.0, ddot_(i_n, v0, 1, v0, 1)));
     if (!(beta > 1.0e-30) || !std::isfinite(beta)) break;
@@ -1102,6 +1160,7 @@ shared_ptr<native_csf::Vector> solve_native_fgmres(
       ++steps;
       pack_zsub_part(*sigma_vec->first(), w_buf.data());
       pack_zsub_part(*sigma_vec->second(), w_buf.data() + orb_size);
+      complement.project(w_buf.data() + orb_size);
       const double w_orig = std::sqrt(std::max(0.0, ddot_(i_n, w_buf.data(), 1, w_buf.data(), 1)));
 
       // Two-pass CGS2 BLAS-2 Arnoldi orthogonalization against V[:, 0..j]
@@ -1162,7 +1221,7 @@ shared_ptr<native_csf::Vector> solve_native_fgmres(
         dgemv_("N", i_n, j + 2, 1.0, V_mat.data(), i_n, q_res.data(), 1, 0.0, r_est.data(), 1);
         double eo = 0.0, ec = 0.0;
         inner_rms = measure_flat(r_est.data(), eo, ec);
-        if (happy || inner_rms < 0.9 * tolerance) break;
+        if (happy || inner_rms < 0.9 * inner_tol) break;
       }
     }
 
@@ -1189,7 +1248,7 @@ shared_ptr<native_csf::Vector> solve_native_fgmres(
     auto img = apply(solution);
     defect = img->copy();
     *defect += *source;
-    cur_rms = measure_vec(*defect, orb_rms, ci_rms);
+    cur_rms = assess_defect();
     audits_s += chrono::duration<double>(Clock::now() - begin).count();
     if (exact_sol_img_out) *exact_sol_img_out = img;
     std::printf("Z_NATIVE_CYCLE cycle=%d inner_steps=%d start_rms=%.16e inner_rms=%.16e true_orbital=%.16e true_ci=%.16e\n",
@@ -1344,7 +1403,8 @@ BlockFgmresResult solve_block_fgmres_flat(
     const bool log_native_cycles,
     ApplyBatch apply_batch,
     PrecondOne precond_one,
-    CleanSol clean_sol) {
+    CleanSol clean_sol,
+    const Matrix* all_ci_refs = nullptr) {
   using Clock = chrono::steady_clock;
   const size_t K = sources_flat.size();
   BlockFgmresResult out;
@@ -1376,10 +1436,17 @@ BlockFgmresResult solve_block_fgmres_flat(
 
   vector<vector<double>> defects = init_defect_flat;
   vector<double> cur_rms(K, 0.0);
+  vector<double> r_est(n_dim), inner_tols = tols;
+  NativeCiComplement complement(all_ci_refs, ci_size);
+  auto assess_defect = [&](size_t k) {
+    measure_flat(defects[k].data(), out.orb_rms[k], out.ci_rms[k]);
+    return complement.assess(k, out.cycles[k], defects[k].data() + orb_size, r_est.data() + orb_size,
+                             out.orb_rms[k], out.ci_rms[k], c_ci, tols[k], inner_tols[k]);
+  };
   vector<bool> audited(K, false);
   vector<size_t> active;
   for (size_t k = 0; k < K; ++k) {
-    cur_rms[k] = measure_flat(defects[k].data(), out.orb_rms[k], out.ci_rms[k]);
+    cur_rms[k] = assess_defect(k);
     if (cur_rms[k] < tols[k]) {
       out.converged[k] = true;
       const double x_nrm = std::sqrt(std::max(0.0, ddot_(i_n, out.sol_flat[k].data(), 1, out.sol_flat[k].data(), 1)));
@@ -1392,7 +1459,6 @@ BlockFgmresResult solve_block_fgmres_flat(
     }
   }
 
-  vector<double> r_est(n_dim);
   vector<vector<double>> img_active_vecs;
   bool had_basis = false;
 
@@ -1449,6 +1515,11 @@ BlockFgmresResult solve_block_fgmres_flat(
     for (size_t l = 0; l < p0; ++l) {
       const size_t k = active[l];
       const double* def_k = defects[k].data();
+      if (all_ci_refs) {
+        std::copy_n(def_k, n_dim, r_est.data());
+        complement.project(r_est.data() + orb_size);
+        def_k = r_est.data();
+      }
       const double sc = std::sqrt(std::max(0.0, ddot_(i_n, def_k, 1, def_k, 1)));
       scales[l] = sc;
       if (!(sc > 1.0e-30) || !std::isfinite(sc)) continue;
@@ -1508,6 +1579,7 @@ BlockFgmresResult solve_block_fgmres_flat(
       for (size_t c = 0; c < b_kept; ++c) {
         double* wcol = W_flat.data() + c * n_dim;
         std::copy_n(w_blk_vecs[c].data(), n_dim, wcol);
+        complement.project(wcol + orb_size);
         w_orig[c] = std::sqrt(std::max(0.0, ddot_(i_n, wcol, 1, wcol, 1)));
       }
 
@@ -1584,7 +1656,7 @@ BlockFgmresResult solve_block_fgmres_flat(
           double eo = 0.0, ec = 0.0;
           inner_rms[l] = measure_flat(r_est.data(), eo, ec);
         }
-        if (inner_rms[l] < 0.85 * tols[k]) {
+        if (inner_rms[l] < 0.85 * inner_tols[k]) {
           ++n_conv;
         } else {
           max_unconv_ratio = std::max(max_unconv_ratio, inner_rms[l] / std::max(1.0e-30, tols[k]));
@@ -1623,7 +1695,7 @@ BlockFgmresResult solve_block_fgmres_flat(
       audited[k] = true;
       for (size_t idx = 0; idx < n_dim; ++idx)
         defects[k][idx] = out.exact_img_flat[k][idx] + sources_flat[k][idx];
-      cur_rms[k] = measure_flat(defects[k].data(), out.orb_rms[k], out.ci_rms[k]);
+      cur_rms[k] = assess_defect(k);
       if (log_native_cycles && mpi__->rank() == 0) {
         std::printf("Z_NATIVE_CYCLE target=%zu cycle=%d inner_steps=%d start_rms=%.16e inner_rms=%.16e true_orbital=%.16e true_ci=%.16e\n",
                     k, out.cycles[k], local_block_steps, start_rms[l], inner_rms[l], out.orb_rms[k], out.ci_rms[k]);
@@ -1657,7 +1729,7 @@ BlockFgmresResult solve_block_fgmres_flat(
       out.exact_img_flat[k] = std::move(img_active_vecs[l]);
       for (size_t idx = 0; idx < n_dim; ++idx)
         defects[k][idx] = out.exact_img_flat[k][idx] + sources_flat[k][idx];
-      cur_rms[k] = measure_flat(defects[k].data(), out.orb_rms[k], out.ci_rms[k]);
+      cur_rms[k] = assess_defect(k);
       out.converged[k] = (cur_rms[k] < tols[k]);
     }
   }
@@ -3890,13 +3962,16 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
   shared_ptr<Matrix> zcore, gzcore_occ, fock_zcore, gzcore_rdm1;
   if (ncore_ || imag_ || additional_den) {
     Timer response_timer;
-    assert(ncore_ < nclosed);
+    if (ncore_ < 0 || ncore_ > nclosed) throw logic_error("invalid frozen core size in Z response");
     zcore = make_shared<Matrix>(nmobasis, nmobasis);
 
     if (imag_) {
       for (int i = 0; i != nclosed; ++i) {
         for (int j = 0; j != nclosed; ++j) {
-          if (i == j) continue;
+          // Frozen-frozen rotations preserve the doubly occupied projector.
+          // Their antisymmetric derivative is zero. Dividing roundoff by a
+          // small core gap would spuriously drive the physical response.
+          if (i == j || (i < ncore_ && j < ncore_)) continue;
           const double fdiff = fock_->element(j,j) - fock_->element(i,i);
           zcore->element(j, i) = fabs(fdiff) < 1.0e-8 ? 0.0 : - .5 * (grad_->first()->element(j, i) - grad_->first()->element(i, j)) / fdiff;
         }
@@ -5392,12 +5467,15 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
       const ZBatchTarget& tk = targets[idxs[k]];
       if (ncore_ || imag_ || tk.additional_den) {
         any_zcore = true;
-        assert(ncore_ < nclosed);
+        if (ncore_ < 0 || ncore_ > nclosed) throw logic_error("invalid frozen core size in Z response");
         auto zc_mat = make_shared<Matrix>(nmobasis, nmobasis);
         if (imag_) {
           for (int i = 0; i != nclosed; ++i) {
             for (int j = 0; j != nclosed; ++j) {
-              if (i == j) continue;
+              // Frozen-frozen rotations preserve the doubly occupied projector.
+              // Their antisymmetric derivative is zero. Dividing roundoff by a
+              // small core gap would spuriously drive the physical response.
+              if (i == j || (i < ncore_ && j < ncore_)) continue;
               const double fdiff = fock_->element(j, j) - fock_->element(i, i);
               zc_mat->element(j, i) = fabs(fdiff) < 1.0e-8 ? 0.0 : -0.5 * (tk.grad->first()->element(j, i) - tk.grad->first()->element(i, j)) / fdiff;
             }
@@ -5663,7 +5741,7 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
           storage, n_dim, orb_size, ci_size, c_orb, c_ci,
           sources_flat, init_x_flat, init_def_flat, eff_tols, eff_maxiters,
           /*log_native_cycles=*/true,
-          apply_batch_native, precond_one_native, clean_sol_native);
+          apply_batch_native, precond_one_native, clean_sol_native, project_all ? refs.get() : nullptr);
       if (zprof().enabled) { zprof().solve_total += znow() - tsolve0; zprof().report(); }
 
       vector<shared_ptr<const native_csf::Vector>> sols_scaled(K);

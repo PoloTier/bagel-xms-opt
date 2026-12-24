@@ -28,7 +28,7 @@
  constexpr size_t kPersistentPanelLimitBytes = 64 * mib;
  // Match the Term-1 allowance in CPCASSCF's z_problem.
  constexpr size_t kResponseCapBytes = 2048 * mib;
-@@ -132,6 +142,16 @@ struct PanelDF::QCache {
+@@ -186,6 +196,16 @@ struct PanelDF::QCache {
  };
 
  struct PanelDF::ScratchPool {
@@ -43,9 +43,9 @@
 +  bool xr_report=false;
 +
    shared_ptr<QCache> q_cache;
+   shared_ptr<const ReferenceMetric> reference_metric;
    atomic<uint64_t> z_direct_calls{0}, z_direct_rhs{0}, k_direct_calls{0};
-   mutex mu;
-@@ -142,6 +162,9 @@ struct PanelDF::ScratchPool {
+@@ -197,6 +217,9 @@ struct PanelDF::ScratchPool {
    bool in_use = false;
 
    ~ScratchPool() {
@@ -55,7 +55,7 @@
      buf.reset();
      charge.reset();
    }
-@@ -440,35 +463,40 @@ bool PanelDF::try_direct(size_t nvec, size_t m, const double* x, double scale,
+@@ -498,35 +521,40 @@ bool PanelDF::try_direct(size_t nvec, size_t m, const double* x, double scale,
    unique_ptr<Workspace> charge;
    if (!z_response)
      charge.reset(new Workspace(sum({fixed, fp64({width, nn}), fp64({width, mm})})));
@@ -116,7 +116,7 @@
  #ifdef _OPENMP
      #pragma omp parallel num_threads(threads)
  #endif
-@@ -484,7 +512,7 @@ bool PanelDF::try_direct(size_t nvec, size_t m, const double* x, double scale,
+@@ -542,7 +570,7 @@ bool PanelDF::try_direct(size_t nvec, size_t m, const double* x, double scale,
        #pragma omp for schedule(static)
  #endif
        for (size_t a = 0; a < count; ++a) {
@@ -125,7 +125,7 @@
          for (size_t v = 0; v < nvec; ++v)
            dgemm_("N", "N", n, m, m, scale, local + v*nm, n, w + a*mm, m, 1.0, y + v*nm, n);
        }
-@@ -499,6 +527,7 @@ bool PanelDF::try_direct(size_t nvec, size_t m, const double* x, double scale,
+@@ -557,6 +585,7 @@ bool PanelDF::try_direct(size_t nvec, size_t m, const double* x, double scale,
      for (size_t t = 0; t < nt; ++t) value += partial[i + t*stride];
      add(i, value);
    }
@@ -133,7 +133,7 @@
    return true;
  }
 
-@@ -658,6 +687,49 @@ void PanelDF::generate_rect(size_t first, size_t count, double* dest) const {
+@@ -716,6 +745,49 @@ void PanelDF::generate_rect(size_t first, size_t count, double* dest) const {
  void PanelDF::visit_triangular(const function<void(size_t, const Panel&, const double*)>& fn) const {
    const size_t q = naux_;
    if (panels_.empty()) return;

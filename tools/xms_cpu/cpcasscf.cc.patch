@@ -11,7 +11,32 @@
  #include <cmath>
  #include <chrono>
  #include <cerrno>
-@@ -1316,6 +1318,90 @@ void solve_block_lsq(const int m, const int k, const int p,
+@@ -831,6 +833,24 @@ inline void project_native_ci_fast(Matrix& ci, const Matrix& refs, const bool pr
+   }
+ }
+
++// Assemble the physical CI source before freezing it for the full Z audit.
++// C^T (I - C C^T) b = (I - C^T C) C^T b can exceed the Z tolerance even
++// when the roots are orthonormal to working precision. Reorthogonalize only
++// the all-root source. The full residual below is never cleaned up in place.
++inline void project_native_ci_source(Matrix& ci, const Matrix& refs, bool project_all,
++                                     size_t ndet, size_t target) {
++  if (ci.ndim() != refs.ndim() || ci.mdim() != refs.mdim() || !ndet || !refs.mdim())
++    throw logic_error("Invalid native CI source dimensions");
++  project_native_ci_fast(ci, refs, project_all);
++  if (!project_all) return;
++  const int states = refs.mdim();
++  Matrix overlap(states, states);
++  subtract_ci_references(ci.data(), refs.data(), overlap.data(), refs.ndim(), states);
++  if (mpi__->rank() == 0 && zprof().enabled)
++    std::printf("Z_NATIVE_SOURCE target=%zu first_reference_rms=%.16e\n",
++                target, overlap.norm() / std::sqrt(double(ndet) * states));
++}
++
+ // All-root CI response is restricted to the complement of C. For P = I - C C^T
+ // a large unprojected source can leave C^T P b = (I - C^T C) C^T b plus roundoff.
+ // Krylov must not try to invert that near-null component. Reapply P only to
+@@ -1375,6 +1395,90 @@ void solve_block_lsq(const int m, const int k, const int p,
    dgemm_("N", "N", m, p, k, -1.0, H, ldH, Y.data(), k, 1.0, Q_res.data(), m);
  }
 
@@ -102,8 +127,8 @@
  struct BlockFgmresResult {
    vector<vector<double>> sol_flat;
    vector<vector<double>> exact_img_flat;
-@@ -1347,6 +1433,10 @@ BlockFgmresResult solve_block_fgmres_flat(
-     CleanSol clean_sol) {
+@@ -1407,6 +1511,10 @@ BlockFgmresResult solve_block_fgmres_flat(
+     const Matrix* all_ci_refs = nullptr) {
    using Clock = chrono::steady_clock;
    const size_t K = sources_flat.size();
 +  const bool single_native = log_native_cycles && K == 1;
@@ -113,7 +138,7 @@
    BlockFgmresResult out;
    out.sol_flat = init_x_flat;
    out.exact_img_flat.resize(K);
-@@ -1482,6 +1572,7 @@ BlockFgmresResult solve_block_fgmres_flat(
+@@ -1553,6 +1661,7 @@ BlockFgmresResult solve_block_fgmres_flat(
      bool have_lsq = false;
 
      while (v_start < v_end && nz < max_z_cols && local_block_steps < min_avail) {
@@ -121,7 +146,7 @@
        const size_t b_want = std::min<size_t>(v_end - v_start, max_z_cols - nz);
        vector<const double*> z_ptrs;
        z_ptrs.reserve(b_want);
-@@ -1496,9 +1587,15 @@ BlockFgmresResult solve_block_fgmres_flat(
+@@ -1567,9 +1676,15 @@ BlockFgmresResult solve_block_fgmres_flat(
          }
        }
        const size_t b_kept = z_ptrs.size();
@@ -138,7 +163,7 @@
        out.total_mv += b_kept;
        ++local_block_steps;
        for (size_t k : active) ++out.steps[k];
-@@ -1557,6 +1654,7 @@ BlockFgmresResult solve_block_fgmres_flat(
+@@ -1629,6 +1744,7 @@ BlockFgmresResult solve_block_fgmres_flat(
        v_end = nv;
        nz += b_kept;
 
@@ -146,7 +171,7 @@
        // Exact small least-squares solve min_Y ||G_small - H_small Y||_F
        H_small.assign(nv * nz, 0.0);
        for (size_t c = 0; c < nz; ++c)
-@@ -1590,6 +1688,23 @@ BlockFgmresResult solve_block_fgmres_flat(
+@@ -1662,6 +1778,23 @@ BlockFgmresResult solve_block_fgmres_flat(
            max_unconv_ratio = std::max(max_unconv_ratio, inner_rms[l] / std::max(1.0e-30, tols[k]));
          }
        }
@@ -170,7 +195,7 @@
        if (r_new == 0 || n_conv == p0) break;
        if (n_conv > 0 && n_conv < p0 && local_block_steps >= 4 && max_unconv_ratio > 50.0) break;
      }
-@@ -1610,6 +1725,7 @@ BlockFgmresResult solve_block_fgmres_flat(
+@@ -1682,6 +1815,7 @@ BlockFgmresResult solve_block_fgmres_flat(
      }
 
      // Exact batched FP64 residual audit
@@ -178,10 +203,10 @@
      const auto aud_t0 = Clock::now();
      apply_batch(sol_ptrs_active, img_active_vecs);
      const double aud_dt = chrono::duration<double>(Clock::now() - aud_t0).count();
-@@ -1624,6 +1740,13 @@ BlockFgmresResult solve_block_fgmres_flat(
+@@ -1696,6 +1830,13 @@ BlockFgmresResult solve_block_fgmres_flat(
        for (size_t idx = 0; idx < n_dim; ++idx)
          defects[k][idx] = out.exact_img_flat[k][idx] + sources_flat[k][idx];
-       cur_rms[k] = measure_flat(defects[k].data(), out.orb_rms[k], out.ci_rms[k]);
+       cur_rms[k] = assess_defect(k);
 +      if (xr_steps)
 +        std::fprintf(stderr,
 +          "XR_Z_AUDIT control=0 cycle=%d step=%d apply_s=%.9g tmp01_s=%.9g fullz_s=%.9g "
@@ -192,7 +217,7 @@
        if (log_native_cycles && mpi__->rank() == 0) {
          std::printf("Z_NATIVE_CYCLE target=%zu cycle=%d inner_steps=%d start_rms=%.16e inner_rms=%.16e true_orbital=%.16e true_ci=%.16e\n",
                      k, out.cycles[k], local_block_steps, start_rms[l], inner_rms[l], out.orb_rms[k], out.ci_rms[k]);
-@@ -1723,19 +1846,9 @@ void add_z_excitation(const Determinants& det, const int i, const int j, const d
+@@ -1795,19 +1936,9 @@ void add_z_excitation(const Determinants& det, const int i, const int j, const d
    }
  }
 
@@ -214,7 +239,7 @@
  }
 
  size_t csf_sigma_tile() {
-@@ -1781,7 +1894,7 @@ class ZCSFAction {
+@@ -1853,7 +1984,7 @@ class ZCSFAction {
    vector<double> ordered_, packed_, work_, image_;
    bool fixed_singlet_ = true;
    size_t row_tile_ = csf_sigma_tile();
@@ -223,7 +248,7 @@
    csf_sigma::ApplyTiming fixed_timing_, trial_timing_;
  public:
    bool check;
-@@ -1793,7 +1906,7 @@ public:
+@@ -1865,7 +1996,7 @@ public:
    ZCSFAction(const char* path, const Dvec& ref, vector<double> weights)
      : table_(csf_rdm4::load(path,ref.det()->norb(),ref.det()->nelea(),ref.det()->neleb(),ref.det()->size())),
        op_(csf_sigma::cached_operator(table_)), n_(ref.det()->norb()), weights_(std::move(weights)), reference_(ref.ij()), pairs_(ref.ij()),
@@ -232,7 +257,77 @@
      if (ref.ij()!=weights_.size()) throw invalid_argument("Z CSF weights disagree with reference roots");
      for (size_t i=0; i<ref.ij(); ++i) {
        const double r=op_->project(ref.data(i)->data(),reference_[i]);
-@@ -4394,8 +4507,8 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
+@@ -2662,13 +2793,50 @@ public:
+
+   void set_force_unfused(const bool v) { force_unfused_ = v; }
+
+-  // Sum g_ij E_ij|C_s> directly in CSFs before applying the CI/orbital scaling.
+-  void add_frozen_core(Matrix& source,const Matrix& gzcore,int nclosed) {
++  // The real SA density varies on both sides of |C_s><C_s|. After division
++  // by w_s we need G[Z] + G[Z]^T, Z = Z_sc + D. SMITH already supplies
++  // one G[D] (XMS dcheck). Subtract just that copy in the CI source.
++  // Keep the orbital response and the Z operator independent of this step.
++  void add_xms_ci_response(Matrix& source, const Matrix& gzcore, int nclosed,
++                           const shared_ptr<const Matrix>& dcheck, const MOFile& active) {
+     check_shape(source);
++    const size_t occ = nclosed + n_;
++    if (!dcheck || dcheck->ndim() != occ || dcheck->mdim() != occ ||
++        active.hz() || active.nocc() != n_ || active.sizeij() != n_*(n_+1)/2)
++      throw logic_error("XMS CI response requires padded dcheck and active KH integrals");
++    for (double w : weights_)
++      if (!(std::abs(w - 1.0/states_) < 1.e-13))
++        throw logic_error("XMS CI response requires equal state weights");
++    if (gzcore.ndim() < occ || gzcore.mdim() != occ)
++      throw logic_error("Invalid occupied-column XMS response");
++    for (size_t j=0; j<occ; ++j) {
++      for (size_t i=0; i<occ; ++i) {
++        const double d = dcheck->element(i,j);
++        if (!std::isfinite(d) || ((i<size_t(nclosed) || j<size_t(nclosed)) && d != 0.) ||
++            std::abs(d - dcheck->element(j,i)) > 1.e-10 * std::max(1., std::abs(d)))
++          throw logic_error("Expected a symmetric active-space XMS dcheck");
++      }
++    }
++
++    // D is zero outside the active block. Reuse the CI Hamiltonian's
++    // packed (ij|kl), whose pair indices must be in ascending order.
++    const auto eri = [&](int i, int j, int k, int l) {
++      return active.mo2e(std::min(i,j), std::max(i,j), std::min(k,l), std::max(k,l));
++    };
+     const int p=n_*n_;
+     vector<double> g(p);
+-    for (int j=0;j<n_;++j) for (int i=0;i<n_;++i)
+-      g[i+j*n_]=gzcore.element(i+nclosed,j+nclosed);
++    for (int j=0; j<n_; ++j) {
++      for (int i=0; i<=j; ++i) {
++        double gd = 0.;
++        for (int l=0; l<n_; ++l)
++          for (int k=0; k<n_; ++k)
++            gd += dcheck->element(nclosed+k,nclosed+l) * (eri(i,j,k,l) - 0.5*eri(i,k,j,l));
++        const int u = i+nclosed, v = j+nclosed;
++        const double value = gzcore.element(u,v) + gzcore.element(v,u) - gd;
++        if (!std::isfinite(value)) throw runtime_error("Nonfinite XMS CI response");
++        g[i+j*n_] = g[j+i*n_] = value;
++      }
++    }
+     int n_teams = 1, inner = 1;
+     choose_teams(states_, rows_, static_cast<size_t>(rows_) * static_cast<size_t>(p) * sizeof(double),
+                  n_teams, inner);
+@@ -4107,12 +4275,12 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
+       dscal_(ci->ndim(),1.0/weights[s],ci->element_ptr(0,s),1);
+     if (zcore) {
+       add_zcore_orb(*orb);
+-      action.add_frozen_core(*ci,*gzcore_occ,nclosed);
++      action.add_xms_ci_response(*ci, *gzcore_occ, nclosed, additional_den, *fci_->jop());
+     }
+     orb->antisymmetrize();
+     purify(*orb,nclosed,nact,nvirt);
+-    native_csf::project(*ci,*refs,project_all);
+     const size_t ndet=ctx->table->ndet();
++    project_native_ci_source(*ci, *refs, project_all, ndet, 0);
+     const double lambda=max(sqrt(static_cast<double>(ndet)*states/orb->size()),1.0);
+     ci->scale(1./lambda);
+     auto source=make_shared<native_csf::Vector>(orb,ci);
+@@ -4469,8 +4637,8 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
    denom->second()->scale(1.0/(lambda*lambda));
 
    using ZVector = PairFile<Matrix,Dvec>;
@@ -243,7 +338,7 @@
    const double rhs_init_rms = source->first()->rms() + source->second()->rms() * lambda;
    const bool zero_rhs = !refine && rhs_init_rms < 1.0e-30;
 
-@@ -4516,7 +4629,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
+@@ -4591,7 +4759,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
    }
    profile_timer.tick_print("Z-CASSCF setup: source and initial guess");
 
@@ -252,7 +347,7 @@
    ZKHContext kh(profile_kh);
    const string csf_path_str = casopt::active_config().enabled ? casopt::active_config().z_csf_table : string();
    const char* csf_path = csf_path_str.empty() ? nullptr : csf_path_str.c_str();
-@@ -4534,7 +4647,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
+@@ -4609,7 +4777,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
      profile_timer.tick_print("Z-CASSCF setup: CSF reference excitations");
    }
    shared_ptr<const ZResponseDensity> response;
@@ -261,7 +356,7 @@
      {
        lock_guard<mutex> lk(shared_ctx_->mu);
        response = shared_ctx_->det_response_cache;
-@@ -4549,7 +4662,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
+@@ -4624,7 +4792,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
      }
    }
 
@@ -270,7 +365,7 @@
    const string& tr_cfg = casopt::active_config().z_trial_reuse;
    if (casopt::active_config().enabled) {
      kh.mode = (tr_cfg == "on") ? "1" : (tr_cfg == "off" ? "0" : "auto");
-@@ -4557,7 +4670,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
+@@ -4632,7 +4800,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
      kh.mode = "0";
    }
    if (kh.mode != "0" && kh.mode != "1" && kh.mode != "auto")
@@ -279,7 +374,7 @@
    if (kh.csf) kh.reason = "csf";
    else if (kh.mode != "0") {
      kh.budget = trial_workspace_budget();
-@@ -5018,7 +5131,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
+@@ -5093,7 +5261,7 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
                  zthresh,orbital_rms,ci_rms,kh.iterations);
 
    shared_ptr<const ZVector> exact_result_img;
@@ -288,7 +383,7 @@
    if (need_verify) {
      const auto t0 = chrono::steady_clock::now();
      // Evaluate b + A z in the common determinant coordinates through the exact native path (bypassing cache).
-@@ -5224,7 +5337,7 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets,
+@@ -5299,7 +5467,7 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets,
      const auto& ids = buckets[i];
      const auto& key = bucket_keys[i];
      const bool det_auto_seq = !key.is_native && batch_mode == "auto" && detex && detex->size() > 4096;
@@ -297,7 +392,49 @@
          (casopt_cfg.enabled && (!casopt_cfg.z_csf_table.empty() || casopt_cfg.z_preconditioner == "thc")));
      if ((!allow_single_bounded && ids.size() == 1) || det_legacy) {
        for (const size_t k : ids)
-@@ -5847,10 +5960,10 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets,
+@@ -5609,11 +5777,11 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets,
+           dscal_(ci->ndim(), 1.0 / weights[static_cast<size_t>(s)], ci->element_ptr(0, s), 1);
+         if (zcores[k]) {
+           add_zcore_orb_k(k, *orb);
+-          action.add_frozen_core(*ci, *gzcore_occs[k], nclosed);
++          action.add_xms_ci_response(*ci, *gzcore_occs[k], nclosed, tk.additional_den, *fci_->jop());
+         }
+         orb->antisymmetrize();
+         purify_orb_mat(*orb, nclosed, nact, nvirt);
+-        project_native_ci_fast(*ci, *refs, project_all);
++        project_native_ci_source(*ci, *refs, project_all, ndet, k);
+         ci->scale(1.0 / lambda);
+         sources[k] = make_shared<native_csf::Vector>(orb, ci);
+         pack_zsub_part(*orb, sources_flat[k].data());
+@@ -5801,6 +5969,27 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets,
+         add_zcore_orb_k(k, *xmat);
+         xmat->symmetrize();
+         xmat->scale(0.5);
++        // In this normalization X_vo = B_ov^T/2 + (Z Q)_vo + R_vo/2.
++        // Use the stationary overlap multiplier only after accepting the
++        // original full response. No extra Hessian action or gradient update.
++        if (total_K == 1 && !check_mode && z_bounded() && project_all && imag_ &&
++            tk.namd_jobtitle == "force" && tk.namd_istate == tk.namd_jstate &&
++            nclosed && nact && nvirt && nocca+nvirt == size_t(nmobasis)) {
++          const auto& image = bres.exact_img_flat[k];
++          const auto& source = sources_flat[k];
++          double largest = 0.0;
++          for (size_t i = 0; i < nocca; ++i) {
++            for (size_t a = nocca; a < size_t(nmobasis); ++a) {
++              const size_t off = a + i*nmobasis;
++              const double correction = 0.5*(image[off] + source[off]);
++              const double value = xmat->element(a,i) - correction;
++              if (!std::isfinite(value)) throw runtime_error("nonfinite stationary overlap multiplier");
++              xmat->element(i,a) = xmat->element(a,i) = value;
++              largest = max(largest, abs(correction));
++            }
++          }
++          std::fprintf(stderr, "XR_Z_STATIONARY max_change=%.16e\n", largest);
++        }
+         shared_ptr<RDM<1>> zr1;
+         shared_ptr<RDM<2>> zr2;
+         tie(zr1, zr2) = action.final_rdms(*sols_scaled[k]->second());
+@@ -5925,10 +6114,10 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets,
          pack_zsub_part(*src->second(), sources_flat[k].data() + orb_size);
        }
 
@@ -310,7 +447,7 @@
          {
            lock_guard<mutex> lk(shared_ctx_->mu);
            response = shared_ctx_->det_response_cache;
-@@ -5863,7 +5976,7 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets,
+@@ -5941,7 +6130,7 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets,
            shared_ctx_->det_response_cache = response;
          }
        }
@@ -319,7 +456,7 @@
        const string& tr_cfg = casopt_cfg.z_trial_reuse;
        kh.mode = casopt_cfg.enabled ? ((tr_cfg == "on") ? "1" : (tr_cfg == "off" ? "0" : "auto")) : "0";
        if (kh.mode != "0") {
-@@ -6014,7 +6127,7 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets,
+@@ -6092,7 +6281,7 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets,
 
        vector<shared_ptr<ZVector>> sols(K);
        vector<shared_ptr<const ZVector>> exact_imgs(K);
@@ -328,7 +465,7 @@
        const bool allow_unconv_flag = !z_bounded() && casopt_cfg.z_allow_unconverged;
 
        auto eval_exact_true_det = [&](const shared_ptr<const ZVector>& vec) {
-@@ -6257,7 +6370,10 @@ shared_ptr<Htilde> CPCASSCF::complete_orbital_sigma(const shared_ptr<const Matri
+@@ -6335,7 +6524,10 @@ shared_ptr<Htilde> CPCASSCF::complete_orbital_sigma(const shared_ptr<const Matri
                 1.0, buf.data(), static_cast<int>(nbas));
        }
      } else if (const auto* panel_df = dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get())) {

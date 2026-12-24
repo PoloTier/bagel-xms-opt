@@ -212,7 +212,13 @@ shared_ptr<const Matrix> Jop::compute_mo2e(const int nstart, const int nfence) {
   // TODO : DFDistT needs to be modified to handle cases where number of nodes is larger than half->nocc() * cdata.mdim()
   shared_ptr<DFFullDist> buf;
   if (half->nocc() * cdata.mdim() > mpi__->size()) {
-    buf = half->compute_second_transform(cdata)->apply_J();
+    buf = half->compute_second_transform(cdata);
+    // The active-only transform must use the same reference metric as the
+    // core Fock. The original half remains raw for its other consumers.
+    const auto* panels = dynamic_cast<const xms_memory::PanelDF*>(geom_->df().get());
+    if (!panels || buf->block().size() != 1 || buf->block(0)->asize() != panels->naux() ||
+        !panels->whiten_reference(buf->block(0)->data(), buf->block(0)->b1size()*buf->block(0)->b2size()))
+      buf = buf->apply_J();
   } else {
     buf = half->apply_J()->compute_second_transform(cdata);
   }

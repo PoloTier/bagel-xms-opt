@@ -119,6 +119,60 @@ struct FoldedPairs {
 
 } // namespace
 
+namespace {
+// Apply W = U diag(s^(-1/2)) U^T without first rounding the large, mutually
+// cancelling entries of W. Rotate back to the original auxiliary coordinates:
+// saved halves can then be contracted with the ordinary DF/SMITH intermediates.
+struct ReferenceMetric {
+  Workspace charge;
+  const size_t q;
+  unique_ptr<double[]> u;
+  vector<double> inv;
+
+  ReferenceMetric(Matrix& metric, double threshold)
+      : charge(fp64({metric.ndim(), metric.ndim()+1})), q(metric.ndim()),
+        u(new double[q*q]), inv(q) {
+    VectorB roots(q);
+    metric.diagonalize(roots);
+    copy_n(metric.data(), q*q, u.get());
+    charge.materialized();
+    size_t rank = 0;
+    for (size_t i = 0; i < q; ++i) {
+      if (!isfinite(roots(i))) throw Refused("nonfinite Coulomb metric eigenvalue");
+      const bool keep = roots(i) > threshold;
+      if (keep) {
+        inv[i] = 1.0 / sqrt(roots(i));
+        ++rank;
+      }
+      // Preserve Matrix::inverse_half for consumers that still need dense W.
+      const double scale = keep ? 1.0 / sqrt(sqrt(roots(i))) : 0.0;
+      dscal_(q, scale, metric.element_ptr(0, i), 1);
+    }
+    if (!rank) throw Refused("empty Coulomb metric subspace");
+    metric = metric ^ metric;
+    fprintf(stderr, "XMS_REFERENCE_METRIC q=%zu rank=%zu threshold=%.16e min_keep=%.16e max_drop=%.16e\n",
+            q, rank, threshold, roots(q-rank), rank == q ? 0.0 : roots(q-rank-1));
+  }
+
+  // Raw half transforms and the Coulomb source are both q-by-cols.
+  void whiten(double* data, size_t cols) const {
+    const size_t width = min<size_t>(cols, 256);
+    Workspace hold(fp64({q,width}));
+    unique_ptr<double[]> tmp(new double[q*width]);
+    for (size_t j = 0; j < cols; j += width) {
+      const size_t n = min(cols-j, width);
+      double* block = data + q*j;
+      dgemm_("T","N",q,n,q,1.0,u.get(),q,block,q,0.0,tmp.get(),q);
+      if (!j) hold.materialized();
+      for (size_t col = 0; col < n; ++col)
+        for (size_t i = 0; i < q; ++i) tmp[col*q+i] *= inv[i];
+      dgemm_("N","N",q,n,q,1.0,u.get(),q,tmp.get(),q,0.0,block,q);
+    }
+  }
+};
+
+} // namespace
+
 // A reference-stage cache of L_Q = (V^(-1/2) A)_Q. The file layout is
 // [auxiliary tile][AO panel][Q in tile][packed pair in panel]. A whole
 // read tile is contiguous and setup never needs a full transposed tensor.
@@ -133,6 +187,7 @@ struct PanelDF::QCache {
 
 struct PanelDF::ScratchPool {
   shared_ptr<QCache> q_cache;
+  shared_ptr<const ReferenceMetric> reference_metric;
   atomic<uint64_t> z_direct_calls{0}, z_direct_rhs{0}, k_direct_calls{0};
   mutex mu;
   // Member order: charge outlives buf so reservation releases after buffer frees.
@@ -285,7 +340,10 @@ PanelDF::PanelDF(const Geometry& g, double threshold, const PanelOptions& option
     q_aux_[ia] = amax;
     if (amax > max_q_aux_) max_q_aux_ = amax;
   }
-  data2_->inverse_half(threshold);
+  if (ledger() && !options.probe && data2_->localized() && threshold > 0.0)
+    scratch_->reference_metric = make_shared<ReferenceMetric>(*data2_, threshold);
+  else
+    data2_->inverse_half(threshold);
   data2_->localize();
 
   if (!options.directory.empty()) {
@@ -717,16 +775,38 @@ void PanelDF::prepare_q_cache(const string& directory) const {
     white_charge.reset(new Workspace(fp64({max_panel_pairs_, slab})));
     white.reset(new double[max_panel_pairs_*slab]);
   }
+  // Keep one projected panel, never a second copy of the AO triangle.
+  const auto metric = atomic_load(&scratch_->reference_metric);
+  unique_ptr<Workspace> projected_charge;
+  unique_ptr<double[]> projected;
+  if (metric) {
+    projected_charge.reset(new Workspace(fp64({q, max_panel_pairs_})));
+    projected.reset(new double[q*max_panel_pairs_]);
+  }
   visit_triangular([&](size_t, const Panel& panel, const double* raw) {
     const size_t pairs = panel.pair_count;
+    const double* right = data2_->data();
+    const double* left = raw;
+    const char* op = "T";
+    size_t ld = q;
+    if (metric) {
+      // (A^T U) diag(s^(-1/2)) is shared by all output Q tiles.
+      right = metric->u.get();
+      dgemm_("T", "N", pairs, q, q, 1.0, raw, q, right, q, 0.0, projected.get(), pairs);
+      for (size_t i = 0; i < q; ++i)
+        dscal_(pairs, metric->inv[i], projected.get()+i*pairs, 1);
+      left = projected.get();
+      op = "N";
+      ld = pairs;
+    }
     if (!disk) {
-      dgemm_("T", "T", pairs, q, q, 1.0, raw, q, data2_->data(), q, 0.0,
+      dgemm_(op, "T", pairs, q, q, 1.0, left, ld, right, q, 0.0,
              cache->memory.get() + panel.pair_offset, tri);
       return;
     }
     for (size_t first = 0; first < q; first += slab) {
       const size_t rows = min(slab, q-first);
-      dgemm_("T", "T", pairs, rows, q, 1.0, raw, q, data2_->data()+first, q,
+      dgemm_(op, "T", pairs, rows, q, 1.0, left, ld, right+first, q,
              0.0, white.get(), pairs);
       for (size_t a = 0; a < rows; a += width) {
         const size_t count = min(width, rows-a);
@@ -735,6 +815,9 @@ void PanelDF::prepare_q_cache(const string& directory) const {
       }
     }
   });
+  // The projected panel need not overlap the worker-local folded copies.
+  projected.reset();
+  projected_charge.reset();
   if (white_charge) white_charge->materialized();
   if (disk && fdatasync(cache->disk.fd)) throw Refused("Q scratch synchronization failed");
   if (cache->charge) cache->charge->materialized();
@@ -773,6 +856,7 @@ void PanelDF::prepare_q_cache(const string& directory) const {
 }
 
 void PanelDF::release_q_cache() const noexcept {
+  atomic_store(&scratch_->reference_metric, shared_ptr<const ReferenceMetric>{});
   auto cache = atomic_exchange(&scratch_->q_cache, shared_ptr<QCache>{});
   if (!cache) return;
   fprintf(stderr, "XMS_MEMORY {\"kind\":\"q_cache\",\"stage\":\"reference\",\"storage\":\"%s\","
@@ -1194,6 +1278,13 @@ void PanelDF::density_batch(const double* den, size_t nvec, double* out) const {
   });
 }
 
+bool PanelDF::whiten_reference(double* data, size_t cols) const {
+  const auto metric = atomic_load(&scratch_->reference_metric);
+  if (!metric) return false;
+  if (cols) metric->whiten(data, cols);
+  return true;
+}
+
 void PanelDF::half_batch(const double* coeff, size_t ldc, size_t ncols, double* out, bool apply_j) const {
   if (ncols == 0) return;
   const size_t q = naux_, n = nindex1_;
@@ -1268,6 +1359,10 @@ void PanelDF::half_batch(const double* coeff, size_t ldc, size_t ncols, double* 
   ++transforms_;
 
   if (apply_j) {
+    if (whiten_reference(out, n*ncols)) {
+      ++whitened_;
+      return;
+    }
     const double* jhalf = data2_->data();
     const int tj = (nthreads > 1 && n >= 2) ? min<int>(nthreads, static_cast<int>(n)) : 1;
 #if defined(HAVE_MKL_H) && defined(_OPENMP)

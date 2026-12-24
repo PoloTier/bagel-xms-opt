@@ -317,7 +317,15 @@ void Fock<DF>::fock_two_electron_part_with_coeff(const MatView ocoeff, const boo
     if (rhf) {
       Matrix oc(ocoeff);
       auto coeff = make_shared<const Matrix>(*oc.transpose() * (2.0 * scale_coulomb));
-      *this += *df->compute_Jop(half, coeff, true);
+      if (const auto* panels = dynamic_cast<const xms_memory::PanelDF*>(df.get())) {
+        // The half is already whitened. Apply the remaining W in exactly
+        // the same auxiliary basis before contracting with raw AO panels.
+        auto rho = half->compute_cd(coeff, df->data2(), 0);
+        if (!panels->whiten_reference(rho->data(), 1)) *rho = *df->data2() * *rho;
+        *this += *df->compute_Jop_from_cd(rho);
+      } else {
+        *this += *df->compute_Jop(half, coeff, true);
+      }
     } else {
       if (!store_half_) half.reset();
       shared_ptr<Matrix> jop = df->compute_Jop(density_);

@@ -536,7 +536,7 @@ void before_ao(const Geometry& g) {
     const Count panel_pairs = std::min(pairs, product({cols, d.n}));
     const Count slab = file ? std::min(fp64({panel_pairs, d.q}),
         std::max<Count>(64*mib, fp64({panel_pairs, width}))) : 0;
-    const Count build = sum({fp64({panel_pairs, d.q}), slab});
+    const Count build = sum({fp64({2, panel_pairs, d.q}), slab});
     // Size the core Fock including its saved half and worker scratch.
     // Further reference objects are checked against live headroom at allocation.
     const Count half = fp64({d.q, d.closed, d.n});
@@ -558,7 +558,8 @@ void before_ao(const Geometry& g) {
     const Count joint_bytes = joint ? fp64({2, d.q, occ, occ}) : 0;
     const Count micro = joint ? sum({rotate, joint_bytes, fp64({2, nt, d.n, occ}),
         fp64({nt, d.n, d.n}), file ? fp64({width, pairs}) : 0}) : 0;
-    const Count estimate = sum({live, fp64({d.q,d.q}), std::max({build, fock, guess, rotate, micro})});
+    const Count estimate = sum({live, fp64({d.q,d.q}), fp64({d.q, sum({d.q,1})}),
+                                std::max({build, fock, guess, rotate, micro})});
     t.record("q_cache_plan", "reference", "\"storage\":\"" + t.q_cache +
              "\",\"tensor_bytes\":" + std::to_string(bytes) +
              ",\"width\":" + std::to_string(width) +
@@ -646,10 +647,11 @@ void after_ao(const Geometry& g) {
     }
     throw DryRunComplete{};
   }
+  // Even without a Q cache, release the factored reference metric before PT2.
+  const auto df = std::dynamic_pointer_cast<const PanelDF>(g.df());
+  t.reference_panels = df;
   if (t.q_cache != "off") {
-    const auto df = std::dynamic_pointer_cast<const PanelDF>(g.df());
     if (!df) throw Refused("reference Q cache requires PanelDF");
-    t.reference_panels = df;
     df->prepare_q_cache(t.q_directory);
   }
 }

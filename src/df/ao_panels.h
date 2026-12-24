@@ -122,6 +122,8 @@ class PanelDF final : public DFDist {
   // Batched triangular BLAS-3 operators (single upper-triangular pass over panels).
   void coulomb_batch(const double* cd, size_t nvec, double* out) const;
   void density_batch(const double* den, size_t nvec, double* out) const;
+  // In-place W times q-by-cols during the reference. False leaves data untouched.
+  bool whiten_reference(double* data, size_t cols) const;
   void half_batch(const double* coeff, size_t ldc, size_t ncols, double* out, bool apply_j = false) const;
   // Add Z Term 1 to contiguous [vector,occupied,AO] targets. False leaves
   // every output untouched, allowing the half-transform path to take over.

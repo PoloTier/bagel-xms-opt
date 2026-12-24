@@ -172,18 +172,30 @@
  struct SchurScopedMklLocalThreads {
  #ifdef HAVE_MKL_H
    int prev = 0;
-@@ -4037,6 +4179,10 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+@@ -4037,6 +4179,22 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
      effective_max_recycle = static_cast<int>(std::min<size_t>(
          static_cast<size_t>(opt_cfg.lambda_recycle_max_vecs), per_state_max));
    }
 +  const bool accelerated = ::bagel::xms_cpu::accelerated();
 +  const bool xr_l_trace = static_cast<bool>(t_orthogonal_);
++  // Report the actual SS-SR solver metadata once per geometry. Matching
++  // end-point ranks are necessary, but do not guarantee a smooth interval.
++  if (::bagel::xms_cpu::audit() && !xr_l_trace && info_->sssr()) {
++    for (int state=0; state<nstates_; ++state) {
++      for (const char* tag : {"x", "h", "xx", "hh", "xh", "xxh", "xhh"}) {
++        const size_t rank = denom_->retained_rank(tag, state);
++        std::fprintf(stderr, "XR_VERIFY_RANK state=%d sector=%s dim=%zu rank=%zu min_retained=%.17g\n",
++                     state, tag, rank + denom_->null_count(tag, state), rank,
++                     denom_->min_retained_ovlp(tag, state));
++      }
++    }
++  }
 +  const bool xr_l_dot = xr_l_trace &&
 +      zero_aibj && mpi__->size() == 1 && pt2_sched.outer_teams == 1;
    const bool capture_energy_krylov = !t_orthogonal_ && info_->grad() && effective_max_recycle > 0;
    std::vector<StateKrylovCache> saved_krylov(capture_energy_krylov ? nstates_ : 0);
 
-@@ -4171,7 +4317,8 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+@@ -4171,7 +4329,8 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
        src_ptrs[i] = source->data(i).get();
        out_ptrs[i] = zero_aibj_schur_sources[i].get();
      }
@@ -193,7 +205,7 @@
    }
 
    auto solve_one_state = [&](CASPT2& obj,
-@@ -4427,6 +4574,11 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+@@ -4427,6 +4586,11 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
      AibjSchurContext schur_ctx;
      shared_ptr<Tensor_<double>> b_d;
      shared_ptr<MultiTensor_<double>> schur_source;
@@ -205,7 +217,7 @@
      if (state_use_schur) {
        if (zero_aibj) {
          if (!t_orthogonal_) {
-@@ -4531,7 +4683,10 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+@@ -4531,7 +4695,10 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
          }
        }
 
@@ -217,7 +229,7 @@
          auto amp7 = use_ws ? ws.acquire_matching(*schur_source, /*zero_it=*/true) : schur_source->clone();
          if (zero_aibj) {
            a1_ctx.release_workspace();
-@@ -4898,6 +5053,21 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+@@ -4898,6 +5065,21 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
      const MultiTensor_<double>* dmt_b08 =
          (fuse_upd_b08 && !dview_b08 && !state_use_schur) ? source->denom(i).get() : nullptr;
 
@@ -239,7 +251,7 @@
      auto capture_recycle_from_solver = [&](const bool is_zero_iter_exit) {
        if (effective_max_recycle <= 0 || is_zero_iter_exit || !solver) return;
        StateKrylovCache* target_cache = nullptr;
-@@ -4958,17 +5128,79 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+@@ -4958,17 +5140,79 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
          residual->ensure_state_data(i);
      }
 
@@ -319,7 +331,7 @@
        double t1 = t0, t2_ts = t0, t3 = t0, t4 = t0, t5 = t0;
        double inv_norm = 1.0;
        if (state_use_a1) {
-@@ -4988,10 +5220,15 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+@@ -4988,10 +5232,15 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
            residual->attach_state_data(i, std::move(rbuf));
          }
          const double tq1 = iter_profile ? now_sec() : 0.0;
@@ -336,7 +348,7 @@
          if (check_orth_residual && iter == 0) {
            // Full V2 operator equivalence + exact adjoint <y|GD|Mx> == <My|GD|x> + nullspace hygiene audit!
            ensure_work(false);
-@@ -5163,10 +5400,11 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+@@ -5163,10 +5412,11 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
          if (!next_buf && use_ws && !solver->will_recycle_on_next_step())
            next_buf = ws.acquire_matching(*solver_rhs, /*zero_it=*/false);
          const bool mat_res = every_iter_energy || (iter + 1 == info_->maxiter());
@@ -349,7 +361,7 @@
          if (iter_profile) {
            const auto& st_t = solver->last_step_timing();
            prof.pt_sol_proj += st_t.project_s;
-@@ -5176,6 +5414,29 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+@@ -5176,6 +5426,29 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
          }
          error = (rhs_scale * step.res_norm) / pow(full_ortho_size, 0.25);
          conv = error < conv_thresh;
@@ -379,7 +391,7 @@
          if (!conv && check_seq_restart && iter + 1 < info_->maxiter()) {
            if (std::isfinite(error) && error < 0.99 * best_check_err) {
              best_check_err = error;
-@@ -5291,6 +5552,19 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+@@ -5291,6 +5564,19 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
                ::bagel::rma_scratch::trim_idle(0);
              }
              unscale_and_shift_solution();
@@ -399,7 +411,7 @@
              state_conv[i] = conv ? 1 : 0;
              finalize_schur_end(iter);
              t6_pc = iter_profile ? now_sec() : 0.0;
-@@ -5640,7 +5914,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
+@@ -5640,7 +5926,7 @@ CASPT2::CASPT2::solve_linear_orthogonal(vector<shared_ptr<MultiTensor_<double>>>
        }
      }
      std::vector<bagel::SMITH::CASPT2::AibjPass2StateOut> pass2_outs;
