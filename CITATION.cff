@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "Please cite bagel-xms-opt and upstream BAGEL as described in the README."
+type: software
+title: bagel-xms-opt
+authors:
+  - family-names: Lu
+    given-names: Haocheng
+    email: 2201110435@pku.edu.cn
+repository-code: "https://github.com/PoloTier/bagel-xms-opt"

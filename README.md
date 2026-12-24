@@ -212,7 +212,15 @@ Always use **Atomic-Following Orbital Transfer (`load_ref` with `continue_geom: 
 
 This work is a fork of **BAGEL** (Brilliantly Advanced General Electronic-structure Library, upstream 1.2.0 maintained by QSimulate, [http://www.nubakery.org](http://www.nubakery.org)) and is distributed under the **GNU General Public License v3.0 or later (`GPLv3+`)** — see [COPYING](COPYING) and upstream [README](README).
 
-If you use this software in published research, please cite upstream BAGEL:
+If you use this fork in published research, please cite both **bagel-xms-opt** and **upstream BAGEL**.
+
+**This repository**
+
+> Haocheng Lu. *bagel-xms-opt* [Computer software]. GitHub. [PoloTier/bagel-xms-opt](https://github.com/PoloTier/bagel-xms-opt).
+
+Contact Haocheng Lu at [2201110435@pku.edu.cn](mailto:2201110435@pku.edu.cn) · [Citation metadata](CITATION.cff)
+
+**Upstream BAGEL**
 
 > "BAGEL, Brilliantly Advanced General Electronic-structure Library. http://www.nubakery.org under the GNU General Public License."
 >
