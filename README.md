@@ -11,8 +11,8 @@ The historical median speedup of 1.99× excludes the initial RHF and CASSCF opti
 
 ## Core Design Guarantees
 
-1. **Exact Mathematical Equivalence to Upstream BAGEL `main`**
-   - Zero integral, amplitude, or active-space truncations. Every optimization reproduces upstream BAGEL 1.2.0 (`main`) SS-SR XMS-CASPT2 equations within tight numerical tolerances (`|dE_pt2| <= 1e-9 Eh`, `|dF| <= 5e-8 Eh/a0`, `|dN| <= 1.4e-7`, `|dTDM| == 0.0`, and explicit final `Z_TRUE_RESIDUAL <= zthresh`).
+1. **Exact Mathematical Equivalence to the BAGEL `main` Baseline**
+   - Zero integral, amplitude, or active-space truncations. Every optimization reproduces the BAGEL 1.2.0 (`main`) SS-SR XMS-CASPT2 equations within tight numerical tolerances (`|dE_pt2| <= 1e-9 Eh`, `|dF| <= 5e-8 Eh/a0`, `|dN| <= 1.4e-7`, `|dTDM| == 0.0`, and explicit final `Z_TRUE_RESIDUAL <= zthresh`).
 2. **Pure JSON Configuration (Zero Non-OMP Environment Variables, Zero `LD_PRELOAD`)**
    - Every optimization knob is controlled strictly via JSON blocks (`"casscf_opt"`, `"smith_opt"`, `"namd"`, `"namd_session"`). Standard `OMP_*` / `MKL_*` threading variables are the only environment settings required.
 3. **Strict Atomic-Following Orbital Transfer (`load_ref` with `continue_geom: false`, 原子随动轨道传递)**
@@ -25,36 +25,44 @@ The historical median speedup of 1.99× excludes the initial RHF and CASSCF opti
 
 ## Headline Performance Summary
 
+**BAGEL `master`** refers to [QSimulate `ad8c7c89`](https://github.com/qsimulate-open/bagel/tree/ad8c7c89ef206dc3d39176b3c2abfcf021d643c4). This repository’s [`main` baseline](https://github.com/PoloTier/bagel-xms-opt/tree/72f14df704100371d8e6ee536e94100e5c032a6d) already includes changes to SMITH and Z-CASSCF. A dash (—) means no matching measurement is available.
+
 ### Single-Socket Intel Xeon Gold 6338 (`32 cores`, AVX-512, 250 GiB RAM)
 
-| System | SA-CASSCF / basis | `nclosed` | Task | Driver | Baseline (s) | Optimized (s) | Speedup |
-| :--- | :--- | ---: | :--- | :--- | ---: | ---: | ---: |
-| Oxazole | SA8-CAS(12,10) / aug-cc-pVDZ | 12 | E+F | BAGEL | 31.59 | **12.14** | 2.60× |
-| Oxazole | SA8-CAS(12,10) / aug-cc-pVDZ | 12 | E+F+N | BAGEL | 43.63 | **15.85** | 2.75× |
-| Oxazole | SA8-CAS(12,10) / aug-cc-pVDZ | 12 | SPEC4 | BAGEL | 48.41 | **18.46** | 2.62× |
-| trans-Stilbene | SA5-CAS(10,10) / cc-pVDZ | 43 | E+F | BAGEL | 121.79 | **37.72** | 3.23× |
-| trans-Stilbene | SA5-CAS(10,10) / cc-pVDZ | 43 | E+F+N | BAGEL | 155.48 | **49.64** | 3.13× |
-| trans-Stilbene | SA5-CAS(10,10) / cc-pVDZ | 43 | E | `xms-cpu`† | 8.57 | **5.30** | 1.62× |
-| trans-Stilbene | SA5-CAS(10,10) / cc-pVDZ | 43 | CI+E+F | `xms-cpu`† | 41.40 | **19.92** | 2.08× |
-| Tetraphenylethylene (TPE) | SA3-CAS(10,10) / aug-cc-pVDZ | 83 | E | `xms-cpu` | 129.86 | **57.81** | 2.25× |
-| Tetraphenylethylene (TPE) | SA3-CAS(10,10) / aug-cc-pVDZ | 83 | CI+E+F | `xms-cpu` | 501.21 | **220.38** | 2.27× |
-| Naphthalene | SA3-CAS(10,10) / aug-cc-pVTZ | 29 | E | `xms-cpu` | 16.34 | **10.51** | 1.55× |
-| Naphthalene | SA3-CAS(10,10) / aug-cc-pVTZ | 29 | CI+E+F | `xms-cpu` | 69.93 | **37.76** | 1.85× |
-| 11-cis RPSB6 (+1) | SA3-CAS(12,12) / cc-pVDZ | 76 | E | `xms-cpu` | 47.09 | **27.15** | 1.73× |
-| 11-cis RPSB6 (+1) | SA3-CAS(12,12) / cc-pVDZ | 76 | CI+E+F | `xms-cpu` | 203.33 | **108.13** | 1.88× |
+| System | SA-CASSCF / basis | `nclosed` | Task | Driver | BAGEL `master` (s) | Baseline (s) | Optimized (s) | Speedup vs baseline |
+| :--- | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: |
+| Oxazole | SA8-CAS(12,10) / aug-cc-pVDZ | 12 | E+F | BAGEL | — | 31.59 | **12.14** | 2.60× |
+| Oxazole | SA8-CAS(12,10) / aug-cc-pVDZ | 12 | E+F+N | BAGEL | — | 43.63 | **15.85** | 2.75× |
+| Oxazole | SA8-CAS(12,10) / aug-cc-pVDZ | 12 | SPEC4 | BAGEL | — | 48.41 | **18.46** | 2.62× |
+| trans-Stilbene | SA5-CAS(10,10) / cc-pVDZ | 43 | E+F | BAGEL | — | 121.79 | **37.72** | 3.23× |
+| trans-Stilbene | SA5-CAS(10,10) / cc-pVDZ | 43 | E+F+N | BAGEL | — | 155.48 | **49.64** | 3.13× |
+| trans-Stilbene | SA5-CAS(10,10) / cc-pVDZ | 43 | E | `xms-cpu`† | — | 8.57 | **5.30** | 1.62× |
+| trans-Stilbene | SA5-CAS(10,10) / cc-pVDZ | 43 | CI+E+F | `xms-cpu`† | — | 41.40 | **19.92** | 2.08× |
+| Tetraphenylethylene (TPE) | SA3-CAS(10,10) / aug-cc-pVDZ | 83 | E | `xms-cpu` | — | 129.86 | **57.81** | 2.25× |
+| Tetraphenylethylene (TPE) | SA3-CAS(10,10) / aug-cc-pVDZ | 83 | CI+E+F | `xms-cpu` | — | 501.21 | **220.38** | 2.27× |
+| Naphthalene | SA3-CAS(10,10) / aug-cc-pVTZ | 29 | E | `xms-cpu` | — | 16.34 | **10.51** | 1.55× |
+| Naphthalene | SA3-CAS(10,10) / aug-cc-pVTZ | 29 | CI+E+F | `xms-cpu` | — | 69.93 | **37.76** | 1.85× |
+| 11-cis RPSB6 (+1) | SA3-CAS(12,12) / cc-pVDZ | 76 | E | `xms-cpu` | — | 47.09 | **27.15** | 1.73× |
+| 11-cis RPSB6 (+1) | SA3-CAS(12,12) / cc-pVDZ | 76 | CI+E+F | `xms-cpu` | — | 203.33 | **108.13** | 1.88× |
+| Fulvene | SA3-CAS(6,6) / cc-pVDZ | 18 | CI+E | R → C | 12.59 | 1.04 | **0.91** | 1.14× |
+| Fulvene | SA3-CAS(6,6) / cc-pVDZ | 18 | CI+E+F | R → C | 51.48 | 2.20 | **1.61** | 1.37× |
+| Nitromethane | SA5-CAS(10,7) / aug-cc-pVDZ | 11 | CI+E | R → C | 22.80 | 1.63 | **1.41** | 1.16× |
+| Nitromethane | SA5-CAS(10,7) / aug-cc-pVDZ | 11 | CI+E+F | R → C | 141.08 | 2.79 | **2.47** | 1.13× |
 
 [BAGEL](docs/xms_opt/BENCHMARKS.md) compares `feat/general-opt` with Wave 6. [`xms-cpu`](docs/xms_opt/dev/xms_cpu/XMS_CPU_VALIDATION_CN.md) compares `--reference` with the optimized driver on fixed orbitals (two-run means, excluding RHF and CASSCF optimization). CI+E+F includes all state energies and the S₁ gradient.
 
+[R → C](docs/xms_opt/research/history/VERSIONS_CN.md) compares release `53c6015` with the research driver. These [fixed-orbital timings](docs/xms_opt/research/history/version_pairs.csv) include process startup and CI. The original `master` runs used separate nodes.
+
 † The two `xms-cpu` trans-stilbene timings used 32 cores across both sockets.
 
-### Dual-Socket Intel Xeon E5-2678 v3 (`24 cores`, AVX2, 64 GiB RAM) vs Upstream BAGEL 1.2.0 (`main`)
+### Dual-Socket Intel Xeon E5-2678 v3 (`24 cores`, AVX2, 64 GiB RAM)
 
-| System & Method Specification (`E+F+N`) | Upstream `main` (`24 cores`) | `feat/xms-caspt2-opt` (`24 cores`) | `feat/wave5-universal` (`24 cores`) | Speedup vs `main` |
-| :--- | ---: | ---: | ---: | :--- |
-| `Fulvene \| SA3-CAS(6,6)-XMSCASPT2 / cc-pvdz (DF:cc-pvdz-jkfit)` | `88.07 s` (`E 9.66 / F 37.81 / N 38.20`) | `11.94 s` | **`5.54 s`** (`E 2.03 / F 1.28 / N 1.21 s`) | **`15.91×`** (`N: 31.6×`) |
-| `Oxirane \| SA3-CAS(6,6)-XMSCASPT2 / aug-cc-pvtz (DF:aug-cc-pvtz-jkfit)` | `209.53 s` (`E 96.41 / F 53.31 / N 57.29`) | `87.41 s` | **`24.18 s`** (`E 16.89 / F 3.06 / N 3.10 s`) | **`8.66×`** (`N: 18.5×`) |
-| `Oxazole \| SA8-CAS(12,10)-XMSCASPT2 / aug-cc-pvdz (DF:aug-cc-pvdz-jkfit)` | **OOM** (`>37 GiB` @ 4-RDM) | `193.60 s` | **`39.55 s`** (`E 23.16 / F 7.44 / N 7.74 s`, `8.96 GiB`) | **OOM → PASS** (`4.90×` vs Wave 1) |
-| `trans-Stilbene \| SA5-CAS(10,10)-XMSCASPT2 / cc-pvdz (DF:cc-pvdz-jkfit)` | `>900 s` (timeout) | `398.08 s` | **`104.74 s`** (`E 53.12 / F 24.57 / N 25.26 s`) | **`>8.6×`** (`3.80×` vs Wave 1) |
+| System & Method Specification (`E+F+N`) | BAGEL `master` (s) | `main` (`24 cores`) | `feat/xms-caspt2-opt` (`24 cores`) | `feat/wave5-universal` (`24 cores`) | Speedup vs `main` |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `Fulvene \| SA3-CAS(6,6)-XMSCASPT2 / cc-pvdz (DF:cc-pvdz-jkfit)` | — | `88.07 s` (`E 9.66 / F 37.81 / N 38.20`) | `11.94 s` | **`5.54 s`** (`E 2.03 / F 1.28 / N 1.21 s`) | **`15.91×`** (`N: 31.6×`) |
+| `Oxirane \| SA3-CAS(6,6)-XMSCASPT2 / aug-cc-pvtz (DF:aug-cc-pvtz-jkfit)` | — | `209.53 s` (`E 96.41 / F 53.31 / N 57.29`) | `87.41 s` | **`24.18 s`** (`E 16.89 / F 3.06 / N 3.10 s`) | **`8.66×`** (`N: 18.5×`) |
+| `Oxazole \| SA8-CAS(12,10)-XMSCASPT2 / aug-cc-pvdz (DF:aug-cc-pvdz-jkfit)` | — | **OOM** (`>37 GiB` @ 4-RDM) | `193.60 s` | **`39.55 s`** (`E 23.16 / F 7.44 / N 7.74 s`, `8.96 GiB`) | **OOM → PASS** (`4.90×` vs Wave 1) |
+| `trans-Stilbene \| SA5-CAS(10,10)-XMSCASPT2 / cc-pvdz (DF:cc-pvdz-jkfit)` | — | `>900 s` (timeout) | `398.08 s` | **`104.74 s`** (`E 53.12 / F 24.57 / N 25.26 s`) | **`>8.6×`** (`3.80×` vs Wave 1) |
 
 ---
 
