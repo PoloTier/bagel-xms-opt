@@ -30,7 +30,7 @@ $$
 
 对于对称矩阵，这等价于在原 CI 源上只加 $G[Z_{\rm sc}]_{AA}$。整体翻倍会重复计算 $G[D]$。Z 回代只检验给定右端的线性方程，旧右端即便缺项也可能高精度收敛。
 
-[独立驱动补丁](../../../../tools/xms_cpu/cpcasscf.cc.patch)里的 `add_xms_ci_response` 供顺序和分块路径共用。$D$ 仅在活性块非零，故直接复用 FCI 的 [KH 压缩积分](../../../../src/ci/fci/mofile.cc)，
+上述验证使用了当时独立驱动中的实现。现在普通 BAGEL 和独立驱动共用 [`zcore_ci_operator`](../../../../src/grad/cpcasscf.cc)，在行列式与原生 CSF 的顺序、分块路径上都只加一次。$D$ 仅在活性块非零，故直接复用 FCI 的 [KH 压缩积分](../../../../src/ci/fci/mofile.cc)，
 
 $$
  G[D]_{ij}=\sum_{kl\in A}D_{kl}\left[(ij|kl)-\tfrac12(ik|jl)\right].

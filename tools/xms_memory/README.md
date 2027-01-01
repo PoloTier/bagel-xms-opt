@@ -245,11 +245,21 @@ python3 "$tools/test_csf.py" "$release" "$candidate" "$out/csf" --csf-table "$ta
 python3 "$tools/test_z.py" "$candidate" "$out/z" --csf-table "$table66"
 python3 "$tools/test_gradient.py" "$release" "$candidate" "$out/gradient"
 python3 "$tools/test_compat.py" "$release" "$candidate" "$out/compat" --csf-table "$table1210" --finite
+python3 "$tools/test_xms_response.py" "$candidate" "$out/xms-response"
 python3 tools/csf_table/generate_bgcsf.py --norb 4 --nelec 6 --out "$out/cas6-4.bgcsf"
 python3 "$tools/test_native_fd.py" "$release" "$candidate" "$out/native-fd" --csf-table "$out/cas6-4.bgcsf"
 python3 "$tools/test_oxazole.py" "$release" "$candidate" "$out/oxazole" --csf-table "$table1210"
 python3 "$tools/test_waves.py" "$release" "$candidate" "$out/waves" "$input" "$archive"
 ```
+
+The [H4 response test](test_xms_response.py) checks both state gradients
+against energy differences and the full NAC against wavefunction differences.
+It uses a 0.2 Eh imaginary shift, a 0.0003 bohr displacement and one phase
+for the entire NAC vector. This geometry exercises the semicanonical CI
+source and the two orderings of the active Fock matrix in the SS-SR
+`airj` derivative. Its finite-difference tolerances are specific to this
+stencil. Cross-version comparisons of analytic derivatives require both
+binaries to include the same corrections.
 
 The TPE test uses a 64 GiB job and builds the full AO tensor only for
 the cc-pVDZ monomer. The last test takes the six-thread nitromethane input

@@ -1985,7 +1985,8 @@ void contract_airj_stage23(
       for (size_t j0 = 0; j0 < n; ++j0) {
         double s = 0.0;
         for (size_t j1 = 0; j1 < n; ++j1) s += R[j0 + n * j1] * fockact.element(j1, j3);
-        e1_ptr[j0 + n * j3] -= 2.0 * s;
+        // SS-SR hole block: the two one-sided CI terms must add to -2(RF + FR).
+        e1_ptr[j3 + n * j0] -= 2.0 * s;
       }
     for (size_t j2 = 0; j2 < n; ++j2)
       for (size_t j1 = 0; j1 < n; ++j1) {
@@ -3323,7 +3324,7 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                       if (j0 == j3)                         dshift->element(j2i, j3i) += -1.0 * Rmat->element(j0, j1) * rdm1->element(j1, j2);
                       if (j0 == j1 && is == js)             dshift->element(j2i, j3i) +=  2.0 * Rmat->element(j0, j1) * rdm1->element(j2, j3);
                       e2->at(js, is)->element(j0, j1, j2, j3) += -1.0 * Rmat->element(j0, j1) * fockact_->element(j2, j3) * 2.0;
-                      if (j1 == j2)                         e1->at(js, is)->element(j0, j3) += -1.0 * Rmat->element(j0, j1) * fockact_->element(j2, j3) * 2.0;
+                      if (j1 == j2)                         e1->at(js, is)->element(info_->sssr() ? j3 : j0, info_->sssr() ? j0 : j3) += -1.0 * Rmat->element(j0, j1) * fockact_->element(j2, j3) * 2.0;
                       if (j0 == j3)                         e1->at(js, is)->element(j1, j2) += -1.0 * Rmat->element(j0, j1) * fockact_->element(j2, j3) * 2.0;
                       if (j0 == j1 && is == js)             e1->at(js, is)->element(j2, j3) +=  2.0 * Rmat->element(j0, j1) * fockact_->element(j2, j3) * 2.0;
                     }
@@ -3340,8 +3341,11 @@ tuple<shared_ptr<Matrix>,shared_ptr<VecRDM<1>>,shared_ptr<VecRDM<2>>,shared_ptr<
                 if (use_ci) {
                   // e2[js,is](j0,j1,j2,j3) += -2 Rmat(j0,j1) * fockact_(j2,j3)
                   dshift_contract::contract(-2.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {2}, {nact}, {3}, {nact}), dshift_contract::dense(e2->at(js, is)->data(), {0, 1, 2, 3}, nact));
-                  // e1[js,is](j0,j3) += -2 Rmat(j0,j1) * fockact_(j1,j3)
-                  dshift_contract::contract(-2.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {1}, {nact}, {2}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 2}, nact));
+                  // SS-SR requires the transpose of the RF term here. Preserve the MS branch.
+                  if (info_->sssr())
+                    dshift_contract::contract(-2.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {1}, {nact}, {2}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {2, 0}, nact));
+                  else
+                    dshift_contract::contract(-2.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {1}, {nact}, {2}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {0, 2}, nact));
                   // e1[js,is](j1,j2) += -2 Rmat(j0,j1) * fockact_(j2,j0)
                   dshift_contract::contract(-2.0, dshift_contract::dense(Rmat->data(), {0, 1}, nact), dshift_contract::matrix(fockact_->data(), fockact_->ndim(), {2}, {nact}, {0}, {nact}), dshift_contract::dense(e1->at(js, is)->data(), {1, 2}, nact));
                 }

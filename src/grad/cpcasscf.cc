@@ -1965,6 +1965,68 @@ public:
   }
 };
 
+void add_xms_density(Matrix& zcore, const Matrix& dcheck, int nclosed, int nact) {
+  const int occ = nclosed + nact;
+  if (dcheck.ndim() != occ || dcheck.mdim() != occ)
+    throw logic_error("XMS dcheck must be padded to the occupied space");
+  for (int j = 0; j < occ; ++j)
+    for (int i = 0; i <= j; ++i) {
+      const double d = dcheck.element(i, j), dt = dcheck.element(j, i);
+      if (!std::isfinite(d) || !std::isfinite(dt) || (i < nclosed && (d != 0.0 || dt != 0.0)) ||
+          std::abs(d - dt) > 1.e-10 * max(1.0, std::abs(d)))
+        throw logic_error("XMS CI response requires a symmetric active-space dcheck");
+    }
+  zcore.add_block(1.0, 0, 0, occ, occ, dcheck);
+}
+
+// After division by the SA weight, varying both sides of <C|E_pq|C>
+// gives G[Zsc + D] + G[Zsc + D]^T. For XMS, SMITH already included
+// one G[D] in the CI source. Only D (dcheck) is confined to the active
+// block, so its contribution can be removed using the existing KH ERIs.
+Matrix zcore_ci_operator(const Matrix& gzcore, int nclosed, int nact,
+                         const shared_ptr<const Matrix>& dcheck, const FCI& fci, int nstate) {
+  const int occ = nclosed + nact;
+  if (gzcore.ndim() < occ || gzcore.mdim() != occ)
+    throw logic_error("Invalid occupied columns in Z CI response");
+
+  const auto active = fci.jop();
+  if (dcheck) {
+    for (int s = 0; s < nstate; ++s)
+      if (!(std::abs(fci.weight(s) - 1.0 / nstate) < 1.e-13))
+        throw logic_error("XMS CI response requires equal state weights");
+    if (!active || active->hz() || active->nocc() != nact || active->sizeij() != nact * (nact + 1) / 2)
+      throw logic_error("XMS CI response requires packed active KH integrals");
+  }
+  const auto eri = [&](int i, int j, int k, int l) {
+    return active->mo2e(min(i, j), max(i, j), min(k, l), max(k, l));
+  };
+  Matrix g(nact, nact);
+  for (int j = 0; j < nact; ++j)
+    for (int i = 0; i <= j; ++i) {
+      double gd = 0.0;
+      if (dcheck)
+        for (int l = 0; l < nact; ++l)
+          for (int k = 0; k < nact; ++k)
+            gd += dcheck->element(nclosed + k, nclosed + l) * (eri(i, j, k, l) - 0.5 * eri(i, k, j, l));
+      const int u = i + nclosed, v = j + nclosed;
+      const double value = gzcore.element(u, v) + gzcore.element(v, u) - gd;
+      if (!std::isfinite(value)) throw runtime_error("Nonfinite Z CI response operator");
+      g(i, j) = g(j, i) = value;
+    }
+  return g;
+}
+
+void add_det_zcore_ci(Dvec& source, const Matrix& g, const FCI& fci) {
+  for (int s = 0; s < source.ij(); ++s) {
+    const auto deriv = fci.rdm1deriv(s);
+    for (size_t ij = 0; ij < g.size(); ++ij)
+      source.data(s)->ax_plus_y(g.data()[ij], deriv->data(ij));
+  }
+  // FCI::rdm1deriv switches the CI vectors to the expanded determinant list.
+  if (fci.civectors() && fci.det())
+    fci.civectors()->set_det(fci.det());
+}
+
 } // namespace
 
 // Immutable reference-only DF cache for complete_orbital_sigma and compute_amat_from_rdms.
@@ -2663,12 +2725,10 @@ public:
   void set_force_unfused(const bool v) { force_unfused_ = v; }
 
   // Sum g_ij E_ij|C_s> directly in CSFs before applying the CI/orbital scaling.
-  void add_frozen_core(Matrix& source,const Matrix& gzcore,int nclosed) {
+  void add_zcore_ci(Matrix& source, const Matrix& g) {
     check_shape(source);
     const int p=n_*n_;
-    vector<double> g(p);
-    for (int j=0;j<n_;++j) for (int i=0;i<n_;++i)
-      g[i+j*n_]=gzcore.element(i+nclosed,j+nclosed);
+    assert(g.ndim() == n_ && g.mdim() == n_);
     int n_teams = 1, inner = 1;
     choose_teams(states_, rows_, static_cast<size_t>(rows_) * static_cast<size_t>(p) * sizeof(double),
                  n_teams, inner);
@@ -3992,9 +4052,8 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
     }
 
     zcore->symmetrize();
-    if (additional_den) {
-      zcore->add_block(1.0, 0, 0, nocca, nocca, *additional_den);
-    }
+    if (additional_den)
+      add_xms_density(*zcore, *additional_den, nclosed, nact);
     response_timer.tick_print("Z response detail: form zcore");
 
     // All consumers of gzcore only use its occupied/active columns:
@@ -4107,7 +4166,8 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
       dscal_(ci->ndim(),1.0/weights[s],ci->element_ptr(0,s),1);
     if (zcore) {
       add_zcore_orb(*orb);
-      action.add_frozen_core(*ci,*gzcore_occ,nclosed);
+      const Matrix g = zcore_ci_operator(*gzcore_occ, nclosed, nact, additional_den, *fci_, ref_->nstate());
+      action.add_zcore_ci(*ci, g);
     }
     orb->antisymmetrize();
     purify(*orb,nclosed,nact,nvirt);
@@ -4445,15 +4505,8 @@ tuple<shared_ptr<const Matrix>, shared_ptr<const Dvec>, shared_ptr<const Matrix>
     add_zcore_orb(*source->first());
     // contributions to y
     if (nact) {
-      for (int istate = 0; istate != ref_->nstate(); ++istate) {
-        shared_ptr<const Dvec> rdm1deriv = fci_->rdm1deriv(istate);
-        for (int i = 0; i != nact; ++i)
-          for (int j = 0; j != nact; ++j)
-            source->second()->data(istate)->ax_plus_y(gzcore_occ->element(j+nclosed, i+nclosed), rdm1deriv->data(j+nact*i));
-      }
-      // Restore compressed det_ on fci_->civectors() after FCI::rdm1deriv() mutated it to detex.
-      if (fci_->civectors() && fci_->det())
-        fci_->civectors()->set_det(fci_->det());
+      const Matrix g = zcore_ci_operator(*gzcore_occ, nclosed, nact, additional_den, *fci_, ref_->nstate());
+      add_det_zcore_ci(*source->second(), g, *fci_);
     }
   }
   // antisymmetrize
@@ -5496,7 +5549,7 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
         }
         zc_mat->symmetrize();
         if (tk.additional_den)
-          zc_mat->add_block(1.0, 0, 0, nocca, nocca, *tk.additional_den);
+          add_xms_density(*zc_mat, *tk.additional_den, nclosed, nact);
         zcores[k] = zc_mat;
         zcores_const[k] = zc_mat;
       }
@@ -5609,7 +5662,8 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
           dscal_(ci->ndim(), 1.0 / weights[static_cast<size_t>(s)], ci->element_ptr(0, s), 1);
         if (zcores[k]) {
           add_zcore_orb_k(k, *orb);
-          action.add_frozen_core(*ci, *gzcore_occs[k], nclosed);
+          const Matrix g = zcore_ci_operator(*gzcore_occs[k], nclosed, nact, tk.additional_den, *fci_, ref_->nstate());
+            action.add_zcore_ci(*ci, g);
         }
         orb->antisymmetrize();
         purify_orb_mat(*orb, nclosed, nact, nvirt);
@@ -5906,14 +5960,8 @@ vector<ZBatchResult> CPCASSCF::solve_batch(const vector<ZBatchTarget>& targets, 
         if (zcores[k]) {
           add_zcore_orb_k(k, *src->first());
           if (nact) {
-            for (int istate = 0; istate != ref_->nstate(); ++istate) {
-              shared_ptr<const Dvec> rdm1deriv = fci_->rdm1deriv(istate);
-              for (int i = 0; i != nact; ++i)
-                for (int j = 0; j != nact; ++j)
-                  src->second()->data(istate)->ax_plus_y(gzcore_occs[k]->element(j + nclosed, i + nclosed), rdm1deriv->data(j + nact * i));
-            }
-            if (fci_->civectors() && fci_->det())
-              fci_->civectors()->set_det(fci_->det());
+            const Matrix g = zcore_ci_operator(*gzcore_occs[k], nclosed, nact, tk.additional_den, *fci_, ref_->nstate());
+            add_det_zcore_ci(*src->second(), g, *fci_);
           }
         }
         src->first()->antisymmetrize();

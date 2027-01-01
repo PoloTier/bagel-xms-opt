@@ -31,8 +31,8 @@
   },
   "cpcasscf.cc": {
     "source": "src/grad/cpcasscf.cc",
-    "base_sha256": "f64a9a92b98cc39aebb3614ce2bc77edce943e0c67a9e6b763bd454af0ef0115",
-    "result_sha256": "697d77239d11943235cf29d58b7fbb5e31ec2467cedefb4086cbe401e2f22fa4"
+    "base_sha256": "0b160324de34c8dcc39bbf0386a3b49fb72620f076ccd4ec2691badb34b4ab8d",
+    "result_sha256": "e617527d2957402c95bec9611e76dcd8e1b3b48835cf53fe2307459a60a2cdef"
   },
   "gradeval_base.cc": {
     "source": "src/grad/gradeval_base.cc",
